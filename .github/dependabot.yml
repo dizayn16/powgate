@@ -1,0 +1,20 @@
+version: 2
+updates:
+  # Rust dependencies (Cargo.toml and Cargo.lock).
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      # One pull request for all minor and patch updates; major updates stay separate.
+      cargo-minor-and-patch:
+        update-types: [minor, patch]
+
+  # Actions used in .github/workflows.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions-minor-and-patch:
+        update-types: [minor, patch]

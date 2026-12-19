@@ -309,6 +309,15 @@ def _reject_constant(name):
     raise Reject("non-standard constant " + name)
 
 
+def _parse_unsigned_int(literal):
+    # json.loads turns the literal -0 into the integer 0, which would hide the sign.
+    # Section 5.2 forbids signs and no integer in the body may be negative, so a
+    # leading "-" is rejected before conversion.
+    if literal.startswith("-"):
+        raise Reject("signed integer " + literal)
+    return int(literal)
+
+
 def _is_int(x):
     return isinstance(x, int) and not isinstance(x, bool)
 
@@ -325,7 +334,10 @@ def parse_verify_body(body):
         return None
     try:
         obj = json.loads(
-            text, object_pairs_hook=_pairs_hook, parse_constant=_reject_constant
+            text,
+            object_pairs_hook=_pairs_hook,
+            parse_constant=_reject_constant,
+            parse_int=_parse_unsigned_int,
         )
     except (ValueError, Reject):
         return None
@@ -1021,11 +1033,13 @@ def section_verify_bodies(seed, nonces):
         ("ts is a float", body(ts="%d.0" % TS)),
         ("ts has an exponent", body(ts="1.7672256e9")),
         ("ts is negative", body(ts="-1")),
+        ("ts is -0", body(ts="-0")),
         ("ts above 2^53-1", body(ts=str(MAX_JSON_INT + 1))),
         ("ts is a string", body(ts='"%d"' % TS)),
         ("ts is null", body(ts="null")),
         ("bits is 256", body(bits="256")),
         ("bits is negative", body(bits="-12")),
+        ("bits is -0", body(bits="-0")),
         ("bits is a float", body(bits="12.0")),
         ("bits is NaN", body(bits="NaN")),
         ("rand padded", body(rand='"%s=="' % r)),

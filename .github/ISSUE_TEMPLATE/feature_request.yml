@@ -1,0 +1,33 @@
+name: Feature request
+description: Suggest an improvement or a new feature.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check the roadmap in the README and the existing issues first.
+        powgate aims to stay small, stateless and transparent in normal traffic, so a clear use case helps a lot.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what stops you today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How could powgate solve it? Configuration examples are welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Workarounds or other tools you have considered.
+  - type: textarea
+    id: security
+    attributes:
+      label: Security considerations
+      description: Could the change weaken the gate, for example by letting a request header grant access, or add per-client state?

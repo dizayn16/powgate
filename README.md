@@ -1,13 +1,511 @@
 # powgate
 
-powgate is a self-hosted reverse proxy that sits between your TLS front proxy
-(Caddy, Nginx) and your web application. Under normal traffic it is fully
-transparent. When request rates or error patterns look like an attack, it switches
-on by itself and asks browsers without a valid signed cookie to solve a short
-SHA-256 proof-of-work in Web Workers, then switches off again once things stay
-calm. It keeps no database: challenges and cookies are HMAC-signed, and all
-counters live in bounded memory.
+**English** | [Türkçe](README.tr.md)
 
-**Status: work in progress.** Nothing here is ready for production yet. The wire
-protocol is specified in [docs/PROTOCOL.md](docs/PROTOCOL.md) and the configuration
-in [docs/CONFIG.md](docs/CONFIG.md). Licensed under the [MIT License](LICENSE).
+[![CI](https://github.com/dizayn16/powgate/actions/workflows/ci.yml/badge.svg)](https://github.com/dizayn16/powgate/actions/workflows/ci.yml)
+
+powgate is a self-hosted reverse proxy that sits between your TLS front proxy
+(Caddy or Nginx) and your web application. In normal traffic it is fully
+transparent: requests are forwarded (only the rate limits you set for API routes
+apply), no cookie is set and no JavaScript runs.
+When the traffic starts to look like an attack, powgate switches on an "under
+attack" mode by itself: browsers have to solve a short SHA-256 proof-of-work before
+their requests reach the application. When the traffic calms down, it switches the
+gate off again.
+
+- **Transparent until attacked.** At protection level 0, powgate is a plain proxy,
+  apart from the rate limits you configure for `ratelimit` routes.
+- **Automatic.** Protection levels rise as soon as the request rate or the rate of
+  upstream `404` responses crosses a threshold, and fall back slowly (hysteresis),
+  without anyone on call. You can also force the gate on or off at runtime.
+- **Stateless.** Challenges and cookies are signed with HMAC; there is no database
+  and no Redis. Several instances only need the same secret (and synchronised
+  clocks).
+- **Bounded.** All counters live in memory, in tables of bounded size.
+- **Small and auditable.** One Rust binary whose own code contains no `unsafe`, and
+  a written [wire protocol](docs/PROTOCOL.md) with test vectors from an independent
+  reference implementation.
+- **Private.** One strictly necessary security cookie, no tracking and no
+  third-party requests.
+
+> **Status: v0.1, experimental.** powgate is young and has not had an external
+> security audit. The configuration, the wire protocol and the `/status` output may
+> change before 1.0. Try it on a staging site first.
+
+## Contents
+
+- [How it works](#how-it-works)
+- [Quick start](#quick-start)
+- [Configuration overview](#configuration-overview)
+- [Operations](#operations)
+- [Threat model and limitations](#threat-model-and-limitations)
+- [Privacy](#privacy)
+- [Comparison with Anubis](#comparison-with-anubis)
+- [Roadmap](#roadmap)
+- [Contributing, security and license](#contributing-security-and-license)
+
+## How it works
+
+```text
+visitor --HTTPS--> Caddy / Nginx --HTTP--> powgate --HTTP--> application
+                   (TLS)                      |
+                                              v   the first matching line decides
+  path under /.powgate/ ................. answered by powgate (page assets, verify)
+  route "pass" .......................... forwarded
+  route "ratelimit" ..................... forwarded within the per-IP-block limit,
+                                          otherwise 429
+  everything else (no route, or a "challenge" route):
+    allowlisted client, or level 0 ...... forwarded: powgate is transparent
+    valid token with enough bits ........ forwarded within the per-token and
+                                          per-IP-block limits, otherwise 429
+    no valid token, page navigation ..... 503 challenge page (proof-of-work)
+    no valid token, any other request ... 429 challenge_required
+```
+
+### Protection levels and hysteresis
+
+powgate measures the traffic that the gate can protect (requests that match no
+route or a `challenge` route): requests per second and upstream `404` responses per
+second, averaged over a sliding window (`adaptive.window`, 10 seconds by default).
+Each level has thresholds and a difficulty. The defaults:
+
+| Level | Difficulty                       | Switched on at                            |
+|-------|----------------------------------|-------------------------------------------|
+| 0     | none: nothing is challenged      | –                                         |
+| 1     | 16 bits (about 65 000 hashes)    | 200 requests/s or 30 upstream `404`s/s    |
+| 2     | 20 bits (about 1 million hashes) | 800 requests/s                            |
+
+- **Up fast:** when a threshold is reached, the level jumps straight to the highest
+  triggered level at the next one-second tick.
+- **Down slowly:** the level drops by one after `cooldown` (5 minutes by default)
+  of uninterrupted calm. Calm means that every rate is below 70 % (`hysteresis`) of
+  the current level's thresholds and that requests refused by the gate stay below
+  70 % of its largest threshold, so an attack that the gate is absorbing keeps the
+  level up. Each further step down takes another cooldown.
+- Solved challenges are not counted, so replaying solutions cannot talk the level
+  down. Traffic on `pass` and `ratelimit` routes is never counted, so webhook or API
+  bursts do not put the gate in front of your pages.
+- Routes can have their own, more sensitive levels; a request then needs the higher
+  of the two difficulties.
+- The mode `off` never challenges, `auto` (the default) follows the levels, and
+  `always` keeps at least level 1 everywhere. The mode can be changed at runtime.
+
+The full rules are in [docs/CONFIG.md](docs/CONFIG.md#adaptive).
+
+### The challenge
+
+1. A browser without a valid token asks for a page. powgate answers at the same URL
+   (no redirect) with `503 Service Unavailable`, `Retry-After: 30` and a small page
+   that embeds the challenge.
+2. The page's script solves the challenge in up to 4 Web Workers (on the main
+   thread if workers are unavailable) and shows its progress.
+3. It sends the solution to `POST /.powgate/verify`. powgate recomputes the
+   challenge, checks it and answers `204` with a `Set-Cookie` header.
+4. The page reloads. The request now carries a valid token and is forwarded.
+
+A challenge of difficulty `bits` consists of 4 independent puzzles of `bits − 2`
+bits each: find a nonce such that `SHA-256(seed ‖ j ‖ nonce)` starts with `bits − 2`
+zero bits. On average that is `2^bits` hashes in total, the same as one puzzle of
+`bits` bits, but the total work varies much less: the chance that it exceeds three
+times the average drops from about 5 % to about 0.2 %.
+
+### Stateless, bound tokens
+
+powgate keeps no per-visitor state. The challenge seed is an HMAC over a timestamp,
+the difficulty, 16 random bytes and the **client context**: the host, the client's
+IP block (its /24 for IPv4 and /64 for IPv6, by default) and a SHA-256 digest of its
+User-Agent. To verify a solution, powgate recomputes the seed for the request at
+hand, so a solution only counts for the context it was issued to, and only while
+it is fresh (5 minutes by default).
+
+The cookie holds a token `v1.<kid>.<exp>.<bits>.<mac>`: an expiry (30 minutes after
+the challenge was issued, by default), the difficulty, and an HMAC that also covers
+the client context without writing it into the cookie. A token is therefore
+useless on another site, from another network or with a different User-Agent, and a
+token with fewer bits than the current level leads to a new challenge. The details are
+in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+## Quick start
+
+### Build from source
+
+You need Rust 1.89 or later ([rustup](https://rustup.rs/)).
+
+```sh
+git clone https://github.com/dizayn16/powgate.git
+cd powgate
+cargo build --release --locked
+sudo install -m 0755 target/release/powgate /usr/local/bin/powgate
+```
+
+Starting with v0.1.0, every [release](https://github.com/dizayn16/powgate/releases)
+also carries prebuilt archives for Linux x86_64 and aarch64 (static musl binaries)
+and macOS arm64, together with a `SHA256SUMS` file. Check an archive with
+`sha256sum --check --ignore-missing SHA256SUMS` (on macOS:
+`shasum -a 256 -c <archive>.sha256`). The macOS binary is not notarized; if you
+download it with a browser, remove the quarantine flag with
+`xattr -d com.apple.quarantine powgate`.
+
+### Minimal configuration
+
+```yaml
+# config.yaml
+upstream: "http://127.0.0.1:3000"   # your application (plain HTTP)
+listen: "127.0.0.1:8080"            # where the front proxy connects (the default)
+admin_listen: "127.0.0.1:9090"      # admin API; off unless set
+```
+
+Everything else has defaults: mode `auto`, the two levels above, and
+`trusted_proxies` set to `127.0.0.1` and `::1`, which fits a front proxy on the same
+machine. [config.example.yaml](config.example.yaml) shows every key.
+
+### Run
+
+powgate signs challenges and tokens with a secret of at least 32 bytes. Create it
+once and keep it stable, so that tokens survive restarts:
+
+```sh
+(umask 077 && openssl rand -base64 48 > powgate.secret)
+
+POWGATE_SECRET="$(cat powgate.secret)" powgate --config config.yaml
+```
+
+Instead of the environment variable you can point `secret_file` in the configuration
+at the file, which suits a service manager such as systemd (keep the file readable
+only by the user powgate runs as). Without either, powgate generates a random secret
+at startup and logs a warning; tokens then stop working at every restart.
+
+To see the gate without an attack, switch the mode through the admin API:
+
+```sh
+curl -X PUT --data always http://127.0.0.1:9090/mode
+curl -i -H 'Accept: text/html' http://127.0.0.1:8080/   # 503 and the challenge page
+curl -X PUT --data auto http://127.0.0.1:9090/mode
+```
+
+In a browser, the challenge page solves the puzzles and reloads by itself.
+
+### Front proxy
+
+powgate does not terminate TLS. Put it behind Caddy or Nginx and make sure that:
+
+- the proxy passes the original `Host` header and sets `X-Forwarded-For`,
+  `X-Forwarded-Proto` and `X-Forwarded-Host`;
+- it talks HTTP/1.1 to powgate and passes WebSocket upgrades through;
+- **`trusted_proxies` contains the address the proxy connects from.** powgate only
+  believes `X-Forwarded-*` headers from these peers. If the proxy's address is
+  missing, every visitor looks like the proxy itself, and all of them share one IP
+  block, its limits and its tokens' binding. If the list is too broad, clients can
+  fake their address.
+
+**Caddy**
+
+```caddyfile
+example.com {
+	reverse_proxy 127.0.0.1:8080
+}
+```
+
+Caddy's `reverse_proxy` keeps the `Host` header, sets `X-Forwarded-For`,
+`X-Forwarded-Proto` and `X-Forwarded-Host` (ignoring values sent by clients),
+proxies WebSocket upgrades and flushes server-sent events immediately. It connects
+from `127.0.0.1`, which the default `trusted_proxies` covers.
+
+**Nginx**
+
+```nginx
+# In the http {} block.
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      '';      # no Connection header: keep-alive to powgate
+}
+
+upstream powgate {
+    server 127.0.0.1:8080;
+    keepalive 16;
+}
+
+server {
+    listen 443 ssl;
+    server_name example.com;
+    ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://powgate;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host              $host;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host  $host;
+
+        # WebSocket upgrades.
+        proxy_set_header Upgrade    $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+    }
+}
+```
+
+`$proxy_add_x_forwarded_for` appends the client's address to whatever the client
+sent. powgate reads the list from the right and stops at the first address that is
+not a trusted proxy, so a forged header gains nothing. If your application uses
+server-sent events or other long-lived responses, also set `proxy_buffering off;`
+and a longer `proxy_read_timeout` (the default is 60 seconds).
+
+### Docker
+
+No image is published yet; build one from the [Dockerfile](Dockerfile):
+
+```sh
+docker build -t powgate .
+```
+
+The image contains only the static binary on a distroless base (no shell), runs as
+the non-root user 65532, exposes port 8080 and reads its configuration from
+`/etc/powgate/config.yaml`. A configuration for a container differs from the one
+above:
+
+```yaml
+listen: "0.0.0.0:8080"              # required in a container
+upstream: "http://app:3000"         # the application container, not 127.0.0.1
+admin_listen: "127.0.0.1:9090"      # loopback inside the container
+trusted_proxies: ["172.18.0.0/16"]  # example; see below how to find yours
+```
+
+```sh
+docker network create mynet   # once; run your application container on it too
+(umask 077 && printf 'POWGATE_SECRET=%s\n' "$(openssl rand -base64 48)" > powgate.env)
+
+docker run -d --name powgate --restart unless-stopped \
+  --network mynet \
+  -p 127.0.0.1:8080:8080 \
+  -v "$PWD/config.yaml:/etc/powgate/config.yaml:ro" \
+  --env-file powgate.env \
+  powgate
+```
+
+- **`listen` must be `0.0.0.0:8080`.** The default `127.0.0.1:8080` only accepts
+  connections from inside the container.
+- **`upstream`** must name the application as seen from the container, for example
+  its container name on a shared network (`mynet` above). `127.0.0.1` is the
+  powgate container itself.
+- **`trusted_proxies`:** inside the container, the front proxy does not connect
+  from `127.0.0.1`. A proxy on the host usually appears as the Docker network's
+  gateway, a proxy container as its own address on the shared network.
+  `docker network inspect mynet` shows the subnet and the gateway; trust no more
+  than that. To check the result, look at the `X-Real-IP` header that your
+  application receives: it should be the visitor's address, not a Docker address.
+- **Admin API:** `admin_listen` must be a loopback address, so the API is only
+  reachable from inside the container's network namespace, and the image has no
+  shell or `curl`. Use a helper container that shares the namespace, for example
+  `docker run --rm --network container:powgate curlimages/curl -s http://127.0.0.1:9090/status`.
+- If you prefer `secret_file` to `POWGATE_SECRET`, the mounted file must be readable
+  by UID 65532.
+
+## Configuration overview
+
+The reference is [docs/CONFIG.md](docs/CONFIG.md), and
+[config.example.yaml](config.example.yaml) lists every key with its default. Unknown
+keys are errors, so a typo never falls back to a default silently.
+
+| Key                                  | Controls                                                      |
+|--------------------------------------|---------------------------------------------------------------|
+| `listen`, `upstream`, `admin_listen` | where powgate listens and which application it protects       |
+| `trusted_proxies`                    | whose `X-Forwarded-*` headers are believed                    |
+| `secret_file`                        | the HMAC secret (`POWGATE_SECRET` takes precedence)           |
+| `mode`                               | `off`, `auto` or `always`                                     |
+| `adaptive`                           | window, cooldown, hysteresis, levels (difficulty, thresholds) |
+| `routes`                             | what to do with which paths                                   |
+| `limits`                             | rate limits per token, per IP block and for verification      |
+| `cookie`, `challenge`                | token lifetime, IP block sizes, challenge lifetime            |
+| `allowlist`                          | client networks that are never challenged                     |
+| `timeouts`                           | request head, upstream response and idle timeouts             |
+
+Requests that match no route are protected by the gate. Routes, matched by path
+prefix in order, change that:
+
+```yaml
+routes:
+  # Called by other servers or by cross-site form posts: never challenge.
+  - { prefix: "/webhooks/", action: pass }
+  - { prefix: "/oauth/callback", action: pass }
+  - { prefix: "/payments/notify", action: pass }
+  # An API for apps and scripts: a per-IP-block rate limit instead of a challenge.
+  - { prefix: "/api/", action: ratelimit, per_ip_rps: 20, burst: 40 }
+  # An expensive page with its own, more sensitive levels.
+  - prefix: "/search"
+    action: challenge
+    adaptive:
+      levels:
+        - { bits: 16, rps: 30 }
+```
+
+- **Use `pass` for webhooks, OAuth and payment callbacks.** Requests made by other
+  servers (webhooks, payment notifications) cannot run JavaScript. Browsers do not
+  send the `SameSite=Lax` token cookie with cross-site POST requests, such as OAuth
+  or OpenID Connect `form_post` responses, SAML assertions or a bank's 3-D Secure
+  return. During an attack, all of these would be refused. Keep `pass` prefixes
+  narrow and let the application authenticate these requests (for example by
+  checking signatures): `pass` traffic is neither rate-limited nor counted.
+- **Use `ratelimit` for APIs** that apps, scripts and integrations call. They get a
+  per-IP-block limit (`per_ip_rps`, `burst`) and `429` beyond it, but never a
+  challenge, and they do not influence the protection level.
+- Paths with dot-segments, encoded slashes or backslashes (`/webhooks/../admin`)
+  match no route and are always treated as `challenge`, so a `pass` prefix cannot
+  be used to reach other paths.
+- `allowlist` takes client networks that are never challenged, such as your
+  monitoring or a search engine's published address ranges. `ratelimit` routes
+  still apply to them.
+
+## Operations
+
+### Admin API
+
+The admin API listens on `admin_listen`, which must be a loopback address. It has
+no authentication; requests whose `Host` header is not a loopback name are refused,
+which stops DNS-rebinding attacks from web pages.
+
+```sh
+curl http://127.0.0.1:9090/healthz                    # "ok"
+curl http://127.0.0.1:9090/status                     # mode, levels, rates, limiter statistics (JSON)
+curl -X PUT --data always http://127.0.0.1:9090/mode  # challenge now, for example during an incident
+curl -X PUT --data auto   http://127.0.0.1:9090/mode  # back to automatic
+curl -X PUT --data off    http://127.0.0.1:9090/mode  # never challenge
+```
+
+`PUT /mode` answers `204` and takes effect immediately, but it is not saved: after
+a restart, powgate starts in the `mode` of the configuration file. `/status` is
+meant for people and may change before 1.0; its rates are those of the last
+one-second tick.
+
+### Logging
+
+powgate logs to stderr at level `info` by default. Set `RUST_LOG` to change it, for
+example `RUST_LOG=powgate=debug` or `RUST_LOG=warn`. Changes of the protection
+level are logged as warnings, as are a generated secret and rate limiters that
+have reached `limits.max_keys`.
+
+## Threat model and limitations
+
+powgate makes floods of HTTP requests expensive for the sender and keeps them away
+from your application. What it does not do matters just as much:
+
+- **Layer 7 only.** powgate sees HTTP requests. Floods at the network or transport
+  layer (for example UDP amplification or SYN floods) fill your link or exhaust the
+  kernel before powgate sees anything; for those you need protection from your
+  hosting provider or a scrubbing service. powgate itself still accepts every
+  connection and reads every request head: the gate is cheap per request, not free.
+- **Proof-of-work is a cost, not a wall.** Native code solves SHA-256 puzzles about
+  100 times faster than a browser, and GPUs much faster still. A determined
+  attacker can solve challenges. What powgate ensures is that every IP block pays
+  for its own tokens, that every token expires (30 minutes by default) and that
+  every token is rate-limited (50 requests/s, burst 200). Because a fast solver
+  could mint many tokens in one IP block, verified traffic per IP block is capped as
+  well (300 requests/s, burst 600), and so are solution submissions (300 per minute
+  per IP block). The difficulty you can ask for is limited by the slowest devices
+  you want to serve: an old phone is many times slower than a desktop.
+- **IPv6 rotation.** Tokens and limits are bound to IP blocks: /24 for IPv4 and /64
+  for IPv6 by default. Holders of large IPv6 allocations can rotate /64 blocks (a /48
+  contains 65 536 of them), which multiplies every per-block budget and makes each
+  block a fresh context. You can bind more coarsely with `cookie.ipv6_prefix: 56` or
+  `48`, at the price of grouping more legitimate users together. Memory stays
+  bounded either way (`limits.max_keys`).
+- **CGNAT and shared addresses.** Users behind one carrier-grade NAT address share an
+  IP block. They do not share tokens (every browser solves its own challenge), but
+  they share the verify limit, the limits of `ratelimit` routes and the per-block
+  cap for verified traffic. The defaults are generous for this reason; raise them if
+  large NATs sit in front of your users. Users who switch networks (Wi-Fi to mobile)
+  land in a new IP block and solve a new challenge.
+- **Clients without JavaScript** (curl, many feed readers, text browsers, browsers
+  with JavaScript turned off) are blocked only while the gate is active; at level 0
+  everything passes. Give such clients `pass` or `ratelimit` routes, or allowlist
+  their networks.
+- **Search engines.** In `auto` mode, crawlers see your normal site except during an
+  attack. While the gate is active, requests for HTML pages get `503` with the
+  challenge page, and other requests, such as those for `robots.txt`, images or
+  feeds, usually get `429 challenge_required`; both carry `Retry-After`. Search
+  engines treat these as temporary errors and come back later; a gate that stays on
+  for days can still reduce crawling. In `always` mode crawlers are challenged all
+  the time: put their published address ranges into `allowlist`. powgate never
+  trusts a User-Agent, which anyone can fake.
+- **Restarts and multiple instances.** Levels and rate-limit counters live in memory
+  and start from zero after a restart; tokens survive as long as the secret stays
+  the same. Instances behind a load balancer measure and limit only their own
+  traffic, and need the same secret and synchronised clocks.
+- **Secret rotation** invalidates all tokens and open challenges; while the gate is
+  active, visitors simply solve a new challenge. Gradual key rotation is on the
+  roadmap.
+- **Scope of v0.1.** One upstream per instance, plain HTTP/1.1 to it, no TLS of its
+  own, and no external security audit yet.
+
+## Privacy
+
+powgate is designed to process as little data as possible:
+
+- **One cookie, only when needed.** The token cookie (`powgate` by default) is set
+  only after a browser has solved a challenge, which only happens while the gate is
+  active. It is a strictly necessary security cookie: `HttpOnly`, `SameSite=Lax`,
+  limited to your host, `Secure` over HTTPS, valid for `cookie.ttl` (30 minutes by
+  default). It holds a version, a key id, an expiry, a difficulty and a MAC, and no
+  identifier: the IP block and User-Agent it is bound to are covered by the MAC but
+  stored neither in the cookie nor on the server. powgate removes the cookie before
+  forwarding requests, so your application never sees it.
+- **A reload counter in the tab.** The challenge page counts its own automatic
+  reloads in `sessionStorage` (a number and a timestamp per page) so that it cannot
+  end up in a reload loop. This value never leaves the browser and disappears with
+  the tab.
+- **No tracking, no third parties.** The challenge page loads only powgate's own
+  files from `/.powgate/`: no CDN, no web fonts, no analytics, no external CAPTCHA
+  service. powgate keeps no database; its rate-limit counters, keyed by token or IP
+  block, live briefly in memory.
+
+As context, not legal advice: a single strictly necessary security cookie without
+tracking or third-party requests is usually easy to account for under data
+protection rules such as the EU's GDPR or Turkey's KVKK. Check your own
+obligations, in particular for the access logs of your front proxy and application,
+which do contain IP addresses.
+
+## Comparison with Anubis
+
+[Anubis](https://github.com/TecharoHQ/anubis) by Techaro is the best-known
+open-source proof-of-work gate: a mature, widely deployed project built mainly to
+keep AI scrapers away from small sites. powgate solves a related but different
+problem, and the defaults differ:
+
+|                       | powgate                                                       | Anubis                                                        |
+|-----------------------|---------------------------------------------------------------|---------------------------------------------------------------|
+| Default behaviour     | transparent; challenges only while the traffic looks like an attack (`auto`), or always (`always`) | challenges according to a bot policy; the default policy challenges every client that looks like a browser |
+| What decides          | built in: request and upstream `404` rates of the proxied traffic, per site and per route, with levels and hysteresis | policy rules on User-Agent, path, headers and expressions, with weights and thresholds; expressions can also use the system load average (the default policy ships such rules commented out) |
+| Challenge             | SHA-256 proof-of-work in 4 puzzles                            | several methods, including SHA-256 proof-of-work and a meta-refresh challenge |
+| State                 | HMAC-signed challenges and tokens, counters in memory; nothing to set up | a storage backend for temporary data: in memory by default, or bbolt, S3-compatible storage or Valkey |
+| Integration           | reverse proxy                                                 | reverse proxy, or subrequest authentication next to your proxy |
+| Language and license  | Rust, MIT                                                     | Go, MIT                                                       |
+| Maturity              | v0.1, experimental                                            | mature and widely deployed                                    |
+
+If you want always-on filtering of scrapers with a rich policy language, Anubis is
+the more complete and proven choice. powgate aims at a different trade-off: a site
+that nobody notices is protected until it is attacked, with nothing but a secret
+to share between instances. (Comparison as of December 2026; if something here is
+outdated or unfair, please open an issue.)
+
+## Roadmap
+
+Ideas for releases after v0.1, in no particular order and without promises:
+
+- ForwardAuth / `auth_request` mode, so that powgate can run beside a proxy
+- a WebAssembly solver, and memory-hard puzzles (Argon2 or scrypt) as an option
+- a Prometheus `/metrics` endpoint
+- triggers based on upstream latency and the rate of `5xx` responses
+- search engine address lists (Google, Bing) and reverse DNS verification
+- built-in TLS with rustls and ACME
+- a concurrency limit for the upstream (load shedding)
+- key rotation
+
+## Contributing, security and license
+
+- Contributions are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) explains the setup
+  and the checks CI runs. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+- Please report vulnerabilities privately, as described in
+  [SECURITY.md](SECURITY.md), and not in public issues.
+- powgate is licensed under the [MIT License](LICENSE).

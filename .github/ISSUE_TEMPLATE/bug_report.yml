@@ -1,0 +1,64 @@
+name: Bug report
+description: Something does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a problem.
+        **Security vulnerabilities do not belong here:** please follow [SECURITY.md](https://github.com/dizayn16/powgate/blob/main/SECURITY.md) instead.
+        Never paste your HMAC secret (`POWGATE_SECRET` or the `secret_file` contents) or real visitor IP addresses.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The smallest setup that shows the problem, for example `curl -i` commands.
+      placeholder: |
+        1. Start powgate with the configuration below
+        2. curl -i -H 'Accept: text/html' http://127.0.0.1:8080/
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: powgate version
+      description: Output of `powgate --version`, or the commit if you built from source.
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How do you run powgate?
+      options:
+        - Release binary
+        - Docker image built from the Dockerfile
+        - Built from source
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system and CPU architecture; front proxy and its version (Caddy, Nginx, ...); browser if the challenge page is involved.
+      placeholder: Debian 13 x86_64, Nginx 1.26, Firefox 140
+  - type: textarea
+    id: config
+    attributes:
+      label: Configuration
+      description: Your powgate configuration, with anything private removed.
+      render: yaml
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant log output, ideally with `RUST_LOG=powgate=debug`. Remove private data.
+      render: text

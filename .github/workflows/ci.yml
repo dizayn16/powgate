@@ -60,3 +60,36 @@ jobs:
         with:
           persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  msrv:
+    name: Minimum supported Rust version (1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # When `rust-version` changes, update this job (name, check and toolchain).
+      - name: rust-version in Cargo.toml is 1.89
+        run: grep -qx 'rust-version = "1.89"' Cargo.toml
+      - name: Install Rust 1.89
+        run: |
+          rustup toolchain install 1.89 --profile minimal --no-self-update
+          rustup override set 1.89
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo check
+        run: cargo check --locked --all-targets
+
+  docker:
+    name: Docker image (build only, not pushed)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build
+        run: docker build --tag powgate:ci .
+      # Proves that the static binary starts on the distroless base image.
+      - name: Smoke test
+        run: docker run --rm powgate:ci --version
+      - name: Runs as a non-root user
+        run: test "$(docker image inspect --format '{{.Config.User}}' powgate:ci)" = "65532:65532"
