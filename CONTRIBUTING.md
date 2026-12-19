@@ -1,0 +1,129 @@
+# Contributing to powgate
+
+Thank you for your interest in powgate! Bug reports, documentation fixes and code
+are all welcome. For larger changes, please open an issue first so that we can
+agree on the approach before you invest time in it.
+
+Security problems are the exception: please report them privately as described in
+[SECURITY.md](SECURITY.md), not in an issue.
+
+## Development setup
+
+You need:
+
+- **Rust** through [rustup](https://rustup.rs/): the stable toolchain with
+  `rustfmt` and `clippy`. The minimum supported Rust version (MSRV) is **1.89**
+  (`rust-version` in `Cargo.toml`); install it with
+  `rustup toolchain install 1.89` to run the MSRV check.
+- **Node.js** (a current LTS release) for the JavaScript tests. They use only
+  Node's built-in test runner; there is nothing to `npm install`.
+- **Python 3.9 or later** for the test vector generator. It uses only the standard
+  library.
+- Optional: [cargo-deny](https://github.com/EmbarkStudios/cargo-deny)
+  (`cargo install --locked cargo-deny`) and Docker, to run the remaining CI checks
+  locally.
+
+```sh
+git clone https://github.com/dizayn16/powgate.git
+cd powgate
+rustup component add rustfmt clippy
+cargo build
+```
+
+## Checks
+
+CI runs these checks on every pull request and on `main`
+([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Please run them before
+you open a pull request:
+
+```sh
+# Rust (fmt, clippy, test)
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --all-targets --locked
+cargo test --doc --locked
+
+# JavaScript tests and test vectors
+node --test assets/tests/*.test.mjs
+python3 docs/vectors/gen_vectors.py --check
+
+# cargo-deny (advisories, licenses, sources)
+cargo deny check
+
+# Minimum supported Rust version
+cargo +1.89 check --locked --all-targets
+
+# Docker image (build only)
+docker build --tag powgate:ci .
+docker run --rm powgate:ci --version
+```
+
+`--locked` makes Cargo fail instead of silently changing `Cargo.lock`. If you change
+dependencies, commit the updated `Cargo.lock`.
+
+## Trying it locally
+
+```sh
+python3 -m http.server 3000 &      # a stand-in application
+cat > config.yaml <<'EOF'
+upstream: "http://127.0.0.1:3000"
+admin_listen: "127.0.0.1:9090"
+mode: always                       # challenge even without an attack
+EOF
+cargo run -- --config config.yaml
+```
+
+Then open <http://127.0.0.1:8080/> in a browser, or look at the raw responses with
+`curl -i -H 'Accept: text/html' http://127.0.0.1:8080/`. `config.yaml` is listed in
+`.gitignore`. Without a secret, powgate generates one at startup and logs a
+warning, which is fine for local testing.
+
+## Changing the protocol
+
+[`docs/PROTOCOL.md`](docs/PROTOCOL.md) is the contract between the Rust server and
+the JavaScript client, and [`docs/vectors/vectors.json`](docs/vectors/vectors.json)
+is its executable form. Any change to what is signed, parsed, sent or accepted must
+update, **in the same pull request**:
+
+1. `docs/PROTOCOL.md`;
+2. `docs/vectors/gen_vectors.py`, the independent reference implementation, with
+   test cases for the new rule (including inputs that must be rejected);
+3. `docs/vectors/vectors.json`, regenerated with `python3 docs/vectors/gen_vectors.py`
+   (never edit it by hand; CI checks that it matches the generator);
+4. the Rust and JavaScript implementations and their tests.
+
+## Changing the configuration
+
+Keep [`docs/CONFIG.md`](docs/CONFIG.md), [`config.example.yaml`](config.example.yaml)
+and the `Default` implementations in `src/config.rs` in agreement. Unknown keys are
+errors, so a renamed key breaks existing configurations; mention it in
+`CHANGELOG.md`.
+
+## Code guidelines
+
+- `unsafe` code is forbidden (`#![forbid(unsafe_code)]`).
+- Nothing that handles request data may panic: no `unwrap()` or `expect()` outside
+  tests (Clippy warns about `unwrap()`), no unchecked indexing or arithmetic on
+  untrusted values. Add tests for inputs that must be rejected, not only for the
+  happy path.
+- Secrets and MACs are compared in constant time.
+- Only `src/server/` talks to the network; the other modules work on plain values
+  and take the current time as a parameter, so they stay easy to test.
+- New dependencies need a good reason and must pass `cargo deny check` (see
+  [`deny.toml`](deny.toml) for the accepted licenses).
+
+## Language, commits and pull requests
+
+- Code, comments, documentation, commit messages and pull request descriptions are
+  written in **English**. [`README.tr.md`](README.tr.md) is the Turkish version of
+  the README; if you change `README.md` and cannot update the Turkish text, say so
+  in the pull request.
+- Write commit messages in the imperative mood ("Add …", "Fix …"), with a short
+  first line and a body that explains why when it is not obvious.
+- Keep each pull request focused on one change, and add an entry under
+  "Unreleased" in [`CHANGELOG.md`](CHANGELOG.md) for user-visible changes.
+
+## License
+
+powgate is licensed under the [MIT License](LICENSE). By contributing, you agree
+that your contributions are licensed under the same terms.
