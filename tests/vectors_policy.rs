@@ -244,7 +244,8 @@ fn suspicious_path_cases() {
 fn route_match_cases() {
     let v = vectors();
     // (number of routes, number of cases) of each route table.
-    let sizes = [(4, 46), (4, 19), (3, 15), (3, 22), (3, 9), (2, 7)];
+    let sizes = [(4, 46), (4, 19), (3, 15), (3, 22), (3, 9), (4, 19), (2, 7)];
+    let mut targets = 0;
     let tables = cases(&v, "route_match_cases", sizes.len());
     for (table, (n_routes, n_cases)) in tables.iter().zip(sizes) {
         let routes: Vec<Route> = cases(table, "routes", n_routes)
@@ -263,6 +264,14 @@ fn route_match_cases() {
             .collect();
         for case in cases(table, "cases", n_cases) {
             let path = bytes(&case["path"]);
+            // A case with a request target pins that only its path component, the
+            // part before `?`, is matched.
+            if let Some(target) = case.get("target") {
+                let target = bytes(target);
+                let before_query = target.split(|&b| b == b'?').next().unwrap_or_default();
+                assert_eq!(before_query, &path[..], "{case}");
+                targets += 1;
+            }
             assert_eq!(
                 match_route(&path, &routes),
                 route_match(&case["expected"]),
@@ -270,6 +279,7 @@ fn route_match_cases() {
             );
         }
     }
+    assert_eq!(targets, 2, "cases with a request target");
 }
 
 #[test]

@@ -728,14 +728,17 @@ def normalize_windows(path):
 
 def match_route(path, routes):
     """The first route that matches under its own rule: a `pass` route matches the
-    raw path (byte-wise prefix, path not suspicious); any other route matches when
-    N1(path), N-infinity(path) or Nw(path) starts with N1(prefix), or
-    N-infinity(path) starts with N-infinity(prefix)."""
+    raw path when the path starts with the prefix at a segment boundary (the prefix
+    ends with '/', or the path ends or continues with '/' right after it) and is not
+    suspicious; any other route matches when N1(path), N-infinity(path) or Nw(path)
+    starts with N1(prefix), or N-infinity(path) starts with N-infinity(prefix)."""
     forms = (normalize_path(path), normalize_decoded(path), normalize_windows(path))
     for i, (prefix, action) in enumerate(routes):
         prefix = prefix.encode("ascii")
         if action == "pass":
-            matched = path.startswith(prefix) and not is_suspicious_path(path)
+            under = path.startswith(prefix) and (
+                prefix.endswith(b"/") or path[len(prefix):len(prefix) + 1] in (b"", b"/"))
+            matched = under and not is_suspicious_path(path)
         else:
             matched = (any(form.startswith(normalize_path(prefix)) for form in forms)
                        or forms[1].startswith(normalize_decoded(prefix)))
@@ -1650,6 +1653,13 @@ def section_path_variants():
     return out
 
 
+class Target(object):
+    """A request target with a query, in a route table of section_route_matches."""
+
+    def __init__(self, value):
+        self.value = value
+
+
 def section_route_matches():
     """Several route tables: `pass`, `ratelimit` and `challenge` routes in
     different orders, each with the paths it is checked against."""
@@ -1672,7 +1682,8 @@ def section_route_matches():
                 (b"/search", hit(2, "challenge")),
                 (b"/searchable", hit(2, "challenge")),
                 (b"/static/app.js", hit(3, "pass")),
-                (b"/staticfiles/x", hit(3, "pass")),
+                # A pass prefix is matched up to a segment boundary only.
+                (b"/staticfiles/x", "default"),
                 (b"/%61pi/v1", hit(0, "ratelimit")),
                 (b"/", "default"),
                 (b"//api/v1", hit(0, "ratelimit")),
@@ -1806,6 +1817,34 @@ def section_route_matches():
             ],
         ),
         (
+            # A pass prefix is a path-segment prefix: without a trailing slash it
+            # matches the path itself and what is below it, never a longer name.
+            # Prefixes of ratelimit and challenge routes are string prefixes.
+            [("/oauth/callback", "pass"), ("/webhooks/", "pass"), ("/api", "ratelimit"),
+             ("/search", "challenge")],
+            [
+                (b"/oauth/callback", hit(0, "pass")),
+                (Target(b"/oauth/callback?code=1&state=xyz"), hit(0, "pass")),
+                (b"/oauth/callback/", hit(0, "pass")),
+                (b"/oauth/callback/x", hit(0, "pass")),
+                (b"/oauth/callback-x", "default"),
+                (b"/oauth/callbackx", "default"),
+                (b"/oauth/callback;jsessionid=1", "default"),
+                (b"/oauth/callback.", "default"),
+                (b"/oauth/callback%2Fx", "default"),
+                (b"/oauth/callback/../x", "default"),
+                (b"/OAuth/callback", "default"),
+                (b"/webhooks/github", hit(1, "pass")),
+                (b"/webhooks/github-x", hit(1, "pass")),
+                (b"/webhooks", "default"),
+                (b"/api", hit(2, "ratelimit")),
+                (b"/apix", hit(2, "ratelimit")),
+                (b"/api-v2/x", hit(2, "ratelimit")),
+                (b"/searchable", hit(3, "challenge")),
+                (Target(b"/search?q=oauth"), hit(3, "challenge")),
+            ],
+        ),
+        (
             # The first route that matches under any normal form wins.
             [("/v1.", "challenge"), ("/v1/", "ratelimit")],
             [
@@ -1823,9 +1862,15 @@ def section_route_matches():
     for routes, cases in tables:
         out_cases = []
         for path, expected in cases:
+            entry = {}
+            if isinstance(path, Target):
+                # Only the path component of the request target is matched.
+                target = path.value
+                path = target.split(b"?", 1)[0]
+                entry["target"] = text_or_hex(target)
             got = match_route(path, routes)
             assert got == expected, (path, got, expected)
-            out_cases.append({"path": text_or_hex(path), "expected": expected})
+            out_cases.append({"path": text_or_hex(path), **entry, "expected": expected})
         out.append({
             "routes": [{"prefix": p, "action": a} for p, a in routes],
             "cases": out_cases,
