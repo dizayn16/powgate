@@ -11,8 +11,14 @@ listed here.
   `serde-saphyr` (3.x).
 * **Unknown keys are errors**, at every level, so typos cannot silently fall back to
   defaults. Duplicate keys are errors too.
-* Every key is optional except `upstream`. `null` (or `~`) means "absent" for keys
-  whose default is "none".
+* Every key is optional except `upstream`. To use a default, leave the key out.
+* `null` (written `null`, `~` or as an empty value) is accepted only for
+  `admin_listen`, `secret_file`, `limits.per_block_rps` and `limits.per_block_burst`;
+  for any other key it is an error. `admin_listen: null` and `secret_file: null` mean
+  the same as leaving the key out. `limits.per_block_rps: null` disables the
+  per-IP-block cap, whereas leaving it out keeps the default of 300;
+  `limits.per_block_burst` may only be `null` when the cap is disabled (see
+  [`limits`](#limits)).
 * Errors name the key path, for example `adaptive.levels[1].bits` or
   `routes[2].prefix`.
 
@@ -81,11 +87,14 @@ limits. Raise it if large NATs sit in front of your users.
 
 **Memory bound.** Every limiter (per token, per block, verify, and each `ratelimit`
 route) holds at most `max_keys` keys. When a new key arrives at capacity, the
-limiter drops expired keys (at most once per second); if it is still full, the
-request is checked against one shared overflow bucket with the quota of a single
-key, and powgate logs a warning (at most once a minute per limiter). An attacker
-rotating IPv6 /64 blocks therefore cannot grow memory without bound, at the cost of
-sharing one bucket while the table is full.
+limiter drops expired keys (keys whose state equals a fresh one). This cleanup runs
+inline, on the request that found the limiter full, at most once per second per
+limiter; it scans every key, so its cost is proportional to the number of keys
+(up to `max_keys`) and that one request per second waits for it. If the limiter is
+still full, the request is checked against one shared overflow bucket with the
+quota of a single key, and powgate logs a warning (at most once a minute per
+limiter). An attacker rotating IPv6 /64 blocks therefore cannot grow memory without
+bound, at the cost of sharing one bucket while the table is full.
 
 ### `adaptive`
 
@@ -95,7 +104,7 @@ window and picks a protection level; level 0 means fully transparent.
 | Key          | Type     | Default | Validation | Meaning |
 |--------------|----------|---------|------------|---------|
 | `window`     | duration | `10s`   | whole seconds, 1s–300s | Length of the sliding window (1-second buckets) the rates are averaged over. |
-| `cooldown`   | duration | `5m`    | whole seconds, 1s–24h | How long the current level must stay calm before it drops by one. Each further step down needs another full cooldown. |
+| `cooldown`   | duration | `5m`    | whole seconds, 1s–24h | How long the current level must stay calm before it drops by one. Each further step down needs another full cooldown plus one tick (see below). |
 | `hysteresis` | number   | `0.7`   | `0 < hysteresis ≤ 1` | Factor of the calm rule below: a rate counts as calm when it is below `hysteresis ×` its threshold. |
 | `max_bits`   | integer  | `22`    | 8–32 | Upper limit for every `bits` value, global and per route. |
 | `levels`     | list     | two levels, below | 1–8 entries; `bits` strictly increasing | Level 1 is the first entry, level 2 the second, and so on. |
@@ -140,7 +149,13 @@ Behaviour (full definition in `src/adaptive.rs`):
   challenges are not counted, so replaying a solution cannot lower the level. With
   the default level 1, calm means fewer than 140 requests and fewer than 21
   upstream 404s per second.
-* After `cooldown` of uninterrupted calm the level drops by one.
+* After `cooldown` of uninterrupted calm the level drops by one. The calm timer
+  starts again at the next tick, so each step down takes one `cooldown` plus one
+  tick: with the defaults, level 2 is back at 0 about 10 minutes after traffic
+  becomes calm.
+* The engine works in one-second ticks: rates, levels and the calm timer only change
+  at a tick. The metrics that the admin endpoint `/status` reports are those of the
+  last tick, so they can be up to one second old.
 
 Known effects:
 

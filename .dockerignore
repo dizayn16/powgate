@@ -1,0 +1,9 @@
+# Send only what the Dockerfile copies to the build context. Everything else stays
+# out, in particular local configuration, secrets, build output and .git.
+# If the build ever needs another path (for example a build.rs), add it here and in
+# the Dockerfile.
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!assets/

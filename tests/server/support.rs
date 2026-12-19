@@ -1,0 +1,524 @@
+//! Test harness: a dummy upstream, an in-process powgate on ephemeral ports, and
+//! small HTTP clients (hyper for ordinary requests, raw TCP for the rest).
+
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bytes::Bytes;
+use http::{HeaderMap, Request, Response, StatusCode};
+use http_body_util::channel::Channel;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt as _, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use powgate::clientip::{ClientContext, IpBlock};
+use powgate::config::{Config, Secret};
+use powgate::pow::{self, Challenge, VerifyRequest};
+use powgate::server::Server;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, oneshot};
+use tokio::task::JoinHandle;
+
+/// Host header sent by default.
+pub const HOST: &str = "app.example";
+
+/// The dummy application behind powgate.
+///
+/// * `/sse`: `text/event-stream`; sends `data: first`, waits for
+///   [`Upstream::release_sse`], sends `data: second`, ends.
+/// * `/slow?ms=N`: answers after N milliseconds (default 3000).
+/// * `/ws` with an `Upgrade` header: `101`, then echoes every byte. The response
+///   reports the `Connection` and `Upgrade` lines it saw as `x-seen-connection` and
+///   `x-seen-upgrade`.
+/// * `/missing...`: `404` with the echo body.
+/// * anything else: `200` with a JSON echo of the request (method, target, header
+///   lines, body), plus hop-by-hop headers and two `Set-Cookie` lines.
+pub struct Upstream {
+    pub addr: SocketAddr,
+    /// Requests received.
+    pub hits: Arc<AtomicUsize>,
+    /// Lets `/sse` send its second event.
+    pub release_sse: Arc<Notify>,
+}
+
+impl Upstream {
+    pub async fn start() -> Upstream {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let release_sse = Arc::new(Notify::new());
+        let (task_hits, task_release) = (Arc::clone(&hits), Arc::clone(&release_sse));
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    continue;
+                };
+                let (hits, release) = (Arc::clone(&task_hits), Arc::clone(&task_release));
+                tokio::spawn(async move {
+                    let service = service_fn(move |request| {
+                        upstream_handler(request, Arc::clone(&hits), Arc::clone(&release))
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .with_upgrades()
+                        .await;
+                });
+            }
+        });
+        Upstream {
+            addr,
+            hits,
+            release_sse,
+        }
+    }
+
+    pub fn hits(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+}
+
+type UpstreamBody = BoxBody<Bytes, Infallible>;
+
+async fn upstream_handler(
+    mut request: Request<Incoming>,
+    hits: Arc<AtomicUsize>,
+    release_sse: Arc<Notify>,
+) -> Result<Response<UpstreamBody>, Infallible> {
+    hits.fetch_add(1, Ordering::SeqCst);
+    let path = request.uri().path().to_owned();
+
+    if path == "/sse" {
+        let (mut sender, body) = Channel::<Bytes, Infallible>::new(4);
+        tokio::spawn(async move {
+            let _ = sender
+                .send_data(Bytes::from_static(b"data: first\n\n"))
+                .await;
+            release_sse.notified().await;
+            let _ = sender
+                .send_data(Bytes::from_static(b"data: second\n\n"))
+                .await;
+        });
+        let response = Response::builder()
+            .header("content-type", "text/event-stream")
+            .header("cache-control", "no-cache")
+            .body(body.boxed())
+            .unwrap();
+        return Ok(response);
+    }
+
+    if path == "/slow" {
+        let ms = request
+            .uri()
+            .query()
+            .and_then(|query| query.strip_prefix("ms="))
+            .and_then(|ms| ms.parse().ok())
+            .unwrap_or(3000);
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+
+    if path == "/ws" && request.headers().contains_key("upgrade") {
+        let seen = |name: &str| {
+            let lines: Vec<String> = request
+                .headers()
+                .get_all(name)
+                .iter()
+                .map(|value| value.to_str().unwrap().to_owned())
+                .collect();
+            lines.join(" | ")
+        };
+        let (connection, upgrade) = (seen("connection"), seen("upgrade"));
+        let on_upgrade = hyper::upgrade::on(&mut request);
+        tokio::spawn(async move {
+            if let Ok(upgraded) = on_upgrade.await {
+                let (mut reader, mut writer) = tokio::io::split(TokioIo::new(upgraded));
+                let _ = tokio::io::copy(&mut reader, &mut writer).await;
+            }
+        });
+        let response = Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("x-seen-connection", connection)
+            .header("x-seen-upgrade", upgrade)
+            .body(Full::new(Bytes::new()).boxed())
+            .unwrap();
+        return Ok(response);
+    }
+
+    let status = if path.starts_with("/missing") {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::OK
+    };
+    let method = request.method().to_string();
+    let target = request.uri().to_string();
+    let headers: Vec<Value> = request
+        .headers()
+        .iter()
+        .map(|(name, value)| json!([name.as_str(), String::from_utf8_lossy(value.as_bytes())]))
+        .collect();
+    let body = request.into_body().collect().await.unwrap().to_bytes();
+    let echo = json!({
+        "method": method,
+        "target": target,
+        "headers": headers,
+        "body": String::from_utf8_lossy(&body),
+    });
+    let response = Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .header("x-upstream", "yes")
+        .header("connection", "x-up-hop")
+        .header("x-up-hop", "1")
+        .header("keep-alive", "timeout=5")
+        .header("set-cookie", "a=1")
+        .header("set-cookie", "b=2")
+        .body(Full::new(Bytes::from(echo.to_string())).boxed())
+        .unwrap();
+    Ok(response)
+}
+
+/// The request as the upstream saw it (the JSON echo).
+pub struct Echo(pub Value);
+
+impl Echo {
+    pub fn method(&self) -> &str {
+        self.0["method"].as_str().unwrap()
+    }
+
+    pub fn target(&self) -> &str {
+        self.0["target"].as_str().unwrap()
+    }
+
+    pub fn body(&self) -> &str {
+        self.0["body"].as_str().unwrap()
+    }
+
+    /// Every line of header `name`.
+    pub fn all(&self, name: &str) -> Vec<String> {
+        self.0["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|pair| pair[0] == name)
+            .map(|pair| pair[1].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// The only line of header `name`, `None` if absent; panics on several lines.
+    pub fn one(&self, name: &str) -> Option<String> {
+        let mut lines = self.all(name);
+        assert!(lines.len() <= 1, "{name} appears {} times", lines.len());
+        lines.pop()
+    }
+}
+
+/// An in-process powgate in front of a dummy upstream.
+pub struct Gate {
+    pub addr: SocketAddr,
+    pub admin: SocketAddr,
+    pub upstream: Upstream,
+    pub secret: Secret,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<anyhow::Result<()>>>,
+}
+
+/// A configuration with ephemeral listeners, the admin API, `127.0.0.1` as the only
+/// trusted proxy (so tests choose client addresses with `X-Forwarded-For`), and the
+/// given extra top-level keys.
+pub fn yaml(upstream: SocketAddr, extra: &str) -> String {
+    format!(
+        "listen: \"127.0.0.1:0\"\nupstream: \"http://{upstream}\"\n\
+         admin_listen: \"127.0.0.1:0\"\ntrusted_proxies: [\"127.0.0.1/32\"]\n{extra}"
+    )
+}
+
+/// `mode: always` with one cheap level (8 bits), for gate tests.
+pub const ALWAYS: &str = "mode: always\nadaptive:\n  levels:\n    - { bits: 8, rps: 1000000 }\n";
+
+impl Gate {
+    /// powgate with `yaml(upstream, extra)` in front of a new dummy upstream.
+    pub async fn start(extra: &str) -> Gate {
+        let upstream = Upstream::start().await;
+        let config = yaml(upstream.addr, extra);
+        Gate::start_config(upstream, &config).await
+    }
+
+    /// powgate with a complete YAML configuration.
+    pub async fn start_config(upstream: Upstream, config: &str) -> Gate {
+        let config = Config::from_yaml_str(config).unwrap();
+        let secret = Secret::generate().unwrap();
+        let server = Server::bind(config, secret.clone()).await.unwrap();
+        let addr = server.local_addr();
+        let admin = server.admin_addr().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(server.serve(async {
+            let _ = stopped.await;
+        }));
+        Gate {
+            addr,
+            admin,
+            upstream,
+            secret,
+            stop: Some(stop),
+            task: Some(task),
+        }
+    }
+
+    /// Starts the graceful shutdown and returns the server task.
+    pub fn begin_shutdown(&mut self) -> JoinHandle<anyhow::Result<()>> {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        self.task.take().unwrap()
+    }
+
+    pub async fn send(&self, request: Request<Full<Bytes>>) -> Reply {
+        send(self.addr, request).await
+    }
+
+    pub async fn admin(&self, request: Request<Full<Bytes>>) -> Reply {
+        send(self.admin, request).await
+    }
+
+    /// The `/status` document of the admin API.
+    pub async fn status(&self) -> Value {
+        let reply = self
+            .admin(request("GET", "/status", &[("host", "localhost")], ""))
+            .await;
+        assert_eq!(reply.status, StatusCode::OK);
+        reply.json()
+    }
+
+    /// Fetches a challenge page as a navigation with `headers`, solves it and
+    /// submits the solution with the same headers; returns the cookie pair
+    /// (`powgate=v1...`) of the `Set-Cookie` answer.
+    pub async fn obtain_token(&self, headers: &[(&str, &str)]) -> String {
+        let page = self.send(navigation("/page", headers)).await;
+        assert_eq!(
+            page.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            page.text()
+        );
+        let body = solve(&challenge_json(&page.text()));
+        let reply = self.send(verify_request(headers, &body)).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+        let set_cookie = reply.header("set-cookie");
+        set_cookie.split(';').next().unwrap().to_owned()
+    }
+}
+
+/// A response with its complete body.
+#[derive(Debug)]
+pub struct Reply {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+}
+
+impl Reply {
+    /// The only line of header `name`; panics if absent or repeated.
+    pub fn header(&self, name: &str) -> String {
+        let mut lines = self.headers.get_all(name).iter();
+        let value = lines
+            .next()
+            .unwrap_or_else(|| panic!("no {name} header in {:?}", self.headers));
+        assert!(lines.next().is_none(), "several {name} headers");
+        value.to_str().unwrap().to_owned()
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.headers.contains_key(name)
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8(self.body.to_vec()).unwrap()
+    }
+
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|error| panic!("{error}: {:?}", self.body))
+    }
+
+    pub fn echo(&self) -> Echo {
+        assert!(self.has("x-upstream"), "not an upstream response: {self:?}");
+        Echo(self.json())
+    }
+
+    /// Asserts a powgate JSON error.
+    pub fn assert_error(&self, status: StatusCode, code: &str) {
+        assert_eq!(self.status, status, "{self:?}");
+        assert_eq!(self.header("content-type"), "application/json");
+        assert_eq!(self.header("cache-control"), "no-store");
+        assert_eq!(self.header("x-content-type-options"), "nosniff");
+        assert_eq!(self.text(), format!(r#"{{"error":"{code}"}}"#));
+    }
+}
+
+/// Sends `request` on a new connection and reads the whole response.
+pub async fn send(addr: SocketAddr, request: Request<Full<Bytes>>) -> Reply {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let response = sender.send_request(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let body = body.collect().await.unwrap().to_bytes();
+    Reply {
+        status: parts.status,
+        headers: parts.headers,
+        body,
+    }
+}
+
+/// A request; `Host: app.example` is added unless `headers` has a `host`.
+pub fn request(
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Request<Full<Bytes>> {
+    let mut builder = Request::builder().method(method).uri(target);
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+    {
+        builder = builder.header("host", HOST);
+    }
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder
+        .body(Full::new(Bytes::from(body.to_owned())))
+        .unwrap()
+}
+
+/// `GET` with `Accept: text/html` (a navigation) plus `headers`.
+pub fn navigation(target: &str, headers: &[(&str, &str)]) -> Request<Full<Bytes>> {
+    let mut all = vec![("accept", "text/html,application/xhtml+xml")];
+    all.extend_from_slice(headers);
+    request("GET", target, &all, "")
+}
+
+/// `GET` with `Accept: application/json` (not a navigation) plus `headers`.
+pub fn api(target: &str, headers: &[(&str, &str)]) -> Request<Full<Bytes>> {
+    let mut all = vec![("accept", "application/json")];
+    all.extend_from_slice(headers);
+    request("GET", target, &all, "")
+}
+
+/// `POST /.powgate/verify` with `Content-Type: application/json`.
+pub fn verify_request(headers: &[(&str, &str)], body: &str) -> Request<Full<Bytes>> {
+    let mut all = vec![("content-type", "application/json")];
+    all.extend_from_slice(headers);
+    request("POST", "/.powgate/verify", &all, body)
+}
+
+/// The challenge JSON embedded in a challenge page, as text.
+pub fn challenge_text(page: &str) -> String {
+    let open = r#"<script id="powgate-challenge" type="application/json">"#;
+    let start = page.find(open).unwrap() + open.len();
+    let end = start + page[start..].find("</script>").unwrap();
+    page[start..end].to_owned()
+}
+
+/// The challenge JSON embedded in a challenge page.
+pub fn challenge_json(page: &str) -> Value {
+    serde_json::from_str(&challenge_text(page)).unwrap()
+}
+
+fn decode<const N: usize>(text: &Value) -> [u8; N] {
+    URL_SAFE_NO_PAD
+        .decode(text.as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap()
+}
+
+/// Solves a challenge with the reference solver; returns the verify body.
+pub fn solve(challenge: &Value) -> String {
+    let seed = decode::<32>(&challenge["seed"]);
+    let bits = u8::try_from(challenge["bits"].as_u64().unwrap()).unwrap();
+    VerifyRequest {
+        ts: challenge["ts"].as_u64().unwrap(),
+        bits,
+        rand: decode::<16>(&challenge["rand"]),
+        seed,
+        nonces: pow::solve(&seed, bits),
+    }
+    .to_json()
+}
+
+/// A challenge signed with `secret` for an arbitrary `bits` (the server would only
+/// issue its configured levels), as the server would compute it for `ip`, `host`
+/// and `user_agent`.
+pub fn craft_challenge(
+    secret: &Secret,
+    ip: &str,
+    host: &str,
+    user_agent: Option<&str>,
+    bits: u8,
+    ts: u64,
+) -> Challenge {
+    let ip: IpAddr = ip.parse().unwrap();
+    let ctx = ClientContext::new(
+        host.as_bytes(),
+        IpBlock::new(ip, 24, 64),
+        user_agent.map(str::as_bytes),
+    )
+    .unwrap();
+    Challenge::new(secret, &ctx, bits, ts, [7; 16])
+}
+
+/// Unix seconds.
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Writes `request` on a new connection and reads until the server closes it.
+pub async fn raw(addr: SocketAddr, request: &[u8]) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(request).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+        .await
+        .expect("the server did not close the connection")
+        .unwrap();
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+/// Reads from `stream` until the end of a response head; returns the head.
+pub async fn read_head(stream: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut byte))
+            .await
+            .expect("no response head")
+            .unwrap();
+        assert_eq!(n, 1, "connection closed inside a response head: {head:?}");
+        head.push(byte[0]);
+    }
+    String::from_utf8(head).unwrap()
+}
+
+/// A local address that refuses connections: an ephemeral port that was bound and
+/// released again. (A socket that stays bound without listening would reserve the
+/// port, but macOS lets connections to it time out instead of refusing them.)
+pub async fn closed_port() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    listener.local_addr().unwrap()
+}

@@ -1,0 +1,137 @@
+//! The admin API on `admin_listen` (PROTOCOL.md §7.9).
+
+use http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST};
+use http::request::Parts;
+use http::{HeaderValue, Method, Response, StatusCode};
+use hyper::body::Incoming;
+use serde_json::{Value, json};
+
+use super::body::ResBody;
+use super::headers::first;
+use super::respond;
+use super::state::State;
+use super::verify::read_body;
+use crate::adaptive::{Engine, EngineSnapshot, Mode, Requirement};
+use crate::config::ActionKind;
+use crate::policy::{self, RouteMatch};
+
+/// Longest accepted `PUT /mode` body.
+const MAX_MODE_BODY_LEN: usize = 64;
+
+pub(crate) async fn handle(state: &State, parts: Parts, body: Incoming) -> Response<ResBody> {
+    // DNS rebinding guard, before anything else.
+    if !policy::is_loopback_host(first(&parts.headers, &HOST)) {
+        return respond::json_error(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let read_only = parts.method == Method::GET || parts.method == Method::HEAD;
+    match parts.uri.path() {
+        "/healthz" if read_only => healthz(),
+        "/status" if read_only => status(state),
+        "/healthz" | "/status" => respond::method_not_allowed("GET, HEAD"),
+        "/mode" if parts.method == Method::PUT => set_mode(state, body).await,
+        "/mode" => respond::method_not_allowed("PUT"),
+        _ => respond::not_found(),
+    }
+}
+
+/// `200 ok\n`.
+fn healthz() -> Response<ResBody> {
+    let mut response = Response::new(ResBody::full("ok\n"));
+    let headers = response.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// `200` with the mode, every engine and the limiter statistics (informational; the
+/// shape may change before 1.0).
+fn status(state: &State) -> Response<ResBody> {
+    let adaptive = &state.adaptive;
+    let snapshot = adaptive.snapshot();
+    let routes: Vec<Value> = snapshot
+        .routes
+        .iter()
+        .filter_map(|(index, engine_snapshot)| {
+            let engine = adaptive.route_engine(*index)?;
+            let route = RouteMatch::Route {
+                index: *index,
+                action: ActionKind::Challenge,
+            };
+            let mut value = engine_json(engine, engine_snapshot, adaptive.requirement(route));
+            if let Value::Object(object) = &mut value {
+                object.insert("index".to_owned(), json!(index));
+                object.insert(
+                    "prefix".to_owned(),
+                    json!(state.config.routes.get(*index).map(|route| &route.prefix)),
+                );
+            }
+            Some(value)
+        })
+        .collect();
+    let limits = state.limits.stats();
+    let body = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_secs": state.started.elapsed().as_secs(),
+        "mode": snapshot.mode.as_str(),
+        "global": engine_json(
+            adaptive.global(),
+            &snapshot.global,
+            adaptive.requirement(RouteMatch::Default),
+        ),
+        "routes": routes,
+        "limiters": {
+            "per_token_keys": limits.per_token,
+            "per_block_keys": limits.per_block,
+            "verify_keys": limits.verify,
+            "route_keys": limits.routes,
+            "overflow_hits": limits.overflow_hits,
+        },
+    });
+    let mut response = Response::new(ResBody::full(body.to_string()));
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// One engine: its level (mode not applied) and window rates, plus `required`, the
+/// level and difficulty that requests it counts must meet once the mode is applied.
+fn engine_json(engine: &Engine, snapshot: &EngineSnapshot, required: Requirement) -> Value {
+    json!({
+        "level": snapshot.level,
+        "bits": engine.bits_at(snapshot.level),
+        "rps": snapshot.rps,
+        "not_found_per_sec": snapshot.not_found_per_sec,
+        "gated_per_sec": snapshot.gated_per_sec,
+        "calm_for_secs": snapshot.calm_for_secs,
+        "required": { "level": required.level, "bits": required.bits },
+    })
+}
+
+/// `PUT /mode`: `off`, `auto` or `always`, surrounding ASCII whitespace ignored.
+async fn set_mode(state: &State, body: Incoming) -> Response<ResBody> {
+    let mode = read_body(body, MAX_MODE_BODY_LEN, state.config.timeouts.header_read)
+        .await
+        .and_then(|body| {
+            std::str::from_utf8(body.trim_ascii())
+                .ok()
+                .and_then(|text| text.parse::<Mode>().ok())
+        });
+    let Some(mode) = mode else {
+        return respond::bad_request();
+    };
+    let previous = state.adaptive.mode();
+    state.adaptive.set_mode(mode);
+    if previous != mode {
+        tracing::warn!("protection mode changed from {previous} to {mode} through the admin API");
+    }
+    let mut response = Response::new(ResBody::empty());
+    *response.status_mut() = StatusCode::NO_CONTENT;
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
