@@ -4,15 +4,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context as _;
 use http::uri::Authority;
-use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 
 use super::assets::Assets;
+use super::capacity::Capacity;
 use super::netset::PrefixSet;
 use super::respond::Pages;
+use super::upload::UploadBody;
 use crate::adaptive::Adaptive;
 use crate::clientip::IpSet;
 use crate::config::{Config, Secret};
@@ -25,8 +26,16 @@ use crate::token::{Kid, TokenKey};
 /// closing at that moment.
 const UPSTREAM_POOL_IDLE: Duration = Duration::from_secs(1);
 
+/// hyper's per-connection buffer limit, inbound and to the upstream: at most this
+/// much data waits in powgate's buffers for a slow peer. Inbound it is also the
+/// largest request head (`431` beyond). hyper's minimum is 8 KiB.
+const MAX_BUF_SIZE: usize = 64 * 1024;
+
+/// Most header lines of a request head (hyper's default, set explicitly).
+const MAX_HEADERS: usize = 100;
+
 /// The upstream HTTP client: HTTP/1.1 over plain TCP, pooled.
-pub(crate) type UpstreamClient = Client<HttpConnector, Incoming>;
+pub(crate) type UpstreamClient = Client<HttpConnector, UploadBody>;
 
 /// Shared server state.
 pub(crate) struct State {
@@ -39,6 +48,8 @@ pub(crate) struct State {
     pub(crate) allowlist: PrefixSet,
     pub(crate) adaptive: Adaptive,
     pub(crate) limits: RateLimits,
+    /// Connection, in-flight and tunnel caps.
+    pub(crate) capacity: Capacity,
     pub(crate) client: UpstreamClient,
     /// `host:port` of the upstream, for request URIs.
     pub(crate) upstream: Authority,
@@ -66,6 +77,7 @@ impl State {
             .pool_idle_timeout(UPSTREAM_POOL_IDLE)
             // The client's `Host` is forwarded as received (PROTOCOL.md §7.8).
             .set_host(false)
+            .http1_max_buf_size(MAX_BUF_SIZE)
             .build(connector);
 
         let mut http = http1::Builder::new();
@@ -73,7 +85,11 @@ impl State {
             // hyper's single header timeout also runs between keep-alive requests;
             // `conn` implements `header_read` and `idle` separately instead.
             .header_read_timeout(None)
-            .keep_alive(true);
+            .keep_alive(true)
+            .max_buf_size(MAX_BUF_SIZE)
+            // `max_buf_size` alone only stops heads that are still incomplete.
+            .max_header_size(MAX_BUF_SIZE)
+            .max_headers(MAX_HEADERS);
 
         Ok(State {
             key: TokenKey {
@@ -84,6 +100,7 @@ impl State {
             allowlist: PrefixSet::new(&IpSet::new(config.allowlist.iter().copied())),
             adaptive,
             limits,
+            capacity: Capacity::new(&config.limits),
             client,
             upstream,
             assets: Assets::new()?,

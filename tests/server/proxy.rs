@@ -71,10 +71,6 @@ async fn level_0_is_transparent() {
         Some("front.example")
     );
     assert_eq!(echo.one("x-forwarded-proto").as_deref(), Some("https"));
-    assert_eq!(
-        echo.one("forwarded").as_deref(),
-        Some("for=192.0.2.60;proto=http")
-    );
     assert_eq!(echo.one("user-agent").as_deref(), Some("test-agent"));
     assert_eq!(echo.one("x-custom").as_deref(), Some("kept"));
     assert_eq!(echo.one("content-length").as_deref(), Some("5"));
@@ -88,6 +84,8 @@ async fn level_0_is_transparent() {
         "proxy-connection",
         "upgrade",
         "transfer-encoding",
+        // Not hop-by-hop, but never forwarded either.
+        "forwarded",
     ] {
         assert!(echo.all(hop).is_empty(), "{hop} was forwarded upstream");
     }
@@ -336,4 +334,162 @@ async fn upstream_status_and_reason_pass_through() {
     let reply = gate.send(api("/missing/page", &[])).await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
     assert_eq!(reply.echo().target(), "/missing/page");
+}
+
+/// Headers that a client sends to influence the upstream.
+const SPOOFED: [(&str, &str); 9] = [
+    ("expect", "100-continue"),
+    ("x-original-url", "/admin"),
+    ("x-rewrite-url", "/admin"),
+    ("forwarded", "for=192.0.2.60;proto=https"),
+    ("x-forwarded-port", "443"),
+    ("x-forwarded-prefix", "/app"),
+    ("x-forwarded-server", "front.example"),
+    ("x-forwarded-ssl", "on"),
+    ("x-forwarded-scheme", "https"),
+];
+
+/// Sends `SPOOFED` through `gate` and returns the upstream's view.
+async fn spoofed_echo(gate: &Gate) -> Echo {
+    let reply = gate.send(request("PUT", "/echo", &SPOOFED, "hello")).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let echo = reply.echo();
+    assert_eq!(echo.body(), "hello");
+    echo
+}
+
+#[tokio::test]
+async fn trusted_proxy_keeps_its_forwarding_headers() {
+    // `yaml()` trusts 127.0.0.1.
+    let gate = Gate::start("").await;
+    let echo = spoofed_echo(&gate).await;
+    for name in ["expect", "x-original-url", "x-rewrite-url", "forwarded"] {
+        assert!(echo.all(name).is_empty(), "{name} was forwarded");
+    }
+    for (name, value) in &SPOOFED[4..] {
+        assert_eq!(echo.one(name).as_deref(), Some(*value), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn untrusted_client_cannot_send_forwarding_headers() {
+    let upstream = Upstream::start().await;
+    let config = yaml(upstream.addr, "")
+        .replace("trusted_proxies: [\"127.0.0.1/32\"]", "trusted_proxies: []");
+    let gate = Gate::start_config(upstream, &config).await;
+    let echo = spoofed_echo(&gate).await;
+    for (name, _) in SPOOFED {
+        assert!(echo.all(name).is_empty(), "{name} was forwarded");
+    }
+}
+
+/// Sends a chunked `POST /echo` head on a new connection.
+async fn start_upload(addr: std::net::SocketAddr) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            b"POST /echo HTTP/1.1\r\nHost: app.example\r\nConnection: close\r\n\
+              Content-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    stream
+}
+
+async fn write_chunk(stream: &mut TcpStream, data: &str) {
+    let chunk = format!("{:x}\r\n{data}\r\n", data.len());
+    stream.write_all(chunk.as_bytes()).await.unwrap();
+}
+
+#[tokio::test]
+async fn slow_upload_outlasts_the_upstream_timeout() {
+    let gate = Gate::start("timeouts:\n  upstream: 1s\n").await;
+    let mut stream = start_upload(gate.addr).await;
+    let started = Instant::now();
+    // Five pieces 400 ms apart: 2 s in all, each gap below `timeouts.upstream`.
+    for piece in ["one ", "two ", "three ", "four ", "five"] {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        write_chunk(&mut stream, piece).await;
+    }
+    stream.write_all(b"0\r\n\r\n").await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    let response = String::from_utf8_lossy(&response).into_owned();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert_eq!(raw_echo(&response).body(), "one two three four five");
+    assert!(started.elapsed() >= Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn stalled_upload_is_408() {
+    let gate = Gate::start("timeouts:\n  upstream: 1s\n").await;
+    let mut stream = start_upload(gate.addr).await;
+    write_chunk(&mut stream, "first piece").await;
+    let started = Instant::now();
+    // Nothing more is sent: after `timeouts.upstream` without progress the client
+    // gets 408, and the connection is closed.
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+        .await
+        .expect("the stalled upload was neither answered nor closed")
+        .unwrap();
+    let elapsed = started.elapsed();
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.starts_with("HTTP/1.1 408 "), "{response}");
+    assert!(
+        response.ends_with(r#"{"error":"request_timeout"}"#),
+        "{response}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(5),
+        "{elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn upstream_timeout_counts_from_the_end_of_the_upload() {
+    let gate = Gate::start("timeouts:\n  upstream: 1s\n").await;
+    let started = Instant::now();
+    let reply = gate
+        .send(request("POST", "/slow?ms=4000", &[], "small body"))
+        .await;
+    reply.assert_error(StatusCode::GATEWAY_TIMEOUT, "gateway_timeout");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(3),
+        "{elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn powgate_answers_expect_100_continue_itself() {
+    let gate = Gate::start("").await;
+    let mut stream = TcpStream::connect(gate.addr).await.unwrap();
+    stream
+        .write_all(
+            b"PUT /echo HTTP/1.1\r\nHost: app.example\r\nConnection: close\r\n\
+              Expect: 100-continue\r\nContent-Length: 5\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    // The client waits for the interim response before it sends the body.
+    let interim = read_head(&mut stream).await;
+    assert!(
+        interim.starts_with("HTTP/1.1 100 Continue\r\n"),
+        "{interim}"
+    );
+    stream.write_all(b"hello").await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    let response = String::from_utf8_lossy(&response).into_owned();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    let echo = raw_echo(&response);
+    assert_eq!(echo.body(), "hello");
+    assert!(echo.all("expect").is_empty());
 }

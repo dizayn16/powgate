@@ -10,10 +10,13 @@
 //! |------------|-----------------------------------------------------------------------|
 //! | `mod.rs`   | [`run`], [`Server`]: listeners, connections, background tasks, shutdown |
 //! | `state`    | Everything the handlers share, built once at startup                 |
-//! | `conn`     | Per-connection `header_read` and `idle` timeouts                     |
+//! | `conn`     | Per-connection `header_read`, `idle` and `write_stall` timeouts       |
+//! | `capacity` | Caps on connections, requests in flight per IP block, and tunnels     |
 //! | `visitor`  | Client IP, IP block, effective host and scheme, client context (§3)  |
 //! | `gate`     | Non-reserved requests: route, adaptive engines, decision (§7.4–§7.7) |
-//! | `forward`  | Forwarding upstream, hop-by-hop headers, upgrades (§7.8)              |
+//! | `forward`  | Forwarding upstream, request and response headers (§7.8)              |
+//! | `upload`   | `timeouts.upstream` as a progress timeout around the request body     |
+//! | `tunnel`   | Upgraded (WebSocket) connections and `timeouts.tunnel_idle`           |
 //! | `verify`   | `POST /.powgate/verify` (§5.3)                                        |
 //! | `assets`   | The embedded static files (§7.2)                                      |
 //! | `respond`  | JSON errors, the challenge page and the `429` responses               |
@@ -34,10 +37,24 @@
 //!    (`RateLimits::check_route` or `RateLimits::check_verified`); serve the
 //!    challenge page; or answer `429 challenge_required`. Both refusals of the gate
 //!    record `Event::Challenged`, forwarded requests `Event::UpstreamStatus`.
+//! 5. A request to be forwarded first takes one of its IP block's
+//!    `limits.per_block_in_flight` places (`429 rate_limited` if there is none), held
+//!    until the response is complete; an upgrade request also takes a tunnel place
+//!    (`503 too_many_tunnels` if there is none).
 //!
 //! Paths under `/.powgate/` are handled here (assets, verify) and never forwarded or
 //! counted. On the admin listener, every request whose `Host` fails
 //! [`crate::policy::is_loopback_host`] gets `403`.
+//!
+//! # Resource bounds
+//!
+//! * The proxy listener accepts only while fewer than `limits.max_connections`
+//!   connections are open (upgraded ones included); beyond that, new connections
+//!   wait in the kernel's accept queue.
+//! * A write to a client that stays blocked for `timeouts.write_stall` closes the
+//!   connection; quiet connections (server-sent events between events) are fine.
+//! * Tunnels are capped by `limits.max_tunnels` and `limits.per_block_tunnels` and
+//!   closed after `timeouts.tunnel_idle` without traffic.
 //!
 //! # Background tasks
 //!
@@ -55,6 +72,7 @@
 mod admin;
 mod assets;
 mod body;
+mod capacity;
 mod conn;
 mod forward;
 mod gate;
@@ -62,6 +80,8 @@ mod headers;
 mod netset;
 mod respond;
 mod state;
+mod tunnel;
+mod upload;
 mod verify;
 mod visitor;
 
@@ -78,10 +98,11 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio::task::JoinSet;
 
 use self::body::ResBody;
+use self::capacity::ConnectionPlace;
 use self::conn::{ConnTimer, TimedStream};
 use self::state::State;
 use crate::config::{Config, RouteAction, Secret, SecretSource};
@@ -245,22 +266,55 @@ impl Server {
         let mut connections = JoinSet::new();
         let admin_listener = admin.map(|(listener, _)| listener);
         let mut shutdown = pin!(shutdown);
+        // A place under `limits.max_connections`, taken before the proxy listener
+        // accepts: at the limit, new connections wait in the kernel's accept queue
+        // (backpressure) until a connection closes. The admin listener is not
+        // counted, so that the operator can always reach it.
+        let mut place: Option<OwnedSemaphorePermit> = None;
         loop {
+            if place.is_none()
+                && state.capacity.connections.available_permits() == 0
+                && state.capacity.full_warning.ready()
+            {
+                tracing::warn!(
+                    "connection limit reached (limits.max_connections = {}): new \
+                     connections wait until one closes",
+                    state.capacity.max_connections()
+                );
+            }
             let (accepted, role) = tokio::select! {
                 () = shutdown.as_mut() => break,
-                accepted = listener.accept() => (accepted, Role::Proxy),
+                acquired = Arc::clone(&state.capacity.connections).acquire_owned(),
+                    if place.is_none() =>
+                {
+                    // The semaphore is never closed; if it were, nothing could be
+                    // accepted any more, which is a shutdown.
+                    let Ok(acquired) = acquired else { break };
+                    place = Some(acquired);
+                    continue;
+                }
+                accepted = listener.accept(), if place.is_some() => (accepted, Role::Proxy),
                 accepted = accept(admin_listener.as_ref()) => (accepted, Role::Admin),
                 // Reap finished connections so that the set does not grow.
                 Some(_) = connections.join_next(), if !connections.is_empty() => continue,
             };
             match accepted {
                 Ok((stream, peer)) => {
+                    let place = match role {
+                        Role::Proxy => place
+                            .take()
+                            .map(|permit| Arc::new(state.capacity.occupy(permit))),
+                        Role::Admin => None,
+                    };
                     connections.spawn(serve_connection(
                         Arc::clone(&state),
                         stream,
-                        peer,
+                        ConnInfo {
+                            peer,
+                            stop: stop.clone(),
+                            place,
+                        },
                         role,
-                        stop.clone(),
                     ));
                     // Forget finished connections, so that a flood of short ones
                     // cannot grow the set.
@@ -272,6 +326,7 @@ impl Server {
                 }
             }
         }
+        drop(place);
 
         drop(listener);
         drop(admin_listener);
@@ -307,9 +362,18 @@ enum Role {
     Admin,
 }
 
+/// What the request handlers know about their connection.
+pub(crate) struct ConnInfo {
+    pub(crate) peer: SocketAddr,
+    pub(crate) stop: watch::Receiver<Stage>,
+    /// The connection's place under `limits.max_connections` (`None` on the admin
+    /// listener). An upgraded connection's tunnel keeps a share of it.
+    pub(crate) place: Option<Arc<ConnectionPlace>>,
+}
+
 /// Lifecycle of the server, watched by connections, tunnels and background tasks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stage {
+pub(crate) enum Stage {
     Running,
     /// Shutdown started: finish what is in flight, accept nothing new.
     Draining,
@@ -331,30 +395,30 @@ async fn accept(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, S
 
 /// Serves one TCP connection with HTTP/1.1 until it closes, times out (see `conn`)
 /// or shutdown asks it to finish.
-async fn serve_connection(
-    state: Arc<State>,
-    stream: TcpStream,
-    peer: SocketAddr,
-    role: Role,
-    mut stop: watch::Receiver<Stage>,
-) {
+async fn serve_connection(state: Arc<State>, stream: TcpStream, conn: ConnInfo, role: Role) {
     if let Err(error) = stream.set_nodelay(true) {
         tracing::debug!("cannot set TCP_NODELAY: {error}");
     }
     let timeouts = &state.config.timeouts;
     let (timer, watchdog) = ConnTimer::new(timeouts.header_read, timeouts.idle);
-    let io = TokioIo::new(TimedStream::new(stream, Arc::clone(&timer)));
+    let io = TokioIo::new(TimedStream::new(
+        stream,
+        Arc::clone(&timer),
+        timeouts.write_stall,
+    ));
+    let peer = conn.peer;
+    let mut stop = conn.stop.clone();
+    let conn = Arc::new(conn);
     let service = {
         let state = Arc::clone(&state);
-        let stop = stop.clone();
         service_fn(move |request| {
             let state = Arc::clone(&state);
             let timer = Arc::clone(&timer);
-            let stop = stop.clone();
+            let conn = Arc::clone(&conn);
             async move {
                 let in_flight = timer.begin();
                 let mut response = match role {
-                    Role::Proxy => handle_proxy(&state, &stop, peer, request).await,
+                    Role::Proxy => handle_proxy(&state, &conn, request).await,
                     Role::Admin => handle_admin(&state, request).await,
                 };
                 response.body_mut().attach(in_flight);
@@ -386,18 +450,17 @@ async fn serve_connection(
 /// A request on the proxy listener.
 async fn handle_proxy(
     state: &State,
-    stop: &watch::Receiver<Stage>,
-    peer: SocketAddr,
+    conn: &ConnInfo,
     request: Request<Incoming>,
 ) -> Response<ResBody> {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
     if !policy::is_reserved(path.as_bytes()) {
-        return gate::handle(state, stop, peer, parts, body).await;
+        return gate::handle(state, conn, parts, body).await;
     }
     // Reserved paths: never forwarded, never counted by the engines.
     if path == verify::PATH {
-        return verify::handle(state, peer, parts, body).await;
+        return verify::handle(state, conn.peer, parts, body).await;
     }
     match state.assets.get(path) {
         Some(asset) => assets::serve(asset, &parts.method, &parts.headers),

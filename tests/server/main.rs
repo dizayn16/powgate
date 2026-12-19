@@ -6,6 +6,7 @@ mod admin;
 mod assets;
 mod connections;
 mod gate;
+mod limits;
 mod proxy;
 mod support;
 mod verify;
