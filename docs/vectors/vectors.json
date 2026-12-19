@@ -1017,6 +1017,10 @@
       "body": "{\"v\":1,\"ts\":-1,\"bits\":12,\"rand\":\"8OHSw7Sllod4aVpLPC0eDw\",\"seed\":\"Ym4wwg_wzp5on3cWLmhYaWVgRc26MUgeT0dvT2WJ_JU\",\"nonces\":[\"0000000000000084\",\"000000000000008c\",\"0000000000000118\",\"000000000000038b\"]}"
     },
     {
+      "description": "ts is -0",
+      "body": "{\"v\":1,\"ts\":-0,\"bits\":12,\"rand\":\"8OHSw7Sllod4aVpLPC0eDw\",\"seed\":\"Ym4wwg_wzp5on3cWLmhYaWVgRc26MUgeT0dvT2WJ_JU\",\"nonces\":[\"0000000000000084\",\"000000000000008c\",\"0000000000000118\",\"000000000000038b\"]}"
+    },
+    {
       "description": "ts above 2^53-1",
       "body": "{\"v\":1,\"ts\":9007199254740992,\"bits\":12,\"rand\":\"8OHSw7Sllod4aVpLPC0eDw\",\"seed\":\"Ym4wwg_wzp5on3cWLmhYaWVgRc26MUgeT0dvT2WJ_JU\",\"nonces\":[\"0000000000000084\",\"000000000000008c\",\"0000000000000118\",\"000000000000038b\"]}"
     },
@@ -1035,6 +1039,10 @@
     {
       "description": "bits is negative",
       "body": "{\"v\":1,\"ts\":1767225600,\"bits\":-12,\"rand\":\"8OHSw7Sllod4aVpLPC0eDw\",\"seed\":\"Ym4wwg_wzp5on3cWLmhYaWVgRc26MUgeT0dvT2WJ_JU\",\"nonces\":[\"0000000000000084\",\"000000000000008c\",\"0000000000000118\",\"000000000000038b\"]}"
+    },
+    {
+      "description": "bits is -0",
+      "body": "{\"v\":1,\"ts\":1767225600,\"bits\":-0,\"rand\":\"8OHSw7Sllod4aVpLPC0eDw\",\"seed\":\"Ym4wwg_wzp5on3cWLmhYaWVgRc26MUgeT0dvT2WJ_JU\",\"nonces\":[\"0000000000000084\",\"000000000000008c\",\"0000000000000118\",\"000000000000038b\"]}"
     },
     {
       "description": "bits is a float",

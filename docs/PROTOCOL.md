@@ -310,18 +310,28 @@ the JSON written as `\u003c`. Neither template is served under its own URL.
 | `{{POWGATE_RETRY_AFTER}}` | at least once | the `Retry-After` value in seconds, canonical decimal |
 
 The blocked page contains no JavaScript, loads nothing but `/.powgate/challenge.css`
-and does not refresh itself (no `<meta http-equiv="refresh">`). It carries its text
-in both languages and for both reasons and shows the right one through attributes
-and CSS, for example `<html lang="{{POWGATE_LANG}}" data-reason="{{POWGATE_REASON}}">`
-with selectors such as `html:lang(tr)` and `[data-reason="rate_limited"]`.
+and `/.powgate/favicon.svg`, and does not refresh itself (no
+`<meta http-equiv="refresh">`). It carries its text in both languages and for both
+reasons and shows the right one through attributes and CSS, for example
+`<html lang="{{POWGATE_LANG}}" data-reason="{{POWGATE_REASON}}">` with selectors such
+as `html:lang(tr)` and `[data-reason="rate_limited"]`.
+
+**Icon.** Both templates link the reserved icon
+`<link rel="icon" href="/.powgate/favicon.svg" type="image/svg+xml">` (§7.1), so that
+browsers showing a powgate page do not request `/favicon.ico`: that is an ordinary
+path, which would be gated like any other request (`429 challenge_required` while
+the level is at least 1) and counted by the adaptive engines. Browsers without SVG
+favicon support (some older Safari versions) may still request `/favicon.ico`; such
+a request is handled like any other request (§7.4).
 
 ### 4.6 Client algorithm
 
 The bundled client (`assets/`) MUST:
 
 1. Parse the text of `#powgate-challenge` as JSON. If `v` is not 1, `k` is not 4,
-   `bits` is not an integer in 8..32, or `seed` / `rand` are not valid base64url of
-   32 / 16 bytes (§2.3), show an error and stop (no automatic retry).
+   `ts` is not an integer in 0..2^53 − 1, `bits` is not an integer in 8..32, or
+   `seed` / `rand` are not valid base64url of 32 / 16 bytes (§2.3), show an error and
+   stop (no automatic retry).
 2. Find, for each `j` in 0..3, a nonce meeting §4.3 with `d = bits − 2`. Any valid
    nonce is accepted; the reference solver returns the smallest one.
 3. Use at most 4 Web Workers, created from the same-origin URL
@@ -337,6 +347,7 @@ The bundled client (`assets/`) MUST:
      stays valid until the challenge TTL. At most 3 resubmissions per challenge; a
      further `429` is handled like `403`.
    * `400`, `403` or a network error: reload to obtain a fresh challenge.
+   * Any other status is handled like `403`.
 6. Count automatic reloads in `sessionStorage` under the key
    `"powgate-reloads:" + location.pathname + location.search`, as JSON
    `{"count":<n>,"last":<milliseconds since the epoch>}`. An entry whose `last` is
@@ -345,7 +356,9 @@ The bundled client (`assets/`) MUST:
    catches browsers that refuse the cookie) increment `count` and set `last`; if
    `count` would exceed 3, do not reload: explain the problem (for example blocked
    cookies or a changing network) and offer a reload button. Without
-   `sessionStorage`, never reload automatically; offer the button instead.
+   `sessionStorage`, never reload automatically; offer the button instead. The
+   reload button first removes this page's entry from `sessionStorage` (if
+   available) and then reloads, so a manual reload starts a fresh count.
 7. Load nothing from other origins, use no inline scripts or styles (the CSP of
    §7.3 blocks them), and report progress in an `aria-live` region.
 
@@ -535,6 +548,7 @@ gate or the adaptive engines.
 | `/.powgate/worker.js`      | `GET, HEAD` | Web Worker script                     |
 | `/.powgate/sha256.js`      | `GET, HEAD` | SHA-256 used by the scripts           |
 | `/.powgate/challenge.css`  | `GET, HEAD` | page style                            |
+| `/.powgate/favicon.svg`    | `GET, HEAD` | page icon, linked by both templates (§4.5) |
 
 Any other reserved path: `404` with `{"error":"not_found"}`. A wrong method on an
 asset: `405` with `Allow: GET, HEAD` and `{"error":"method_not_allowed"}`. The page
@@ -546,11 +560,11 @@ routes at level ≥ 1) and cannot form one (§3.2), it answers `400` with
 
 ### 7.2 Static assets
 
-The four asset files are embedded in the binary from `assets/` and served with:
+The five asset files are embedded in the binary from `assets/` and served with:
 
 | Header                   | Value                                                     |
 |--------------------------|-----------------------------------------------------------|
-| `Content-Type`           | `text/javascript; charset=utf-8` (`.js`), `text/css; charset=utf-8` (`.css`) |
+| `Content-Type`           | `text/javascript; charset=utf-8` (`.js`), `text/css; charset=utf-8` (`.css`), `image/svg+xml` (`.svg`) |
 | `Cache-Control`          | `no-cache`                                                |
 | `ETag`                   | `"<first 8 bytes of SHA256(content), 16 lowercase hex digits>"` |
 | `X-Content-Type-Options` | `nosniff`                                                 |
@@ -577,8 +591,12 @@ Cache-Control: no-store
 X-Robots-Tag: noindex, nofollow
 X-Content-Type-Options: nosniff
 Referrer-Policy: no-referrer
-Content-Security-Policy: default-src 'none'; script-src 'self'; worker-src 'self'; connect-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'
+Content-Security-Policy: default-src 'none'; script-src 'self'; worker-src 'self'; child-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'
 ```
+
+`child-src 'self'` repeats `worker-src` for Safari before 15.5, which does not
+support `worker-src` and applies `child-src` to workers instead. `img-src 'self'`
+allows the icon (§4.5).
 
 The body is the rendered challenge template (§4.5) for a fresh challenge with
 `bits = B`. A `HEAD` request gets the same status and headers without a body.
