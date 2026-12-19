@@ -9,6 +9,14 @@ Before 1.0, minor versions may change the configuration, the wire protocol and t
 
 ## [Unreleased]
 
+### Added
+
+- Container image `ghcr.io/dizayn16/powgate` for `linux/amd64` and `linux/arm64`,
+  published to the GitHub Container Registry for every release, starting with
+  v0.1.0. It contains the static Linux binaries of the GitHub Release, checked
+  against its `SHA256SUMS` and not recompiled, and has a signed provenance
+  attestation (`gh attestation verify`).
+
 ## [0.1.0] - 2026-12-19
 
 The first release.

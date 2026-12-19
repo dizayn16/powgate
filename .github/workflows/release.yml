@@ -2,7 +2,8 @@ name: Release
 
 # Pushing a tag such as v0.1.0 builds the release binaries and publishes them, with
 # SHA-256 checksums, as a GitHub Release. The tag must match the version in
-# Cargo.toml.
+# Cargo.toml. The last job then publishes the container image with the released
+# Linux binaries (docker.yml).
 #
 # Every binary is built natively on a runner of its own architecture, so no
 # cross-compilation toolchain is involved and each binary is started once before it
@@ -12,7 +13,8 @@ on:
   push:
     tags: ["v*"]
 
-# Read-only by default; only the `publish` job may write (it creates the release).
+# Read-only by default. Only the `publish` job may write to the repository (it
+# creates the release); the `docker` job may push and attest the container image.
 permissions:
   contents: read
 
@@ -157,3 +159,19 @@ jobs:
             --notes-file notes.md \
             --verify-tag \
             "${prerelease[@]}"
+
+  # A release created with GITHUB_TOKEN triggers no `release` event, so the image is
+  # published from here, from the assets of the release just created. A job that
+  # calls a reusable workflow must grant every permission that the called jobs ask
+  # for (otherwise it only has the `contents: read` above).
+  docker:
+    name: Publish the container image
+    needs: publish
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      tag: ${{ github.ref_name }}
