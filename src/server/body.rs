@@ -6,17 +6,20 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 
+use super::capacity::BlockSlot;
 use super::conn::InFlight;
 
 /// A response body: complete bytes built by powgate, or the upstream's body
 /// streamed frame by frame (never buffered, so server-sent events flow through).
 ///
 /// It also carries the connection's [`InFlight`] guard, so that the connection
-/// counts as busy until hyper has finished with the body (see `conn`).
+/// counts as busy until hyper has finished with the body (see `conn`), and for a
+/// forwarded request its IP block's place under `limits.per_block_in_flight`.
 #[derive(Debug)]
 pub(crate) struct ResBody {
     kind: Kind,
     in_flight: Option<InFlight>,
+    block_slot: Option<BlockSlot>,
 }
 
 #[derive(Debug)]
@@ -33,6 +36,7 @@ impl ResBody {
         ResBody {
             kind: Kind::Full(None),
             in_flight: None,
+            block_slot: None,
         }
     }
 
@@ -42,6 +46,7 @@ impl ResBody {
         ResBody {
             kind: Kind::Full((!bytes.is_empty()).then_some(bytes)),
             in_flight: None,
+            block_slot: None,
         }
     }
 
@@ -50,12 +55,18 @@ impl ResBody {
         ResBody {
             kind: Kind::Upstream(body),
             in_flight: None,
+            block_slot: None,
         }
     }
 
     /// Attaches the connection's in-flight guard; it is dropped with the body.
     pub(crate) fn attach(&mut self, guard: InFlight) {
         self.in_flight = Some(guard);
+    }
+
+    /// Keeps the IP block's in-flight place until the response is complete.
+    pub(crate) fn hold(&mut self, slot: BlockSlot) {
+        self.block_slot = Some(slot);
     }
 }
 

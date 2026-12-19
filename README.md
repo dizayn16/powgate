@@ -6,22 +6,25 @@
 
 powgate is a self-hosted reverse proxy that sits between your TLS front proxy
 (Caddy or Nginx) and your web application. In normal traffic it is fully
-transparent: requests are forwarded (only the rate limits you set for API routes
-apply), no cookie is set and no JavaScript runs.
+transparent: requests are forwarded (only the rate limits you set for API routes and
+the [resource limits](#resource-limits) apply), no cookie is set and no JavaScript
+runs.
 When the traffic starts to look like an attack, powgate switches on an "under
 attack" mode by itself: browsers have to solve a short SHA-256 proof-of-work before
 their requests reach the application. When the traffic calms down, it switches the
 gate off again.
 
 - **Transparent until attacked.** At protection level 0, powgate is a plain proxy,
-  apart from the rate limits you configure for `ratelimit` routes.
+  apart from the rate limits you configure for `ratelimit` routes and its caps on
+  connections, requests in flight and tunnels.
 - **Automatic.** Protection levels rise as soon as the request rate or the rate of
   upstream `404` responses crosses a threshold, and fall back slowly (hysteresis),
   without anyone on call. You can also force the gate on or off at runtime.
 - **Stateless.** Challenges and cookies are signed with HMAC; there is no database
   and no Redis. Several instances only need the same secret (and synchronised
   clocks).
-- **Bounded.** All counters live in memory, in tables of bounded size.
+- **Bounded.** All counters live in memory, in tables of bounded size, and
+  connections, requests in flight and WebSocket tunnels are capped.
 - **Small and auditable.** One Rust binary whose own code contains no `unsafe`, and
   a written [wire protocol](docs/PROTOCOL.md) with test vectors from an independent
   reference implementation.
@@ -61,6 +64,10 @@ visitor --HTTPS--> Caddy / Nginx --HTTP--> powgate --HTTP--> application
     no valid token, page navigation ..... 503 challenge page (proof-of-work)
     no valid token, any other request ... 429 challenge_required
 ```
+
+Whatever the line, a request that is forwarded also needs room under the caps on
+connections, requests in flight and tunnels, which apply to allowlisted clients and
+`pass` routes too (see [Resource limits](#resource-limits)).
 
 ### Protection levels and hysteresis
 
@@ -167,13 +174,21 @@ once and keep it stable, so that tokens survive restarts:
 ```sh
 (umask 077 && openssl rand -base64 48 > powgate.secret)
 
+POWGATE_SECRET="$(cat powgate.secret)" powgate --config config.yaml --check-config
 POWGATE_SECRET="$(cat powgate.secret)" powgate --config config.yaml
 ```
 
+The first command only checks: it validates the configuration and loads the secret
+the way the server would, prints `config.yaml: configuration OK (secret from
+POWGATE_SECRET)` and exits with status 0, or prints the first error and exits with
+status 1. Run it after every change to the configuration. The second command starts
+powgate.
+
 Instead of the environment variable you can point `secret_file` in the configuration
 at the file, which suits a service manager such as systemd (keep the file readable
-only by the user powgate runs as). Without either, powgate generates a random secret
-at startup and logs a warning; tokens then stop working at every restart.
+only by the user powgate runs as); `--check-config` then also fails if the file is
+missing or unreadable. Without either, powgate generates a random secret at startup
+and logs a warning; tokens then stop working at every restart.
 
 To see the gate without an attack, switch the mode through the admin API:
 
@@ -195,8 +210,11 @@ powgate does not terminate TLS. Put it behind Caddy or Nginx and make sure that:
 - **`trusted_proxies` contains the address the proxy connects from.** powgate only
   believes `X-Forwarded-*` headers from these peers. If the proxy's address is
   missing, every visitor looks like the proxy itself, and all of them share one IP
-  block, its limits and its tokens' binding. If the list is too broad, clients can
-  fake their address.
+  block: its rate limits, its caps on requests in flight and tunnels, and its
+  tokens' binding. If the list is too broad, clients can fake their address, and
+  with an `allowlist` that is a complete bypass of the gate. Prefer single addresses
+  (`/32`, `/128`); trust a network only if nothing but your proxies can connect
+  from it.
 
 **Caddy**
 
@@ -253,6 +271,42 @@ not a trusted proxy, so a forged header gains nothing. If your application uses
 server-sent events or other long-lived responses, also set `proxy_buffering off;`
 and a longer `proxy_read_timeout` (the default is 60 seconds).
 
+**HTTPS-only sites** should give the cookie a name with the `__Host-` prefix, for
+example `cookie: { name: "__Host-powgate" }`. Browsers accept a cookie with this
+prefix only if it is `Secure`, host-only and set for `Path=/`, so another subdomain
+of your domain cannot plant cookies of that name (cookie tossing). Without the
+prefix, a sibling subdomain can set cookies named `powgate` for the whole domain;
+powgate checks at most 8 token cookies per request, so 8 or more planted ones hide
+the real token and the visitor is challenged again and again. Use the prefix only if
+every request reaches powgate over HTTPS (with `X-Forwarded-Proto: https` from a
+trusted proxy): over plain HTTP powgate sets the cookie without `Secure`, the
+browser rejects it, and the challenge repeats.
+
+### What the application receives
+
+powgate forwards the method, the request target and the body unchanged (paths are
+never rewritten), over HTTP/1.1, and streams responses without buffering. It changes
+these headers:
+
+- It sets `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host` and
+  `X-Real-IP` (the client address it resolved). Values that a client sends are only
+  taken over from a trusted proxy.
+- It always removes `Expect`, `X-Original-URL`, `X-Rewrite-URL` and `Forwarded`.
+- From peers that are not trusted proxies, it also removes every other
+  `X-Forwarded-*` header, every `X-Original-*` header, `X-Host`, and client-IP
+  headers such as `True-Client-IP` and `CF-Connecting-IP`. A trusted proxy's are
+  passed on. This matters if your application believes identity headers from an
+  authenticating proxy, such as `X-Forwarded-User` or `X-Forwarded-Email` from
+  oauth2-proxy: only a peer listed in `trusted_proxies` can send them.
+- It removes its own cookie and the hop-by-hop headers (`Connection`, `Keep-Alive`,
+  `Transfer-Encoding`, `Upgrade` and the others).
+
+WebSocket upgrades work over HTTP/1.1. Offers of an `h2c` upgrade are refused: the
+request goes upstream as a plain HTTP/1.1 request, because HTTP/2 through a tunnel
+would carry requests that the gate never sees. `OPTIONS *` and `CONNECT` requests
+get `400`, paths longer than 8 KiB `414` (the query does not count), and request
+heads larger than 64 KiB or with more than 100 header lines `431`.
+
 ### Docker
 
 No image is published yet; build one from the [Dockerfile](Dockerfile):
@@ -270,7 +324,7 @@ above:
 listen: "0.0.0.0:8080"              # required in a container
 upstream: "http://app:3000"         # the application container, not 127.0.0.1
 admin_listen: "127.0.0.1:9090"      # loopback inside the container
-trusted_proxies: ["172.18.0.0/16"]  # example; see below how to find yours
+trusted_proxies: ["172.18.0.1/32"]  # the front proxy's address only; see below
 ```
 
 ```sh
@@ -290,11 +344,16 @@ docker run -d --name powgate --restart unless-stopped \
 - **`upstream`** must name the application as seen from the container, for example
   its container name on a shared network (`mynet` above). `127.0.0.1` is the
   powgate container itself.
-- **`trusted_proxies`:** inside the container, the front proxy does not connect
-  from `127.0.0.1`. A proxy on the host usually appears as the Docker network's
-  gateway, a proxy container as its own address on the shared network.
-  `docker network inspect mynet` shows the subnet and the gateway; trust no more
-  than that. To check the result, look at the `X-Real-IP` header that your
+- **`trusted_proxies` must be the front proxy's single address** (a `/32`), **never
+  a whole subnet** such as the network's `/16`. Otherwise any container on that
+  network can connect to powgate directly and send a forged `X-Forwarded-For`; with
+  an `allowlist`, that bypasses the gate completely. Inside the container, the front
+  proxy does not connect from `127.0.0.1`: a proxy on the host usually appears as
+  the Docker network's gateway (`172.18.0.1` above is an example), a proxy
+  container as its own address on the shared network. `docker network inspect
+  mynet` shows both. A container's address can change when it is re-created, and
+  the old one can go to another container, so give a proxy container a fixed
+  address. To check the result, look at the `X-Real-IP` header that your
   application receives: it should be the visitor's address, not a Docker address.
 - **Admin API:** `admin_listen` must be a loopback address, so the API is only
   reachable from inside the container's network namespace, and the image has no
@@ -317,10 +376,11 @@ keys are errors, so a typo never falls back to a default silently.
 | `mode`                               | `off`, `auto` or `always`                                     |
 | `adaptive`                           | window, cooldown, hysteresis, levels (difficulty, thresholds) |
 | `routes`                             | what to do with which paths                                   |
-| `limits`                             | rate limits per token, per IP block and for verification      |
-| `cookie`, `challenge`                | token lifetime, IP block sizes, challenge lifetime            |
+| `path_normalization`                 | path prefixes that the application strips before routing (front controllers) |
+| `limits`                             | rate limits per token, per IP block and for verification; caps on connections, requests in flight and tunnels |
+| `cookie`, `challenge`                | cookie name, token lifetime, IP block sizes, challenge lifetime |
 | `allowlist`                          | client networks that are never challenged                     |
-| `timeouts`                           | request head, upstream response and idle timeouts             |
+| `timeouts`                           | request head, upstream progress, idle connections, stalled writes, idle tunnels |
 
 Requests that match no route are protected by the gate. Routes, matched by path
 prefix in order, change that:
@@ -347,44 +407,164 @@ routes:
   or OpenID Connect `form_post` responses, SAML assertions or a bank's 3-D Secure
   return. During an attack, all of these would be refused. Keep `pass` prefixes
   narrow and let the application authenticate these requests (for example by
-  checking signatures): `pass` traffic is neither rate-limited nor counted.
+  checking signatures): `pass` traffic is not rate-limited and not counted by the
+  protection levels; only the [resource limits](#resource-limits) apply.
 - **Use `ratelimit` for APIs** that apps, scripts and integrations call. They get a
   per-IP-block limit (`per_ip_rps`, `burst`) and `429` beyond it, but never a
   challenge, and they do not influence the protection level.
-- Paths with dot-segments, encoded slashes or backslashes (`/webhooks/../admin`)
-  match no route and are always treated as `challenge`, so a `pass` prefix cannot
-  be used to reach other paths.
+- **Prefixes work differently per action.** A `pass` prefix matches whole path
+  segments: `/oauth/callback` matches the callback itself, whatever its query, and
+  `/oauth/callback/x`, but not `/oauth/callback-x`; `/webhooks/`, with its slash,
+  matches only what lies below it. A `ratelimit` or `challenge` prefix is a plain
+  string prefix, deliberately broad: `/search` also covers `/searchable`, and a
+  prefix that ends in `/` also covers the bare directory (`/api/` covers `/api`).
+  End `ratelimit` prefixes with `/`: these routes never challenge, so `/api` would
+  also take `/api-admin` away from the gate.
 - `allowlist` takes client networks that are never challenged, such as your
   monitoring or a search engine's published address ranges. `ratelimit` routes
-  still apply to them.
+  and the resource limits still apply to them.
+
+**How a path is matched.** Applications disagree about which spellings name the
+same path, so the two kinds of route match differently:
+
+- `ratelimit` and `challenge` routes match a **normalized** path: escapes are
+  decoded, letters compared case-insensitively, `\` read as `/`, path parameters
+  (`;v=1`) dropped, repeated slashes merged and dot-segments resolved. Double-encoded
+  spellings match too, and so do the parts of names that Windows ignores: trailing
+  dots and spaces, leading spaces and NTFS stream suffixes such as `::$DATA`. So
+  `/API/x`, `//api/x`, `/%61pi/x`, `/x/../api/x`, `/%2561pi/x`, `/api./x`,
+  `/%20api/x` and `/api::$DATA/x` all get the `/api/` route: the usual other
+  spellings of a protected path do not escape its route. The few that still do are
+  listed under [Threat model](#threat-model-and-limitations).
+- **Front controllers.** PHP applications behind a front controller (Symfony or
+  Laravel with nginx `try_files ... /index.php`) serve `/index.php/admin/x` as
+  `/admin/x`. `ratelimit` and `challenge` routes therefore also match a path with a
+  leading `path_normalization.strip_prefixes` entry removed (default
+  `["/index.php"]`; `[]` turns this off), so `/index.php/api/x` gets the `/api/`
+  route. Write their prefixes without the entry: `/admin/`, not
+  `/index.php/admin/`, which is rejected. `pass` routes never strip anything.
+- `pass` routes match the **raw** path: whole segments, byte by byte and
+  case-sensitively. They never match a suspicious path, one with dot-segments,
+  encoded slashes or backslashes, or double or unusual encodings
+  (`/webhooks/../admin`, `/webhooks/%2e%2e/admin`, `/webhooks/%252e%252e/admin`), so
+  a `pass` prefix cannot be used to reach other paths. Such a request is matched
+  against the other routes, or gets the `challenge` action. Paths with non-ASCII
+  characters (`/webhooks/caf%C3%A9`) count as suspicious too and never match a
+  `pass` route.
+- Either way the application receives the request target exactly as the client sent
+  it.
+
+**Order.** Routes are tried in order and the first match wins, so list specific
+routes before broad ones. `--check-config` rejects a table in which a route could
+never match, or in which a `pass` route would forward, unchecked, another spelling
+of a later route's paths:
+
+```yaml
+routes:   # rejected: /api/ is tried first and takes /api/hooks/x
+  - { prefix: "/api/", action: ratelimit, per_ip_rps: 20 }
+  - { prefix: "/api/hooks/", action: pass }
+```
+
+With `/api/hooks/` listed first, the table is valid.
+[docs/CONFIG.md](docs/CONFIG.md#cross-key-rules) has the complete rules.
+
+### Choosing difficulty
+
+On average a challenge of `bits` takes `2^bits` SHA-256 hashes, as 4 puzzles that
+the page solves in parallel in up to 4 Web Workers. With 4 workers the expected time
+is about `2.08 × 2^(bits−2)` divided by the hash rate of one worker: one puzzle
+takes `2^(bits−2)` hashes on average, and the slowest of 4 takes 2.08 times as long.
+
+- **Hash rates.** A desktop computer manages about 5 million hashes per second per
+  worker; low-end phones are roughly 10 times slower. On such a phone, 20 bits take
+  about 1 second and 22 bits about 4 to 5 seconds.
+- **Measured** on an Apple M-series laptop with 4 workers, from single samples that
+  vary a lot: 16 bits about 30 ms, 20 bits about 0.5 s, 22 bits about 0.6 s.
+- **The defaults** (16 and 20 bits, `max_bits: 22`) keep phones usable. Do not count
+  on the hash cost: a native or GPU solver is far faster than any browser. The real
+  protection is that a client has to run JavaScript at all, together with the
+  per-token and per-IP-block limits. A higher difficulty mostly slows down your
+  visitors on old phones.
 
 ## Operations
 
 ### Admin API
 
-The admin API listens on `admin_listen`, which must be a loopback address. It has
-no authentication; requests whose `Host` header is not a loopback name are refused,
-which stops DNS-rebinding attacks from web pages.
+The admin API is disabled unless `admin_listen` is set, and that must be a loopback
+address. It has no authentication: every local process can use it, and so can a
+server-side request forgery (SSRF) bug in another service on the same machine. Only
+enable it where that is acceptable; an admin token or a Unix socket is on the
+roadmap. Requests whose `Host` header is not a loopback name (`localhost`,
+`127.0.0.1` or `[::1]`, with an optional port) get `403`, which stops DNS-rebinding
+attacks from web pages.
 
 ```sh
 curl http://127.0.0.1:9090/healthz                    # "ok"
-curl http://127.0.0.1:9090/status                     # mode, levels, rates, limiter statistics (JSON)
+curl http://127.0.0.1:9090/status                     # mode, levels, rates, limiter and connection statistics (JSON)
 curl -X PUT --data always http://127.0.0.1:9090/mode  # challenge now, for example during an incident
 curl -X PUT --data auto   http://127.0.0.1:9090/mode  # back to automatic
 curl -X PUT --data off    http://127.0.0.1:9090/mode  # never challenge
 ```
 
-`PUT /mode` answers `204` and takes effect immediately, but it is not saved: after
-a restart, powgate starts in the `mode` of the configuration file. `/status` is
-meant for people and may change before 1.0; its rates are those of the last
-one-second tick.
+`/healthz` and `/status` answer `GET` and `HEAD`. `PUT /mode` takes a body of at
+most 64 bytes: `off`, `auto` or `always`, surrounding whitespace ignored, whatever
+the `Content-Type` (so `curl --data` works). It answers `204` and takes effect
+immediately, but it is not saved: after a restart, powgate starts in the `mode` of
+the configuration file. `/status` is meant for people and may change before 1.0;
+its rates are those of the last one-second tick. Its `connections` object shows open
+connections and tunnels next to their caps, and the requests in flight with the
+number of IP blocks they come from.
 
 ### Logging
 
 powgate logs to stderr at level `info` by default. Set `RUST_LOG` to change it, for
-example `RUST_LOG=powgate=debug` or `RUST_LOG=warn`. Changes of the protection
-level are logged as warnings, as are a generated secret and rate limiters that
+example `RUST_LOG=powgate=debug` or `RUST_LOG=warn`. Changes of the protection level
+and mode changes through the admin API are logged as warnings, as are a generated
+secret, a full connection limit (`limits.max_connections`) and rate limiters that
 have reached `limits.max_keys`.
+
+### Resource limits
+
+These limits bound what powgate holds open. They apply to all traffic: allowlisted
+clients and `pass` routes are not exempt.
+
+| Key                          | Default | Caps                                           | At the cap |
+|------------------------------|---------|------------------------------------------------|------------|
+| `limits.max_connections`     | 4096    | open client connections (the admin API is not counted) | powgate stops accepting; new connections wait in the kernel's queue until one closes |
+| `limits.per_block_in_flight` | 256     | forwarded requests of one client group at once | `429 rate_limited` with `Retry-After: 1` |
+| `limits.max_tunnels`         | 1024    | WebSocket (upgraded) connections at once       | `503 {"error":"too_many_tunnels"}` with `Retry-After: 30` |
+| `limits.per_block_tunnels`   | 256     | WebSocket connections of one client group at once | the same `503` |
+| `timeouts.write_stall`       | 30s     | how long a write to a client may stay blocked  | the connection is closed; quiet streams such as server-sent events are not affected |
+| `timeouts.tunnel_idle`       | 10m     | how long a tunnel may carry no bytes in either direction | the tunnel is closed |
+| `timeouts.upload_min_rate`   | 1024    | slowest average rate of a request body, in bytes per second, after a 10-second grace | `408 {"error":"request_timeout"}`, and the connection is closed |
+| `timeouts.upload`            | off     | longest time a request body may take in all    | `408`, or `504` if the application is not reading it |
+
+- **Memory:** in the worst case a held connection takes about 0.2 MB, so 4096 of
+  them take about 0.8 GB. On a small server, lower `limits.max_connections`.
+- **File descriptors:** powgate needs about two per connection (client and
+  upstream), so allow about 2 × `limits.max_connections` open files (`ulimit -n`, or
+  `LimitNOFILE=` in a systemd unit).
+- **Client groups:** the per-block caps count an IPv4 client's IP block (`/24`) and
+  an IPv6 client's `/48` (`limits.ipv6_concurrency_prefix`), not its `/64`, as one
+  allocation holds thousands of `/64`s. If a carrier gives many of your users `/64`s
+  from one `/48`, they share its places: raise the caps, or set the prefix to 56 or
+  64.
+- **One group for everyone:** if `trusted_proxies` does not match your front proxy,
+  all visitors count as one client group and share the per-block caps.
+- **Slow uploads:** `timeouts.upstream` (60 seconds) is a progress timeout: a
+  request body may pause for up to that long (a longer pause gets
+  `408 {"error":"request_timeout"}`), and if the application takes that long to
+  answer, powgate answers `504 {"error":"gateway_timeout"}`. In addition,
+  `timeouts.upload_min_rate` makes a body average at least 1 KiB/s once the client
+  has kept powgate waiting for 10 seconds; only the time spent waiting for the
+  client counts. `null` turns that check off.
+
+### Shutdown
+
+On SIGTERM or SIGINT, powgate closes its listeners, closes idle connections and
+WebSocket tunnels at once, and gives requests in flight up to 10 seconds to finish;
+after that it closes whatever is still open, such as server-sent event streams. A
+second signal makes it exit immediately.
 
 ## Threat model and limitations
 
@@ -394,8 +574,9 @@ from your application. What it does not do matters just as much:
 - **Layer 7 only.** powgate sees HTTP requests. Floods at the network or transport
   layer (for example UDP amplification or SYN floods) fill your link or exhaust the
   kernel before powgate sees anything; for those you need protection from your
-  hosting provider or a scrubbing service. powgate itself still accepts every
-  connection and reads every request head: the gate is cheap per request, not free.
+  hosting provider or a scrubbing service. powgate itself still accepts connections
+  up to `limits.max_connections` and reads every request head on them: the gate is
+  cheap per request, not free.
 - **Proof-of-work is a cost, not a wall.** Native code solves SHA-256 puzzles about
   100 times faster than a browser, and GPUs much faster still. A determined
   attacker can solve challenges. What powgate ensures is that every IP block pays
@@ -404,19 +585,57 @@ from your application. What it does not do matters just as much:
   could mint many tokens in one IP block, verified traffic per IP block is capped as
   well (300 requests/s, burst 600), and so are solution submissions (300 per minute
   per IP block). The difficulty you can ask for is limited by the slowest devices
-  you want to serve: an old phone is many times slower than a desktop.
+  you want to serve: an old phone is many times slower than a desktop (see
+  [Choosing difficulty](#choosing-difficulty)).
+- **One client can keep the level up.** The protection levels count all
+  challenge-action traffic together; powgate does not yet attribute it to sources
+  (this is on the roadmap). A single client that sends enough requests can raise
+  the level, or keep it raised, and every visitor then has to solve challenges.
+- **Escalation takes a tick.** Levels change on one-second ticks. A short burst that
+  arrives before the next tick reaches the application, and a pulsing attack gets
+  through briefly at the start of every pulse that follows a drop of the level.
+- **Open tunnels stay open.** WebSocket connections opened before the level rose
+  stay open as long as they carry traffic.
+- **Unusual path spellings.** Path normalization works on ASCII and
+  percent-encoding. Unicode tricks, such as case folding (a dotless `ı` that some
+  frameworks treat as `i`) or NFKC normalization, are out of scope, and so are
+  spellings that need two normalizations at once (`/api%252e/x`), more than four
+  levels of percent-encoding, Windows 8.3 short names (`/ADMINI~1/` for
+  `/administrator/`) and front controllers that are not a leading `strip_prefixes`
+  entry (`/app/index.php/admin/`). Against an application that resolves such a
+  spelling, a `ratelimit` or `challenge` route can be missed; a `pass` prefix still
+  cannot be used to reach other paths. The details are in
+  [docs/PROTOCOL.md](docs/PROTOCOL.md#76-route-matching-and-suspicious-paths).
+- **Query strings.** Routes match the path, never the query. Applications that route
+  by a query parameter, such as WordPress's REST API (`/?rest_route=/wp/v2/users`
+  for `/wp-json/wp/v2/users`), are therefore not covered by a route on the path:
+  such a request gets the action of its own path, usually none. It then skips a
+  `ratelimit` route's limit at level 0, and while the gate is active it is
+  challenged like any page. To give these requests more sensitive levels, add a
+  `challenge` route for `/` with its own `adaptive` levels as the last route (it
+  covers every path that no earlier route matches; without `adaptive` it would
+  change nothing), or rely on the global levels. Do not put a `ratelimit` route on
+  `/`: it would take every unmatched path away from the gate.
 - **IPv6 rotation.** Tokens and limits are bound to IP blocks: /24 for IPv4 and /64
   for IPv6 by default. Holders of large IPv6 allocations can rotate /64 blocks (a /48
   contains 65 536 of them), which multiplies every per-block budget and makes each
   block a fresh context. You can bind more coarsely with `cookie.ipv6_prefix: 56` or
   `48`, at the price of grouping more legitimate users together. Memory stays
-  bounded either way (`limits.max_keys`).
+  bounded either way (`limits.max_keys`). The caps on requests in flight and tunnels
+  already group IPv6 clients by `/48` (see [Resource limits](#resource-limits)), so
+  rotating `/64`s does not multiply those.
+- **Trusted proxies decide identity.** powgate passes `X-Forwarded-*`, client-IP and
+  similar headers to the application only from peers in `trusted_proxies`. If your
+  application believes identity headers such as `X-Forwarded-User` from an
+  authenticating proxy, keep that list to the proxies that set them: any other
+  trusted peer could claim to be any user.
 - **CGNAT and shared addresses.** Users behind one carrier-grade NAT address share an
   IP block. They do not share tokens (every browser solves its own challenge), but
-  they share the verify limit, the limits of `ratelimit` routes and the per-block
-  cap for verified traffic. The defaults are generous for this reason; raise them if
-  large NATs sit in front of your users. Users who switch networks (Wi-Fi to mobile)
-  land in a new IP block and solve a new challenge.
+  they share the verify limit, the limits of `ratelimit` routes, the per-block cap
+  for verified traffic and the per-block caps on requests in flight and tunnels. The
+  defaults are generous for this reason; raise them if large NATs sit in front of
+  your users. Users who switch networks (Wi-Fi to mobile) land in a new IP block and
+  solve a new challenge.
 - **Clients without JavaScript** (curl, many feed readers, text browsers, browsers
   with JavaScript turned off) are blocked only while the gate is active; at level 0
   everything passes. Give such clients `pass` or `ratelimit` routes, or allowlist
@@ -501,6 +720,9 @@ Ideas for releases after v0.1, in no particular order and without promises:
 - built-in TLS with rustls and ACME
 - a concurrency limit for the upstream (load shedding)
 - key rotation
+- an admin token or a Unix socket for the admin API
+- attribution of traffic to sources, so that one client cannot hold the protection
+  level up for everyone
 
 ## Contributing, security and license
 

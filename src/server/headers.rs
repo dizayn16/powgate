@@ -12,6 +12,8 @@ pub(crate) const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
 pub(crate) const SEC_FETCH_MODE: HeaderName = HeaderName::from_static("sec-fetch-mode");
 pub(crate) const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
 pub(crate) const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
+pub(crate) const X_ORIGINAL_URL: HeaderName = HeaderName::from_static("x-original-url");
+pub(crate) const X_REWRITE_URL: HeaderName = HeaderName::from_static("x-rewrite-url");
 
 /// Every field line of `name`, in order.
 pub(crate) fn lines<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Vec<&'a [u8]> {

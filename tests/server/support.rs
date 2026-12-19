@@ -34,38 +34,47 @@ pub const HOST: &str = "app.example";
 ///
 /// * `/sse`: `text/event-stream`; sends `data: first`, waits for
 ///   [`Upstream::release_sse`], sends `data: second`, ends.
+/// * `/ticks?n=N&ms=M`: `text/event-stream`; N events, one every M milliseconds.
+/// * `/big?mb=N`: N MiB of `x` in 64 KiB chunks (default 64), streamed; counted in
+///   [`Upstream::big_streams`] while the stream is being produced.
 /// * `/slow?ms=N`: answers after N milliseconds (default 3000).
 /// * `/ws` with an `Upgrade` header: `101`, then echoes every byte. The response
 ///   reports the `Connection` and `Upgrade` lines it saw as `x-seen-connection` and
-///   `x-seen-upgrade`.
+///   `x-seen-upgrade`; counted in [`Upstream::upgrades`].
 /// * `/missing...`: `404` with the echo body.
 /// * anything else: `200` with a JSON echo of the request (method, target, header
 ///   lines, body), plus hop-by-hop headers and two `Set-Cookie` lines.
 pub struct Upstream {
     pub addr: SocketAddr,
-    /// Requests received.
-    pub hits: Arc<AtomicUsize>,
+    shared: Arc<Shared>,
     /// Lets `/sse` send its second event.
     pub release_sse: Arc<Notify>,
+}
+
+/// What the upstream's handlers share.
+#[derive(Default)]
+struct Shared {
+    hits: AtomicUsize,
+    big_streams: AtomicUsize,
+    upgrades: AtomicUsize,
+    release_sse: Arc<Notify>,
 }
 
 impl Upstream {
     pub async fn start() -> Upstream {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let release_sse = Arc::new(Notify::new());
-        let (task_hits, task_release) = (Arc::clone(&hits), Arc::clone(&release_sse));
+        let shared = Arc::new(Shared::default());
+        let task_shared = Arc::clone(&shared);
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     continue;
                 };
-                let (hits, release) = (Arc::clone(&task_hits), Arc::clone(&task_release));
+                let shared = Arc::clone(&task_shared);
                 tokio::spawn(async move {
-                    let service = service_fn(move |request| {
-                        upstream_handler(request, Arc::clone(&hits), Arc::clone(&release))
-                    });
+                    let service =
+                        service_fn(move |request| upstream_handler(request, Arc::clone(&shared)));
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), service)
                         .with_upgrades()
@@ -75,27 +84,55 @@ impl Upstream {
         });
         Upstream {
             addr,
-            hits,
-            release_sse,
+            release_sse: Arc::clone(&shared.release_sse),
+            shared,
         }
     }
 
+    /// Requests received.
     pub fn hits(&self) -> usize {
-        self.hits.load(Ordering::SeqCst)
+        self.shared.hits.load(Ordering::SeqCst)
+    }
+
+    /// `/big` streams still being produced.
+    pub fn big_streams(&self) -> usize {
+        self.shared.big_streams.load(Ordering::SeqCst)
+    }
+
+    /// Upgrade requests received on `/ws`.
+    pub fn upgrades(&self) -> usize {
+        self.shared.upgrades.load(Ordering::SeqCst)
     }
 }
 
 type UpstreamBody = BoxBody<Bytes, Infallible>;
 
+/// The value of `key` in the query of `request`.
+fn query_param(request: &Request<Incoming>, key: &str) -> Option<u64> {
+    request.uri().query()?.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then(|| value.parse().ok()).flatten()
+    })
+}
+
+/// Decrements a counter when dropped.
+struct Count(Arc<Shared>);
+
+impl Drop for Count {
+    fn drop(&mut self) {
+        self.0.big_streams.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 async fn upstream_handler(
     mut request: Request<Incoming>,
-    hits: Arc<AtomicUsize>,
-    release_sse: Arc<Notify>,
+    shared: Arc<Shared>,
 ) -> Result<Response<UpstreamBody>, Infallible> {
-    hits.fetch_add(1, Ordering::SeqCst);
+    shared.hits.fetch_add(1, Ordering::SeqCst);
     let path = request.uri().path().to_owned();
 
     if path == "/sse" {
+        let release_sse = Arc::clone(&shared.release_sse);
         let (mut sender, body) = Channel::<Bytes, Infallible>::new(4);
         tokio::spawn(async move {
             let _ = sender
@@ -114,6 +151,51 @@ async fn upstream_handler(
         return Ok(response);
     }
 
+    if path == "/ticks" {
+        let count = query_param(&request, "n").unwrap_or(3);
+        let pause = Duration::from_millis(query_param(&request, "ms").unwrap_or(1000));
+        let (mut sender, body) = Channel::<Bytes, Infallible>::new(1);
+        tokio::spawn(async move {
+            for tick in 0..count {
+                if tick > 0 {
+                    tokio::time::sleep(pause).await;
+                }
+                let event = Bytes::from(format!("data: tick {tick}\n\n"));
+                if sender.send_data(event).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let response = Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(body.boxed())
+            .unwrap();
+        return Ok(response);
+    }
+
+    if path == "/big" {
+        let mebibytes = query_param(&request, "mb").unwrap_or(64);
+        let (mut sender, body) = Channel::<Bytes, Infallible>::new(1);
+        shared.big_streams.fetch_add(1, Ordering::SeqCst);
+        let count = Count(Arc::clone(&shared));
+        tokio::spawn(async move {
+            let _count = count;
+            let chunk = Bytes::from(vec![b'x'; 64 * 1024]);
+            for _ in 0..mebibytes * 16 {
+                if sender.send_data(chunk.clone()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let length = mebibytes * 1024 * 1024;
+        let response = Response::builder()
+            .header("content-type", "application/octet-stream")
+            .header("content-length", length)
+            .body(body.boxed())
+            .unwrap();
+        return Ok(response);
+    }
+
     if path == "/slow" {
         let ms = request
             .uri()
@@ -125,6 +207,7 @@ async fn upstream_handler(
     }
 
     if path == "/ws" && request.headers().contains_key("upgrade") {
+        shared.upgrades.fetch_add(1, Ordering::SeqCst);
         let seen = |name: &str| {
             let lines: Vec<String> = request
                 .headers()
@@ -521,4 +604,45 @@ pub async fn read_head(stream: &mut TcpStream) -> String {
 pub async fn closed_port() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     listener.local_addr().unwrap()
+}
+
+/// Waits until the server closes `stream` (reading and discarding whatever it still
+/// sends); returns how long that took. Panics if it stays open for 10 s.
+pub async fn time_until_closed(stream: &mut TcpStream) -> Duration {
+    let started = std::time::Instant::now();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buffer))
+            .await
+            .expect("the connection stayed open");
+        match read {
+            Ok(0) | Err(_) => return started.elapsed(),
+            Ok(_) => {}
+        }
+    }
+}
+
+/// Opens a WebSocket-style tunnel to `/ws` for the client `xff` (an
+/// `X-Forwarded-For` value) and returns the connection after the `101`.
+pub async fn open_tunnel(addr: SocketAddr, xff: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "GET /ws HTTP/1.1\r\nHost: {HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         X-Forwarded-For: {xff}\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let head = read_head(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+    stream
+}
+
+/// Writes `message` into a tunnel to the echoing upstream and reads it back.
+pub async fn echo_through(tunnel: &mut TcpStream, message: &[u8]) {
+    tunnel.write_all(message).await.unwrap();
+    let mut echoed = vec![0u8; message.len()];
+    tokio::time::timeout(Duration::from_secs(5), tunnel.read_exact(&mut echoed))
+        .await
+        .expect("no echo")
+        .unwrap();
+    assert_eq!(echoed, message);
 }

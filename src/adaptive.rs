@@ -11,9 +11,9 @@
 //!
 //! # Events
 //!
-//! Only **challenge-action traffic** is measured: requests that matched no route,
-//! requests with a suspicious path, and requests on `challenge` routes
-//! ([`RouteMatch::Default`] and [`RouteMatch::Route`] with
+//! Only **challenge-action traffic** is measured: requests that matched no route
+//! and requests on `challenge` routes ([`RouteMatch::Default`] and
+//! [`RouteMatch::Route`] with
 //! [`ActionKind::Challenge`](crate::config::ActionKind::Challenge)). Requests on
 //! `pass` and `ratelimit` routes, and their upstream statuses, are recorded
 //! nowhere: legitimate bulk webhook or API traffic must not raise the level for
@@ -1102,10 +1102,7 @@ mod tests {
     }
 
     fn route(prefix: &str, action: RouteAction) -> Route {
-        Route {
-            prefix: prefix.to_owned(),
-            action,
-        }
+        Route::new(prefix, action)
     }
 
     /// Window 10 s; level 1 = { bits 18, rps 10 }, level 2 = { bits 21, rps 1000 }.

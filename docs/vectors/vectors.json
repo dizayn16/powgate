@@ -1496,6 +1496,193 @@
     {"peer_trusted": true, "x_forwarded_proto": [], "expected": "http"},
     {"peer_trusted": false, "x_forwarded_proto": ["https"], "expected": "http"}
   ],
+  "normalized_path_cases": [
+    {"path": "/", "expected": "/"},
+    {"path": "/api/v1/items", "expected": "/api/v1/items"},
+    {"path": "/.well-known/acme-challenge/x", "expected": "/.well-known/acme-challenge/x"},
+    {"path": "/%61pi/x", "expected": "/api/x"},
+    {"path": "/%73earch", "expected": "/search"},
+    {"path": "/%41%5a%7e%2D%2e%5F%30", "expected": "/az~-._0"},
+    {"path": "/api%2Fx", "expected": "/api/x"},
+    {"path": "/api%2fx", "expected": "/api/x"},
+    {"path": "/api%5Cx", "expected": "/api/x"},
+    {"path": "/api%3Bv=1/x", "expected": "/api/x"},
+    {"path": "/a%20b%3A%3f%23", "expected": "/a%20b%3a%3f%23"},
+    {"path": "/caf%C3%A9", "expected": "/caf%c3%a9"},
+    {"path": "/%00/%2541", "expected": "/%00/%2541"},
+    {"path": "/%u0061pi/%c0%ae", "expected": "/%u0061pi/%c0%ae"},
+    {"path": "/%/%4/%zz/%4g", "expected": "/%/%4/%zz/%4g"},
+    {"path": "/%%34%31pi", "expected": "/%%341pi"},
+    {"path": "/%4%31pi/x", "expected": "/%4%31pi/x"},
+    {"path": "/%%32e%%32e/x", "expected": "/%%32e%%32e/x"},
+    {"path": "/%2%30", "expected": "/%2%30"},
+    {"path": "/%25%34%31", "expected": "/%2541"},
+    {"path": "/api\\x", "expected": "/api/x"},
+    {"path": "\\api\\\\x", "expected": "/api/x"},
+    {"path": "/api;jsessionid=1/x;y=2", "expected": "/api/x"},
+    {"path": "/;x/api", "expected": "/api"},
+    {"path": "/api/x;", "expected": "/api/x"},
+    {"path": "/..;x/api", "expected": "/api"},
+    {"path": "//api///x//", "expected": "/api/x/"},
+    {"path": "", "expected": "/"},
+    {"path": "api/x", "expected": "/api/x"},
+    {"path": "*", "expected": "/*"},
+    {"path": "/a/b/c/./../../g", "expected": "/a/g"},
+    {"path": "/x/../api/y", "expected": "/api/y"},
+    {"path": "/a/./b", "expected": "/a/b"},
+    {"path": "/a/.", "expected": "/a/"},
+    {"path": "/a/b/..", "expected": "/a/"},
+    {"path": "/a/..", "expected": "/"},
+    {"path": "/..", "expected": "/"},
+    {"path": "/../../a", "expected": "/a"},
+    {"path": "/a/%2e%2E/b", "expected": "/b"},
+    {"path": "/a/.%2e/b", "expected": "/b"},
+    {"path": "/a/..b/.../c.", "expected": "/a/..b/.../c."},
+    {"path": "/API/X", "expected": "/api/x"},
+    {"path": {"hex": "2fc38954c3a9"}, "expected": {"hex": "2fc38974c3a9"}},
+    {"path": "/WEBHOOKS/%2E%2E/Admin", "expected": "/admin"},
+    {"path": "/api;v=1/../search", "expected": "/search"},
+    {"path": "/static/%2e%2e%5capi%2Fx", "expected": "/api/x"},
+    {"path": "/a/b%2F..%2F..%2Fc", "expected": "/c"}
+  ],
+  "path_variant_cases": [
+    {"path": "/", "n1": "/", "ninf": "/", "nw": "/"},
+    {"path": "/api/v1/items", "n1": "/api/v1/items", "ninf": "/api/v1/items", "nw": "/api/v1/items"},
+    {"path": "/a..b/.c/x.y", "n1": "/a..b/.c/x.y", "ninf": "/a..b/.c/x.y", "nw": "/a..b/.c/x.y"},
+    {
+      "path": "/webhooks/%%32e%%32e/admin",
+      "n1": "/webhooks/%%32e%%32e/admin",
+      "ninf": "/admin",
+      "nw": "/webhooks/%%32e%%32e/admin"
+    },
+    {
+      "path": "/webhooks/%2%65%2%65/admin",
+      "n1": "/webhooks/%2%65%2%65/admin",
+      "ninf": "/admin",
+      "nw": "/webhooks/%2%65%2%65/admin"
+    },
+    {
+      "path": "/webhooks/%e0%80%ae%e0%80%ae/admin",
+      "n1": "/webhooks/%e0%80%ae%e0%80%ae/admin",
+      "ninf": "/admin",
+      "nw": "/webhooks/%e0%80%ae%e0%80%ae/admin"
+    },
+    {
+      "path": "/webhooks/%ef%bc%8e%ef%bc%8e/admin",
+      "n1": "/webhooks/%ef%bc%8e%ef%bc%8e/admin",
+      "ninf": {"hex": "2f776562686f6f6b732fefbc8eefbc8e2f61646d696e"},
+      "nw": "/webhooks/%ef%bc%8e%ef%bc%8e/admin"
+    },
+    {"path": "/%2561pi/x", "n1": "/%2561pi/x", "ninf": "/api/x", "nw": "/%2561pi/x"},
+    {"path": "/%4%31pi/x", "n1": "/%4%31pi/x", "ninf": "/api/x", "nw": "/%4%31pi/x"},
+    {"path": "/%u0061pi/x", "n1": "/%u0061pi/x", "ninf": "/api/x", "nw": "/%u0061pi/x"},
+    {"path": "/%c1%a1pi/x", "n1": "/%c1%a1pi/x", "ninf": "/api/x", "nw": "/%c1%a1pi/x"},
+    {"path": "/api./x", "n1": "/api./x", "ninf": "/api./x", "nw": "/api/x"},
+    {"path": "/api%20/x", "n1": "/api%20/x", "ninf": "/api /x", "nw": "/api/x"},
+    {"path": "/a%20b%3A%3f%23", "n1": "/a%20b%3a%3f%23", "ninf": "/a b:?#", "nw": "/a%20b%3a%3f%23"},
+    {"path": "/a%2Fb%5cc%3Bd/e", "n1": "/a/b/c/e", "ninf": "/a/b/c/e", "nw": "/a/b/c/e"},
+    {"path": "/a%253Ab/x", "n1": "/a%253ab/x", "ninf": "/a:b/x", "nw": "/a%253ab/x"},
+    {"path": "/%%34%31pi", "n1": "/%%341pi", "ninf": "/api", "nw": "/%%341pi"},
+    {
+      "path": "/x/%252e%252e/api",
+      "n1": "/x/%252e%252e/api",
+      "ninf": "/api",
+      "nw": "/x/%252e%252e/api"
+    },
+    {"path": "/%25252561", "n1": "/%25252561", "ninf": "/a", "nw": "/%25252561"},
+    {"path": "/%2525252561", "n1": "/%2525252561", "ninf": "/%61", "nw": "/%2525252561"},
+    {
+      "path": "/%U0041PI/%u002E%u002e/x",
+      "n1": "/%u0041pi/%u002e%u002e/x",
+      "ninf": "/x",
+      "nw": "/%u0041pi/%u002e%u002e/x"
+    },
+    {
+      "path": "/%u00e9/%uFF0E/%ud800",
+      "n1": "/%u00e9/%uff0e/%ud800",
+      "ninf": {"hex": "2fc3a92fefbc8e2feda080"},
+      "nw": "/%u00e9/%uff0e/%ud800"
+    },
+    {
+      "path": "/%u0025%u0034%u0031",
+      "n1": "/%u0025%u0034%u0031",
+      "ninf": "/a",
+      "nw": "/%u0025%u0034%u0031"
+    },
+    {
+      "path": "/%u006/%u/%u00g1",
+      "n1": "/%u006/%u/%u00g1",
+      "ninf": "/%u006/%u/%u00g1",
+      "nw": "/%u006/%u/%u00g1"
+    },
+    {"path": "/%C0%AE%c0%ae/x", "n1": "/%c0%ae%c0%ae/x", "ninf": "/x", "nw": "/%c0%ae%c0%ae/x"},
+    {"path": "/%e0%81%a1pi", "n1": "/%e0%81%a1pi", "ninf": "/api", "nw": "/%e0%81%a1pi"},
+    {"path": "/%f0%80%81%a1pi", "n1": "/%f0%80%81%a1pi", "ninf": "/api", "nw": "/%f0%80%81%a1pi"},
+    {
+      "path": "/%f8%80%80%81%a1pi",
+      "n1": "/%f8%80%80%81%a1pi",
+      "ninf": "/api",
+      "nw": "/%f8%80%80%81%a1pi"
+    },
+    {
+      "path": "/%fc%80%80%80%81%a1pi",
+      "n1": "/%fc%80%80%80%81%a1pi",
+      "ninf": "/api",
+      "nw": "/%fc%80%80%80%81%a1pi"
+    },
+    {
+      "path": {"hex": "2fc1a170692fe080af"},
+      "n1": {"hex": "2fc1a170692fe080af"},
+      "ninf": "/api/",
+      "nw": {"hex": "2fc1a170692fe080af"}
+    },
+    {"path": "/%c0%a561pi", "n1": "/%c0%a561pi", "ninf": "/api", "nw": "/%c0%a561pi"},
+    {
+      "path": "/%c2%a1%e0%82%80%f0%81%81%a1",
+      "n1": "/%c2%a1%e0%82%80%f0%81%81%a1",
+      "ninf": {"hex": "2fc2a1e08280f08181a1"},
+      "nw": "/%c2%a1%e0%82%80%f0%81%81%a1"
+    },
+    {"path": "/API.%20./x", "n1": "/api.%20./x", "ninf": "/api. ./x", "nw": "/api/x"},
+    {"path": "/api%2e/x", "n1": "/api./x", "ninf": "/api./x", "nw": "/api/x"},
+    {"path": "/a/.../b", "n1": "/a/.../b", "ninf": "/a/.../b", "nw": "/a/b"},
+    {"path": "/a/...", "n1": "/a/...", "ninf": "/a/...", "nw": "/a/"},
+    {"path": "/...", "n1": "/...", "ninf": "/...", "nw": "/"},
+    {"path": "/x/..%20/api", "n1": "/x/..%20/api", "ninf": "/x/.. /api", "nw": "/x/api"},
+    {"path": "/a%%20", "n1": "/a%%20", "ninf": "/a% ", "nw": "/a%"},
+    {"path": "/a.b/.c/%20d", "n1": "/a.b/.c/%20d", "ninf": "/a.b/.c/ d", "nw": "/a.b/.c/d"},
+    {"path": "/%20admin/x", "n1": "/%20admin/x", "ninf": "/ admin/x", "nw": "/admin/x"},
+    {
+      "path": "/admin::$INDEX_ALLOCATION/x",
+      "n1": "/admin::$index_allocation/x",
+      "ninf": "/admin::$index_allocation/x",
+      "nw": "/admin/x"
+    },
+    {
+      "path": "/admin:$i30:$INDEX_ALLOCATION/x",
+      "n1": "/admin:$i30:$index_allocation/x",
+      "ninf": "/admin:$i30:$index_allocation/x",
+      "nw": "/admin/x"
+    },
+    {
+      "path": "/admin%3A%3A%24DATA/x",
+      "n1": "/admin%3a%3a%24data/x",
+      "ninf": "/admin::$data/x",
+      "nw": "/admin/x"
+    },
+    {
+      "path": "/admin.%20::$DATA/x",
+      "n1": "/admin.%20::$data/x",
+      "ninf": "/admin. ::$data/x",
+      "nw": "/admin/x"
+    },
+    {
+      "path": "/a:b/a::b/a:$b/x",
+      "n1": "/a:b/a::b/a:$b/x",
+      "ninf": "/a:b/a::b/a:$b/x",
+      "nw": "/a:b/a::b/a:$b/x"
+    }
+  ],
   "suspicious_path_cases": [
     {"path": "/", "expected": false},
     {"path": "/webhooks/github", "expected": false},
@@ -1522,31 +1709,308 @@
     {"path": "/webhooks/x%2Fy", "expected": true},
     {"path": "/webhooks\\..\\admin", "expected": true},
     {"path": "/webhooks/%5c../admin", "expected": true},
-    {"path": "/webhooks/a%00b", "expected": true}
+    {"path": "/webhooks/a%00b", "expected": true},
+    {"path": "/webhooks/%252e%252e/admin", "expected": true},
+    {"path": "/webhooks/100%25", "expected": true},
+    {"path": "/webhooks/..%3b/admin", "expected": true},
+    {"path": "/webhooks/x%3By", "expected": true},
+    {"path": "/webhooks/%u002e%u002e/admin", "expected": true},
+    {"path": "/webhooks/%U002F", "expected": true},
+    {"path": "/webhooks/%c0%ae%c0%ae/admin", "expected": true},
+    {"path": "/webhooks/%C0%AE", "expected": true},
+    {"path": "/webhooks/%c1%9c", "expected": true},
+    {"path": "/webhooks/%C1", "expected": true},
+    {"path": "/webhooks/%%32e%%32e/admin", "expected": true},
+    {"path": "/webhooks/%2%65%2%65/admin", "expected": true},
+    {"path": "/webhooks/%%", "expected": true},
+    {"path": "/webhooks/100%", "expected": true},
+    {"path": "/webhooks/%3", "expected": true},
+    {"path": "/webhooks/%2", "expected": true},
+    {"path": "/webhooks/%c", "expected": true},
+    {"path": "/webhooks/%5u", "expected": true},
+    {"path": "/webhooks/%zz", "expected": true},
+    {"path": "/webhooks/%4G", "expected": true},
+    {"path": "/webhooks/%e0%80%ae%e0%80%ae/admin", "expected": true},
+    {"path": "/webhooks/%f0%80%80%ae/admin", "expected": true},
+    {"path": "/webhooks/%ef%bc%8e%ef%bc%8e/admin", "expected": true},
+    {"path": "/webhooks/%c2%a0", "expected": true},
+    {"path": "/webhooks/%C3%A9", "expected": true},
+    {"path": "/webhooks/%80", "expected": true},
+    {"path": "/webhooks/%Ff", "expected": true},
+    {"path": {"hex": "2f776562686f6f6b732fefbc8eefbc8e2f61646d696e"}, "expected": true},
+    {"path": {"hex": "2f776562686f6f6b732f636166c3a9"}, "expected": true},
+    {"path": {"hex": "2f776562686f6f6b732f80"}, "expected": true},
+    {"path": "/webhooks/%3a", "expected": false},
+    {"path": "/webhooks/%7f", "expected": false},
+    {"path": "/webhooks/%7E%41", "expected": false},
+    {"path": "/webhooks/u002e", "expected": false},
+    {"path": "/webhooks/..%20/admin", "expected": false},
+    {"path": "/webhooks/x./y", "expected": false}
   ],
-  "route_match_cases": {
-    "routes": [
-      {"prefix": "/api/", "action": "ratelimit"},
-      {"prefix": "/webhooks/", "action": "pass"},
-      {"prefix": "/search", "action": "challenge"},
-      {"prefix": "/static", "action": "pass"}
-    ],
-    "cases": [
-      {"path": "/api/v1/items", "expected": {"index": 0, "action": "ratelimit"}},
-      {"path": "/api", "expected": "default"},
-      {"path": "/API/v1", "expected": "default"},
-      {"path": "/webhooks/github", "expected": {"index": 1, "action": "pass"}},
-      {"path": "/webhooks/../admin", "expected": "default"},
-      {"path": "/webhooks/%2e%2e/admin", "expected": "default"},
-      {"path": "/search", "expected": {"index": 2, "action": "challenge"}},
-      {"path": "/searchable", "expected": {"index": 2, "action": "challenge"}},
-      {"path": "/static/app.js", "expected": {"index": 3, "action": "pass"}},
-      {"path": "/staticfiles/x", "expected": {"index": 3, "action": "pass"}},
-      {"path": "/%61pi/v1", "expected": "default"},
-      {"path": "/", "expected": "default"},
-      {"path": "//api/v1", "expected": "default"}
-    ]
-  },
+  "route_match_cases": [
+    {
+      "routes": [
+        {"prefix": "/api/", "action": "ratelimit"},
+        {"prefix": "/webhooks/", "action": "pass"},
+        {"prefix": "/search", "action": "challenge"},
+        {"prefix": "/static", "action": "pass"}
+      ],
+      "cases": [
+        {"path": "/api/v1/items", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/api", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/API/v1", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/webhooks/github", "expected": {"index": 1, "action": "pass"}},
+        {"path": "/webhooks//github", "expected": {"index": 1, "action": "pass"}},
+        {"path": "/webhooks/../admin", "expected": "default"},
+        {"path": "/webhooks/%2e%2e/admin", "expected": "default"},
+        {"path": "/search", "expected": {"index": 2, "action": "challenge"}},
+        {"path": "/searchable", "expected": {"index": 2, "action": "challenge"}},
+        {"path": "/static/app.js", "expected": {"index": 3, "action": "pass"}},
+        {"path": "/staticfiles/x", "expected": "default"},
+        {"path": "/%61pi/v1", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/", "expected": "default"},
+        {"path": "//api/v1", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/%61pi/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "//api/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/API/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/x/../api/y", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/api;v=1/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/api%2Fx", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/api\\x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/webhooks/../api/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/%73earch", "expected": {"index": 2, "action": "challenge"}},
+        {"path": "/SEARCH", "expected": {"index": 2, "action": "challenge"}},
+        {"path": "/Sea%52ch", "expected": {"index": 2, "action": "challenge"}},
+        {"path": "/static/../search", "expected": {"index": 2, "action": "challenge"}},
+        {"path": "/api/%%32e%%32e/admin", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/%4%31pi/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/%2561pi/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/%u0061pi/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/%c1%a1pi/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/api./x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/api%20/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/webhooks/%%32e%%32e/api/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/static/%c0%ae%c0%ae/search", "expected": {"index": 2, "action": "challenge"}},
+        {"path": "/WEBHOOKS/github", "expected": "default"},
+        {"path": "/Static/app.js", "expected": "default"},
+        {"path": "/webhooks/%252e%252e/admin", "expected": "default"},
+        {"path": "/webhooks/..%3b/admin", "expected": "default"},
+        {"path": "/webhooks/%u002e%u002e/admin", "expected": "default"},
+        {"path": "/webhooks/%c0%ae%c0%ae/admin", "expected": "default"},
+        {"path": "/webhooks/%%32e%%32e/admin", "expected": "default"},
+        {"path": "/webhooks/%2%65%2%65/admin", "expected": "default"},
+        {"path": "/webhooks/%e0%80%ae%e0%80%ae/admin", "expected": "default"},
+        {"path": "/webhooks/%ef%bc%8e%ef%bc%8e/admin", "expected": "default"},
+        {"path": {"hex": "2f776562686f6f6b732fefbc8eefbc8e2f61646d696e"}, "expected": "default"}
+      ]
+    },
+    {
+      "routes": [
+        {"prefix": "/api/public/", "action": "pass"},
+        {"prefix": "/search", "action": "challenge"},
+        {"prefix": "/api/", "action": "ratelimit"},
+        {"prefix": "/assets/", "action": "pass"}
+      ],
+      "cases": [
+        {"path": "/api/public/status", "expected": {"index": 0, "action": "pass"}},
+        {"path": "/api/public//status", "expected": {"index": 0, "action": "pass"}},
+        {"path": "/API/public/status", "expected": {"index": 2, "action": "ratelimit"}},
+        {"path": "/api/%70ublic/status", "expected": {"index": 2, "action": "ratelimit"}},
+        {"path": "/api/public/../private", "expected": {"index": 2, "action": "ratelimit"}},
+        {"path": "/api/public/%2e%2e/private", "expected": {"index": 2, "action": "ratelimit"}},
+        {"path": "/api/publicity", "expected": {"index": 2, "action": "ratelimit"}},
+        {"path": "/api/x", "expected": {"index": 2, "action": "ratelimit"}},
+        {"path": "//api/x", "expected": {"index": 2, "action": "ratelimit"}},
+        {"path": "/%61pi/x", "expected": {"index": 2, "action": "ratelimit"}},
+        {"path": "/%73earch", "expected": {"index": 1, "action": "challenge"}},
+        {"path": "/api/../search", "expected": {"index": 1, "action": "challenge"}},
+        {"path": "/assets/app.js", "expected": {"index": 3, "action": "pass"}},
+        {"path": "/assets/../api/x", "expected": {"index": 2, "action": "ratelimit"}},
+        {"path": "/assets/%2e%2e/search", "expected": {"index": 1, "action": "challenge"}},
+        {"path": "/assets/%2e%2e/admin", "expected": "default"},
+        {"path": "/ASSETS/app.js", "expected": "default"},
+        {"path": "/api/public/%%32e%%32e/private", "expected": {"index": 2, "action": "ratelimit"}},
+        {"path": "/assets/%u002e%u002e/%73earch", "expected": {"index": 1, "action": "challenge"}}
+      ]
+    },
+    {
+      "routes": [
+        {"prefix": "/webhooks/", "action": "pass"},
+        {"prefix": "/Login", "action": "ratelimit"},
+        {"prefix": "/", "action": "challenge"}
+      ],
+      "cases": [
+        {"path": "/webhooks/github", "expected": {"index": 0, "action": "pass"}},
+        {"path": "/webhooks/../admin", "expected": {"index": 2, "action": "challenge"}},
+        {"path": "/webhooks/%2e%2e/admin", "expected": {"index": 2, "action": "challenge"}},
+        {"path": "/WEBHOOKS/github", "expected": {"index": 2, "action": "challenge"}},
+        {"path": "/webhooks", "expected": {"index": 2, "action": "challenge"}},
+        {"path": "/login", "expected": {"index": 1, "action": "ratelimit"}},
+        {"path": "/Login", "expected": {"index": 1, "action": "ratelimit"}},
+        {"path": "/LOGIN/x", "expected": {"index": 1, "action": "ratelimit"}},
+        {"path": "/%4cogin", "expected": {"index": 1, "action": "ratelimit"}},
+        {"path": "/x/../login", "expected": {"index": 1, "action": "ratelimit"}},
+        {"path": "/login/../webhooks/github", "expected": {"index": 2, "action": "challenge"}},
+        {"path": "/", "expected": {"index": 2, "action": "challenge"}},
+        {"path": "", "expected": {"index": 2, "action": "challenge"}},
+        {
+          "path": "/webhooks/%e0%80%ae%e0%80%ae/login",
+          "expected": {"index": 1, "action": "ratelimit"}
+        },
+        {"path": "/webhooks/%%32e%%32e/admin", "expected": {"index": 2, "action": "challenge"}}
+      ]
+    },
+    {
+      "routes": [
+        {"prefix": "/api/", "action": "ratelimit"},
+        {"prefix": "/search", "action": "challenge"},
+        {"prefix": "/", "action": "pass"}
+      ],
+      "cases": [
+        {"path": "/api/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/API/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/%2561pi/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/%4%31pi/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/%u0061pi/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/%c1%a1pi/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/api./x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/api%20/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/x/%252e%252e/api/y", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/x/%%32e%%32e/search", "expected": {"index": 1, "action": "challenge"}},
+        {"path": "/%73earch.", "expected": {"index": 1, "action": "challenge"}},
+        {"path": "/x", "expected": {"index": 2, "action": "pass"}},
+        {"path": "/x.", "expected": {"index": 2, "action": "pass"}},
+        {"path": "/webhooks/github", "expected": {"index": 2, "action": "pass"}},
+        {"path": "/webhooks/../admin", "expected": "default"},
+        {"path": "/webhooks/%2e%2e/admin", "expected": "default"},
+        {"path": "/webhooks/%%32e%%32e/admin", "expected": "default"},
+        {"path": "/webhooks/%2%65%2%65/admin", "expected": "default"},
+        {"path": "/webhooks/%e0%80%ae%e0%80%ae/admin", "expected": "default"},
+        {"path": "/webhooks/%ef%bc%8e%ef%bc%8e/admin", "expected": "default"},
+        {"path": {"hex": "2f776562686f6f6b732fefbc8eefbc8e2f61646d696e"}, "expected": "default"},
+        {"path": "/caf%C3%A9", "expected": "default"}
+      ]
+    },
+    {
+      "routes": [
+        {"prefix": "/%C3%BCr%C3%BCn/", "action": "ratelimit"},
+        {"prefix": "/a%3Ab/", "action": "challenge"},
+        {"prefix": "/", "action": "pass"}
+      ],
+      "cases": [
+        {"path": "/%c3%bcr%c3%bcn/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": {"hex": "2fc3bc72c3bc6e2f78"}, "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/%25C3%25BCr%25C3%25BCn/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/%u00fcr%u00FCn/x", "expected": {"index": 0, "action": "ratelimit"}},
+        {"path": "/%C3%9Cr%C3%BCn/x", "expected": "default"},
+        {"path": "/a:b/x", "expected": {"index": 1, "action": "challenge"}},
+        {"path": "/A%3ab/x", "expected": {"index": 1, "action": "challenge"}},
+        {"path": "/a%253Ab/x", "expected": {"index": 1, "action": "challenge"}},
+        {"path": "/a/b", "expected": {"index": 2, "action": "pass"}}
+      ]
+    },
+    {
+      "routes": [
+        {"prefix": "/oauth/callback", "action": "pass"},
+        {"prefix": "/webhooks/", "action": "pass"},
+        {"prefix": "/api", "action": "ratelimit"},
+        {"prefix": "/search", "action": "challenge"}
+      ],
+      "cases": [
+        {"path": "/oauth/callback", "expected": {"index": 0, "action": "pass"}},
+        {
+          "path": "/oauth/callback",
+          "target": "/oauth/callback?code=1&state=xyz",
+          "expected": {"index": 0, "action": "pass"}
+        },
+        {"path": "/oauth/callback/", "expected": {"index": 0, "action": "pass"}},
+        {"path": "/oauth/callback/x", "expected": {"index": 0, "action": "pass"}},
+        {"path": "/oauth/callback-x", "expected": "default"},
+        {"path": "/oauth/callbackx", "expected": "default"},
+        {"path": "/oauth/callback;jsessionid=1", "expected": "default"},
+        {"path": "/oauth/callback.", "expected": "default"},
+        {"path": "/oauth/callback%2Fx", "expected": "default"},
+        {"path": "/oauth/callback/../x", "expected": "default"},
+        {"path": "/OAuth/callback", "expected": "default"},
+        {"path": "/webhooks/github", "expected": {"index": 1, "action": "pass"}},
+        {"path": "/webhooks/github-x", "expected": {"index": 1, "action": "pass"}},
+        {"path": "/webhooks", "expected": "default"},
+        {"path": "/api", "expected": {"index": 2, "action": "ratelimit"}},
+        {"path": "/apix", "expected": {"index": 2, "action": "ratelimit"}},
+        {"path": "/api-v2/x", "expected": {"index": 2, "action": "ratelimit"}},
+        {"path": "/searchable", "expected": {"index": 3, "action": "challenge"}},
+        {
+          "path": "/search",
+          "target": "/search?q=oauth",
+          "expected": {"index": 3, "action": "challenge"}
+        }
+      ]
+    },
+    {
+      "routes": [
+        {"prefix": "/admin/", "action": "challenge"},
+        {"prefix": "/api", "action": "ratelimit"},
+        {"prefix": "/", "action": "pass"}
+      ],
+      "cases": [
+        {"path": "/admin/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/admin", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/ADMIN", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/admin.", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/adminx", "expected": {"index": 2, "action": "pass"}},
+        {"path": "/index.php/admin/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/index.php/admin", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/INDEX.PHP/Admin/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/index.php/%61dmin/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/index.php./admin/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/index.php/api/v1", "expected": {"index": 1, "action": "ratelimit"}},
+        {"path": "/index.php", "expected": {"index": 2, "action": "pass"}},
+        {"path": "/index.phpx/admin/x", "expected": {"index": 2, "action": "pass"}},
+        {"path": "/app/index.php/admin/x", "expected": {"index": 2, "action": "pass"}},
+        {"path": "/index.php/index.php/admin/x", "expected": {"index": 2, "action": "pass"}},
+        {"path": "/%20admin/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/admin::$INDEX_ALLOCATION/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/admin:$i30:$INDEX_ALLOCATION/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/admin%3A%3A%24DATA/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/admin::$DATA", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/index.php/%20admin./x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/a:b/x", "expected": {"index": 2, "action": "pass"}},
+        {"path": "/ADMINI~1/x", "expected": {"index": 2, "action": "pass"}}
+      ]
+    },
+    {
+      "routes": [{"prefix": "/admin/", "action": "challenge"}, {"prefix": "/", "action": "pass"}],
+      "strip_prefixes": ["/app.php", "/cgi-bin/run"],
+      "cases": [
+        {"path": "/app.php/admin/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/cgi-bin/run/admin", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/index.php/admin/x", "expected": {"index": 1, "action": "pass"}}
+      ]
+    },
+    {
+      "routes": [{"prefix": "/admin/", "action": "challenge"}, {"prefix": "/", "action": "pass"}],
+      "strip_prefixes": [],
+      "cases": [
+        {"path": "/index.php/admin/x", "expected": {"index": 1, "action": "pass"}},
+        {"path": "/admin", "expected": {"index": 0, "action": "challenge"}}
+      ]
+    },
+    {
+      "routes": [
+        {"prefix": "/v1.", "action": "challenge"},
+        {"prefix": "/v1/", "action": "ratelimit"}
+      ],
+      "cases": [
+        {"path": "/v1./x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/v1%2e/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/v1.0/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/v1/x", "expected": {"index": 1, "action": "ratelimit"}},
+        {"path": "/V1/x", "expected": {"index": 1, "action": "ratelimit"}},
+        {"path": "/v1%20/x", "expected": {"index": 1, "action": "ratelimit"}},
+        {"path": "/v2/x", "expected": "default"}
+      ]
+    }
+  ],
   "navigation_cases": [
     {
       "method": "GET",

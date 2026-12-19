@@ -24,7 +24,8 @@ Contents:
 ## 1. Overview
 
 powgate sits between a TLS-terminating front proxy (Caddy, Nginx) and one
-application. While the protection level is 0 it forwards everything. When the
+application. While the protection level is 0 it forwards everything, within the
+limits of `ratelimit` routes and the concurrency caps (§7.4). When the
 adaptive engine raises the level, requests to protected routes need a cookie
 **token** that proves the browser solved a proof-of-work **challenge**.
 
@@ -558,6 +559,15 @@ Whenever the server needs a client context (the verify endpoint, and `challenge`
 routes at level ≥ 1) and cannot form one (§3.2), it answers `400` with
 `{"error":"bad_request"}`.
 
+Outside `/.powgate/`, a request in asterisk form (`OPTIONS *`), which has no path to
+route, and every `CONNECT` request also get `400` with `{"error":"bad_request"}`,
+before the route is looked up: they are neither forwarded nor counted by the
+adaptive engines. So does a path longer than 8 KiB (8192 bytes; the query does not
+count), with `414` and `{"error":"uri_too_long"}`, which bounds the work of route
+matching (§7.6). On both listeners, a request head larger than 64 KiB or with more
+than 100 header lines gets `431 Request Header Fields Too Large`, without a body,
+before any rule of this section.
+
 ### 7.2 Static assets
 
 The five asset files are embedded in the binary from `assets/` and served with:
@@ -613,7 +623,8 @@ For every request on a non-reserved path the server evaluates these rules in ord
 the first matching row decides. `L` and `B` are the effective level and required
 difficulty for the request (`Requirement` in the `adaptive` module): in mode `off`
 `L = 0`; in mode `always` `L ≥ 1`; otherwise the adaptive engines decide.
-"Challenge route" includes unmatched requests and suspicious paths (§7.6).
+"Challenge route" includes unmatched requests (§7.6). A suspicious path is only
+excluded from `pass` routes; it gets whichever other route matches it, or none.
 
 | # | Allowlisted | Route action | `L`  | Token (§6.4)                                  | Navigation (§7.5) | Decision         | Response                                  |
 |---|-------------|--------------|------|-----------------------------------------------|-------------------|------------------|-------------------------------------------|
@@ -637,6 +648,18 @@ to verified traffic. No other row consumes rate-limit quota. No request header e
 grants access: `Accept`, `Sec-Fetch-*` and `User-Agent` only choose between rows 6
 and 7 and between HTML and JSON bodies (§7.7), or enter the context.
 
+**Requests in flight.** A request that is to be forwarded (rows 1, 3 and 4, and rows
+2 and 5 once the limiter has admitted it, which spends its quota) first takes one
+of its client group's `limits.per_block_in_flight` places and holds it until the
+response is complete. If the group holds all of them, the request gets
+`429 rate_limited` with `Retry-After: 1` (§7.7) instead. This applies at every
+level, on `pass` routes and to allowlisted clients too. An upgrade request also
+needs a tunnel place (§7.8). Requests on reserved paths (§7.1) take no place. The
+**client group** of the concurrency caps is the client IP's IP block for IPv4 (§3.3,
+`cookie.ipv4_prefix`), and its network of `limits.ipv6_concurrency_prefix` bits
+(default 48) for IPv6: wider than the /64 of tokens, which one allocation holds by
+the thousands.
+
 Only requests with the `challenge` action (rows 3–7, including allowlisted ones) are
 reported to the adaptive engines; traffic on `pass` and `ratelimit` routes (rows
 1–2) never influences the level.
@@ -659,28 +682,207 @@ requests with other methods, such as form submissions, get HTML `429` bodies
 ### 7.6 Route matching and suspicious paths
 
 The request path is the path component of the request target (before `?`), as raw
-bytes, without percent-decoding or normalization.
+bytes. Route matching only reads it; the request target is forwarded unchanged
+(§7.8).
 
-A path is **suspicious** iff
+Upstreams disagree about which spellings name the same path: WSGI and ASGI servers
+percent-decode it, Express and ASP.NET compare it case-insensitively, Rails merges
+`//`, Tomcat drops `;` path parameters, and servers such as nginx resolve
+dot-segments. Some applications decode a path that their server has decoded
+already, IIS reads `%u0061` as `a`, lenient UTF-8 decoders read overlong forms such
+as `%c1%a1` as `a`, and Windows ignores trailing dots and spaces in names. So
+`/%61pi/x`, `/API/x`, `//api/x`, `/api;v=1/x`, `/x/../api/x`, `/%2561pi/x`,
+`/%u0061pi/x`, `/%c1%a1pi/x` and `/api./x` may all reach the application's
+`/api/x`. The two kinds of route therefore match differently:
 
-1. it contains a backslash (`\`), or
-2. it contains `%2f`, `%5c` (any letter case) or `%00`, or
-3. one of its segments (the pieces between `/` characters), after cutting it at its
+* `ratelimit` and `challenge` routes add protection. They match every spelling
+  whose normal forms `N1`, `N∞` or `Nw` (below) lie under the normal forms of their
+  prefix.
+* `pass` routes remove protection. They match only the exact raw spelling of their
+  prefix, as whole path segments, and only when the path is not suspicious (below),
+  that is, has none of the forms that upstreams commonly resolve to somewhere else.
+
+Normalization can therefore only widen protection: it moves other spellings onto
+`ratelimit` and `challenge` routes, but never onto a `pass` route. A spelling other
+than the exact one falls through to the later routes, or matches no route.
+
+**Matching.** Routes are tried in configuration order; the first one that matches
+under its own rule decides:
+
+* `pass`: the `prefix` is a byte-wise prefix of the raw path (case-sensitive) that
+  ends at a segment boundary, and the path is not suspicious. At a segment boundary
+  means that the `prefix` ends with `/`, or that the path equals the `prefix`, or
+  that the byte of the path after the `prefix` is `/`;
+* `ratelimit` and `challenge`: `N1(prefix)` covers `N1(path)`, `N∞(path)` or
+  `Nw(path)`, or `N∞(prefix)` covers `N∞(path)`, where a form of the path also
+  counts with a strip prefix removed (below). A normalized prefix covers a form if
+  it is a byte-wise prefix of it, or if it ends with `/` and the form is the prefix
+  without that `/`: `/admin/` also covers the bare directory `/admin`, as Express,
+  Rails and ASP.NET route both alike. `/` has no bare form.
+
+The two kinds of prefix differ on purpose. For a `pass` route, which forwards
+without any check, the prefix is a path-segment prefix: `/oauth/callback` matches
+`/oauth/callback` itself (with any query, which is not part of the path) and
+`/oauth/callback/x`, but not `/oauth/callback-x`, `/oauth/callbackx` or
+`/oauth/callback;x`, and `/webhooks/` matches what starts with it. For `ratelimit`
+and `challenge` routes, which add protection, the prefix is a plain string prefix of
+the normal forms, deliberately broad: `/api` also protects `/apix` and `/api-v2/x`,
+and a trailing slash restricts it to a directory (and its bare name).
+
+**Strip prefixes.** PHP front controllers (Symfony or Laravel behind nginx
+`try_files ... /index.php`) route `/index.php/admin/x` as `/admin/x`. The
+configuration key `path_normalization.strip_prefixes` lists such path prefixes, of
+one or more whole segments (default `["/index.php"]`; an empty list turns this
+off). When a form of the path (`N1`, `N∞` or `Nw`) equals one of them, after
+normalization, or continues it with `/`, a `ratelimit` or `challenge` route also
+compares the rest of that form, `/` if nothing is left: `/index.php/admin/x`,
+`/INDEX.PHP/Admin/x` and `/index.php./admin/x` reach the route `/admin/`, and
+`/index.php` itself counts as `/`. Only a leading prefix is removed, and only once:
+`/app/index.php/admin/x` and `/index.php/index.php/admin/x` stay as they are. Strip
+prefixes never apply to `pass` routes, and a `ratelimit` or `challenge` prefix must
+be written without them (see `routes` in `CONFIG.md`).
+
+The comparison of `N∞(path)` with `N∞(prefix)` lets a prefix that has to be written
+with escapes that `N1` keeps match the spellings that decode to the same bytes: the
+prefix `/%C3%BCr%C3%BCn/` (`/ürün/`) matches `/ürün/x` in raw UTF-8 and
+`/%25C3%25BCr%25C3%25BCn/x`, and `/a%3Ab/` matches `/a:b/x`. The normal forms of
+each prefix are computed when the configuration is loaded. If no route matches, the
+request gets the `challenge` action without a route engine or route limiter (§7.4).
+The normal forms of the path are only needed when a `ratelimit` or `challenge` route
+is tried, and each is computed at most once per request.
+
+**Normal form `N1`.** `N1(p)`, also written `N(p)`, is the result of these steps, in
+order:
+
+1. In one left-to-right pass, percent-decode every escape `%XX` (two hex digits,
+   either case) whose byte is unreserved (`A`–`Z`, `a`–`z`, `0`–`9`, `-`, `.`, `_`,
+   `~`), `/` (`%2F`), `\` (`%5C`) or `;` (`%3B`). Every other escape, `%25`
+   included, and every `%` that is not followed by two hex digits stay as they are.
+   One exception keeps `N1` idempotent: an escape whose byte is a hex digit
+   (`0`–`9`, `A`–`F`, `a`–`f`) also stays encoded when the output of this step so
+   far ends with `%`, or with `%` and one hex digit, because decoding it would form
+   an escape that is not in the path. So `%%34%31` becomes `%%341`: its `%34` stays
+   encoded instead of forming `%41`. As `%25` is never decoded, double encoding
+   (`%2541`) stays too.
+2. Replace every `\` with `/`.
+3. Cut every segment (the pieces between `/` characters) at its first `;`, which
+   drops path parameters: `/a;v=1/b` becomes `/a/b`.
+4. Merge every run of `/` into one `/`, and prepend `/` if the path does not start
+   with `/`. `N1` of the empty path is `/`.
+5. Remove dot-segments as in RFC 3986 §5.2.4: `/a/b/../c` becomes `/a/c`, `/..`
+   becomes `/`, `/a/.` becomes `/a/`.
+6. Lowercase the ASCII letters `A`–`Z`; every other byte stays.
+
+With the prefix `/api/`, the paths `/%61pi/x`, `//api/x`, `/API/x`, `/x/../api/y`,
+`/api;v=1/x` and `/api%2Fx` match through `N1`, while `/api/../x` (`N1` is `/x`)
+does not. If a prefix contains no `%` and is its own `N1`, a path that starts with
+it and is not suspicious also has an `N1` under it: a `ratelimit` or `challenge`
+route then matches every path that the strict rule would match, and other
+spellings besides.
+
+**Normal form `N∞`.** `N∞(p)` decodes like the most lenient upstream:
+
+1. Decode in rounds until a round changes nothing, at most 4 rounds. A round is
+   one left-to-right pass that replaces every escape `%XX` (two hex digits, either
+   case; `%25` included) with its byte and every IIS escape `%uXXXX` (`u` in either
+   case, four hex digits) with the UTF-8 encoding of U+XXXX (a surrogate on its
+   own, in three bytes), followed by one left-to-right pass that replaces every
+   overlong UTF-8 form of an ASCII byte with that byte. Such a form is `C0` or `C1`
+   followed by a continuation byte (`80`–`BF`), or `E0`, `F0 80`, `F8 80 80` or
+   `FC 80 80 80` followed by `80` or `81` and a continuation byte `c`; its byte is
+   `((x & 1) << 6) | (c & 3F)`, where `x` is the byte before `c`. Bytes that a round
+   produces are only decoded by the next round.
+2. Steps 2 to 6 of `N1`.
+
+So `/%2561pi/x`, `/%4%31pi/x`, `/%u0061pi/x` and `/%c1%a1pi/x` all have the `N∞`
+`/api/x`, and `/webhooks/%%32e%%32e/admin` and `/webhooks/%e0%80%ae%e0%80%ae/admin`
+have `/admin`. Four rounds resolve four levels of encoding (`%25252561` becomes `a`),
+not five (`%2525252561` becomes `%61`).
+
+**Normal form `Nw`.** `Nw(p)` is `N1(p)` with every segment read as Windows, IIS
+and some Java servers read names, and then every run of `/` merged into one `/`. In
+each segment, where `%20`, `%3a` and `%24` count as a space, `:` and `$`:
+
+1. an NTFS stream suffix is cut off: the segment ends before its first `:` if `:$`
+   follows later in it, as in `admin::$INDEX_ALLOCATION`, `file::$DATA` or
+   `admin:$i30:$INDEX_ALLOCATION`;
+2. the trailing run of `.` and spaces is removed;
+3. the leading run of spaces is removed (as legacy Spring does).
+
+So `/api./x`, `/api%20/x`, `/API.%20./x`, `/%20api/x`, `/api::$DATA/x` and
+`/api%3A%3A%24DATA/x` all have the `Nw` `/api/x`, while `/a:b/x` and `/a::b/x` keep
+their colons. The dot-segments are gone before the trimming, as in Windows path
+normalization, which evaluates `.` and `..` segments before it trims trailing
+periods and spaces (Microsoft, "File path formats on Windows systems"): a segment
+such as `..%20` or `...` is trimmed to an empty segment, never resolved as `..`.
+
+All three forms start with `/` and contain no `//`, no `.` or `..` segment, no `;`,
+no `\` and no ASCII uppercase letter. `N1(N1(p)) = N1(p)` and `Nw(Nw(p)) = Nw(p)`;
+`N∞(N∞(p)) = N∞(p)` unless four rounds did not decode everything in `p`.
+
+**Suspicious paths.** A path is *suspicious* iff
+
+1. it contains a backslash (`\`) or a byte above `7F`, or
+2. it contains a `%` that is not followed by two hex digits, or
+3. it contains an escape `%XX` (two hex digits, any letter case) of `/`, `\`, NUL,
+   `%` or `;` (`%2f`, `%5c`, `%00`, `%25`, `%3b`), or of a byte above `7F` (`%80`
+   to `%ff`), or
+4. one of its segments (the pieces between `/` characters), after cutting it at its
    first `;` and replacing every `%2e` / `%2E` with `.`, equals `.` or `..`.
 
-Suspicious paths match no route and therefore get the `challenge` action; this keeps
-`pass` and `ratelimit` prefixes from being reached with paths such as
-`/webhooks/../admin` that an upstream may resolve to somewhere else. Otherwise the
-first route (in configuration order) whose `prefix` is a byte-wise prefix of the
-path matches (case-sensitive). No match means the `challenge` action.
-Vectors: `suspicious_path_cases`, `route_match_cases`.
+Rule 3 lists encoded separators (`%2f`, `%5c`), NUL (`%00`), double encoding
+(`%25`) and the encoded path-parameter delimiter (`..%3b` is `..` to a server that
+decodes before it drops path parameters). Rule 2 covers a `%` that a second
+decoding pass may complete (`%%32e` and `%2%65` are `%2e` after one pass, then `.`)
+and IIS escapes (`%u002e`). Rules 1 and 3 keep out every non-ASCII byte, escaped or
+raw: overlong UTF-8 (`%c0%ae`, `%e0%80%ae`) is `.` to a lenient decoder, and a
+fullwidth dot (`%ef%bc%8e`, or its raw bytes) is `.` after Unicode normalization.
+After one decoding pass, a path that matches a `pass` route is therefore pure ASCII
+without `%`, so no further decoding, lenient UTF-8 decoder or Unicode normalization
+can give it a new dot-segment or separator. Thus `/webhooks/../admin`,
+`/webhooks/%2e%2e/admin`, `/webhooks/%252e%252e/admin`, `/webhooks/%%32e%%32e/admin`
+or `/webhooks/%ef%bc%8e%ef%bc%8e/admin` never match the `pass` prefix `/webhooks/`.
+The price is that a path with non-ASCII characters (`/caf%C3%A9`) never matches a
+`pass` route either.
+
+**Limits.** These spellings can still reach a weaker route than the upstream would
+give them:
+
+* Unicode case folding and normalization. The normal forms only lowercase ASCII
+  letters and only decode, so a `ratelimit` or `challenge` route does not match a
+  spelling that needs Unicode rules to reach its prefix: `/adm%C4%B1n` for `/admin`
+  (dotless `ı`, which .NET's case-insensitive comparison equates with `i`),
+  `/%C5%BFearch` for `/search` (`ſ`, equated with `s`), or fullwidth letters such as
+  `/%EF%BD%81pi/x` for `/api/` (NFKC). Such a path does not match a `pass` route
+  either.
+* Combinations of the forms. A spelling that needs two of them, such as
+  `/api%252e/x` (decoded twice, then a trailing dot) or `/api%c0%ae/x` (an overlong
+  dot, then trimmed), matches neither through `N∞` nor through `Nw`. `Nw(path)` is
+  only compared with `N1(prefix)`, so the prefix `/a./b/` does not match `/a/b/x`.
+* More than four levels of encoding.
+* Windows 8.3 short names: `/ADMINI~1/x` may be `/administrator/x` on a FAT or
+  NTFS volume that keeps short names, but depends on the files on the disk, so no
+  normal form resolves it.
+* Front controllers that are not strip prefixes, or that are not at the start of
+  the path (`/app/index.php/admin`), and more than one of them in a row.
+* The first route wins. A route matches under any of the forms, and routes are tried
+  in configuration order, so when several `ratelimit` or `challenge` routes match a
+  path under different forms, the first one decides, even if the upstream
+  implements the form under which a later one matches: `/api/%252e%252e/search`
+  matches `/api/` through `N1`, although an upstream that decodes twice serves
+  `/search`. Likewise a path is matched by where it normalizes to:
+  `/api/../search` matches `/search`, not `/api/`, even for an upstream that does
+  not resolve dot-segments.
+
+Vectors: `normalized_path_cases`, `path_variant_cases`, `suspicious_path_cases`,
+`route_match_cases`.
 
 ### 7.7 `429` responses
 
 | Reason               | Cause                                                                 | `Retry-After`                                   |
 |----------------------|-----------------------------------------------------------------------|-------------------------------------------------|
 | `challenge_required` | decision `TooManyRequests`                                            | `30`                                            |
-| `rate_limited`       | a limiter refused: `RateLimitIp`, `RateLimitToken` (per-token limiter or per-IP-block cap), or the verify limiter | seconds until the refusing limiter would admit the next request, rounded up, at least 1 |
+| `rate_limited`       | a limiter refused: `RateLimitIp`, `RateLimitToken` (per-token limiter or per-IP-block cap), or the verify limiter; or the IP block holds all its `limits.per_block_in_flight` places (§7.4) | for a limiter, seconds until it would admit the next request, rounded up, at least 1; for requests in flight, `1` |
 
 The verify endpoint always answers with the JSON form. Every other `429` uses the
 **HTML form** when the request is navigation-like (§7.5), whatever its method, and
@@ -706,26 +908,51 @@ Retry-After: <seconds>
 <page headers of §7.3>
 ```
 
+powgate's other refusals and errors always use the JSON form above, with their own
+status and code and without `Retry-After` unless stated: those of the verify
+endpoint (§5.4), `400 bad_request` (§7.1),
+`403 forbidden` (§7.9), `404 not_found`, `405 method_not_allowed` (with `Allow`),
+`408 request_timeout` (the client's request body was too slow, §7.8),
+`414 uri_too_long` (§7.1), `500 internal_error` (the operating system's random
+number generator failed), `502 bad_gateway` and `504 gateway_timeout` (§7.8), and
+`503 too_many_tunnels` (with `Retry-After: 30`, §7.8). Only `431` (§7.1) has no
+body.
+
 ### 7.8 Forwarding
 
 For decision `Pass`, and for `RateLimitIp` / `RateLimitToken` when the limiter
-admits the request:
+admits the request, once the request holds a place among its client group's
+requests in flight (§7.4):
 
 * Method, request target (path and query) and body are forwarded unchanged; powgate
-  speaks HTTP/1.1 to the upstream given by `upstream`.
+  speaks HTTP/1.1 to the upstream given by `upstream`. An absolute-form target is
+  sent in origin form, and if the request has no `Host`, the target's host becomes
+  its `Host` header.
 * `Host` is forwarded as received.
 * Hop-by-hop headers are removed from requests and responses: `Connection`,
   `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`,
   `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`, and every header named in
-  `Connection`. Exception: for an upgrade request (`Connection` contains the token
-  `upgrade`, and `Upgrade` is present) `Connection: upgrade` and `Upgrade` are
-  forwarded; if the upstream answers `101`, powgate returns the `101` and then
-  copies bytes in both directions until either side closes (WebSocket).
+  `Connection` except `Host`. Upgrade requests keep `Connection: upgrade` and
+  `Upgrade` (see Upgrades below).
+* These request headers are always removed: `Expect` (powgate answers
+  `100-continue` itself, so an upstream that saw it could wait for a body that is
+  already on its way), `X-Original-URL` and `X-Rewrite-URL` (some frameworks route
+  by them, which would bypass the path that the gate judged), and `Forwarded`
+  (RFC 7239; applications behind powgate should rely on the `X-Forwarded-*` headers
+  below).
+* When the peer is not a trusted proxy (§3.1), these request headers are removed
+  too: every `X-Forwarded-*` header (powgate then sets its own `X-Forwarded-For`,
+  `X-Forwarded-Proto` and `X-Forwarded-Host`, below), every `X-Original-*` header,
+  `X-Host`, and the client-IP headers `X-Client-IP`, `True-Client-IP`, `Client-IP`,
+  `CF-Connecting-IP`, `Fastly-Client-IP` and `X-Cluster-Client-IP`. Applications
+  behind proxies believe these for the client's address, the original URL or host,
+  and the user that an authenticating proxy vouches for (`X-Forwarded-User`,
+  `X-Forwarded-Email`, `X-Forwarded-Groups`, `X-Forwarded-Client-Cert`). From a
+  trusted proxy they are passed on, apart from the three that powgate sets.
 * `X-Forwarded-For`: if the peer is trusted and the request has `X-Forwarded-For`
   field lines, those lines joined with `, ` and followed by `, <peer>`; otherwise
   exactly `<peer>` (an untrusted peer's `X-Forwarded-For` is dropped). `<peer>` is
-  the normalized TCP peer address. The `Forwarded` header (RFC 7239) is passed
-  through untouched; applications behind powgate should rely on `X-Forwarded-*`.
+  the normalized TCP peer address.
 * `X-Real-IP`: the client IP (§3.1), replacing every received `X-Real-IP` line.
 * `X-Forwarded-Proto`: the effective scheme (§3.2).
 * `X-Forwarded-Host`: the effective host (§3.2) as received, not lowercased;
@@ -736,13 +963,48 @@ admits the request:
 * Responses, including `text/event-stream`, are streamed without buffering.
   powgate adds no headers to proxied responses.
 * If the upstream cannot be reached or fails before sending a response head:
-  `502` with `{"error":"bad_gateway"}`. If no response head arrives within
-  `timeouts.upstream`: `504` with `{"error":"gateway_timeout"}`. Both with
-  `Cache-Control: no-store`.
+  `502` with `{"error":"bad_gateway"}`.
+* Until the response head arrives, three limits apply. When one runs out while
+  powgate waits for the client's next piece of body, the client is the slow side:
+  `408` with `{"error":"request_timeout"}`, the upstream request is abandoned, and
+  the client connection is closed, as its body was not read to the end. Otherwise
+  the upstream is: `504` with `{"error":"gateway_timeout"}`.
+  * `timeouts.upstream` is a progress timeout: its deadline lies that long after the
+    latest progress, which is sending the request (connecting included), each piece
+    of the request body passed on, and the end of the body.
+  * `timeouts.upload_min_rate` (unless `null`) bounds the time that the client may
+    keep powgate waiting for the body, in all, to 10 seconds or `received ÷ rate`
+    seconds, whichever is longer, where `received` is the body bytes delivered so
+    far. Only waiting for the client counts, not time in which the upstream does
+    not read. Running out of it is always the client's fault (`408`).
+  * `timeouts.upload` (if set): the body must be complete that long after
+    forwarding started.
+
+**Upgrades.** A request is an upgrade request iff it is HTTP/1.1, some element of
+its `Connection` lines is `upgrade` (case-insensitive), it has at least one
+`Upgrade` line, and no element of its `Upgrade` lines is `h2c`. Such a request
+keeps `Connection: upgrade` and its `Upgrade` lines. Before it is forwarded, it
+takes one of the `limits.max_tunnels` places and one of its client group's (§7.4)
+`limits.per_block_tunnels` places; without them it gets `503` with
+`{"error":"too_many_tunnels"}` and `Retry-After: 30`, always as JSON. If the
+upstream answers `101`, powgate returns the `101` and copies bytes in both
+directions until either side closes, nothing moves in either direction for
+`timeouts.tunnel_idle`, or shutdown starts (§7.10); the tunnel holds its places,
+and its connection's place under `limits.max_connections`, until then. A `101` in
+answer to any other request becomes `502`.
+
+An offer of `h2c` is not forwarded as an upgrade: the request goes upstream as a
+plain request, without `Upgrade` and the headers that `Connection` names (such as
+`HTTP2-Settings`), because an HTTP/2 connection through powgate would carry
+requests that the gate never sees.
 
 ### 7.9 Admin API
 
-Served only on `admin_listen` (a loopback address), without authentication.
+Served only on `admin_listen`, which is unset (disabled) by default and must be a
+loopback address. There is no authentication: the `Host` check below only stops
+web pages that use DNS rebinding, so every local process can use the API, and so can
+a server-side request forgery (SSRF) bug in another service on the same machine.
+Connections to it do not count against `limits.max_connections` (§7.10).
 
 Every request is first checked for a loopback `Host`: the first `Host` field line
 must be, case-insensitively, `localhost`, `127.0.0.1` or `[::1]`, optionally
@@ -752,13 +1014,34 @@ dot). Otherwise, including when `Host` is absent, the answer is `403` with
 no-store`). This keeps a web page whose DNS name was rebound to `127.0.0.1` from
 switching protection off. Vectors: `admin_host_cases`.
 
-| Request        | Response                                                                           |
-|----------------|------------------------------------------------------------------------------------|
-| `GET /healthz` | `200`, `text/plain; charset=utf-8`, body `ok\n`                                    |
-| `GET /status`  | `200`, `application/json`: mode, levels and metrics of every engine, limiter statistics (informational; the shape may change before 1.0) |
-| `PUT /mode`    | body `off`, `auto` or `always` (surrounding ASCII whitespace ignored): `204`, effective immediately; anything else `400 {"error":"bad_request"}` |
+| Request                         | Response                                                                           |
+|---------------------------------|------------------------------------------------------------------------------------|
+| `GET /healthz`, `HEAD /healthz` | `200`, `text/plain; charset=utf-8`, `Cache-Control: no-store`, body `ok\n`         |
+| `GET /status`, `HEAD /status`   | `200`, `application/json`, `Cache-Control: no-store`: `version`, `uptime_secs`, `mode`; level, difficulty and metrics of the global engine (`global`) and of every route engine (`routes`); limiter statistics (`limiters`); and `connections`: `open` and `max` (connections of the proxy listener, `limits.max_connections`), `tunnels` and `max_tunnels`, `requests_in_flight` and `blocks_in_flight` (forwarded requests in flight and the IP blocks they come from). Informational; the shape may change before 1.0 |
+| `PUT /mode`                     | a body of at most 64 bytes, received within `timeouts.header_read`: `off`, `auto` or `always`, case-sensitive, surrounding ASCII whitespace ignored, whatever the `Content-Type`. `204`, effective immediately but not saved (a restart uses `mode` from the configuration); a change of mode is logged at `warn`. Any other body: `400 {"error":"bad_request"}` |
 
-Other paths: `404`; other methods on these paths: `405` with `Allow`.
+A `HEAD` request gets the status and headers without a body. Other paths: `404`;
+other methods on these paths: `405` with `Allow`.
+
+### 7.10 Connections and shutdown
+
+* The proxy listener holds at most `limits.max_connections` connections, upgraded
+  ones included. At the cap it stops accepting, and new connections wait in the
+  kernel's accept queue until one closes. The admin listener is not counted.
+* A connection must deliver a complete request head within `timeouts.header_read`
+  of being accepted, or of the first byte of a later request, and is closed after
+  `timeouts.idle` without a request.
+* A write to the client that stays blocked for `timeouts.write_stall` (the client
+  does not read what powgate has for it) closes the connection, in every phase and
+  in tunnels. A connection with nothing to send never stalls, however quiet it is.
+  On Linux, client sockets get `TCP_NOTSENT_LOWAT` (16 KiB), so that a write blocks
+  only once the client has stopped reading, not while a large kernel send buffer
+  drains (CONFIG.md, `timeouts.write_stall`).
+* **Shutdown.** On SIGTERM or SIGINT, powgate closes its listeners, closes idle
+  keep-alive connections and tunnels at once, and lets every other connection
+  finish the request it is serving for at most 10 seconds; then it closes the
+  connections that are still open, such as server-sent event streams. A second
+  signal ends the wait at once.
 
 ## 8. Security notes
 
@@ -784,23 +1067,63 @@ Other paths: `404`; other methods on these paths: `405` with `Allow`.
 * **IP blocks.** Binding to a /24 or /64 (not to one address) tolerates address
   changes within a network but re-challenges users who switch networks. Users
   behind one CGNAT address share an IP block but not tokens; they do share the
-  verify limit, `ratelimit` route limits and the per-block cap for verified traffic
-  (§7.4), which is why the defaults for these are generous.
+  verify limit, `ratelimit` route limits, the per-block cap for verified traffic
+  (§7.4) and the per-block caps on requests in flight and tunnels (§7.4, §7.8),
+  which is why the defaults for these are generous.
 * **IPv6 rotation (known limitation).** Holders of large IPv6 allocations can rotate
   /64 blocks (a /48 contains 65 536 of them, a /32 over four billion), which
   multiplies every per-block budget and makes each block a fresh context.
   Operators who see this can bind more coarsely with `cookie.ipv6_prefix: 56` or
   `48`, at the price of grouping more legitimate users. Limiter memory stays
   bounded either way: each limiter holds at most `limits.max_keys` keys, and new
-  keys beyond that share one overflow bucket.
+  keys beyond that share one overflow bucket. The concurrency caps do not depend on
+  `cookie.ipv6_prefix`: they group IPv6 clients by `limits.ipv6_concurrency_prefix`
+  (default /48, §7.4), so rotating /64s does not multiply them.
 * **No exemption by headers.** Allowlisting is by client network only and exempts
-  from the challenge, not from `ratelimit` routes (§7.4); the client IP comes only
-  from the peer and trusted proxies (§3.1).
-* **Paths.** The suspicious-path rule (§7.6) prevents `pass` and `ratelimit` routes
-  from being used to reach other paths through dot-segments, encoded slashes or
-  backslashes.
+  from the challenge, not from `ratelimit` routes (§7.4) or the concurrency caps;
+  the client IP comes only from the peer and trusted proxies (§3.1).
+* **Trusted proxies.** Every peer in `trusted_proxies` chooses the client address
+  that powgate believes, and with it the IP block, the allowlist status and the
+  context that tokens are bound to; it is also the only kind of peer whose
+  forwarding, client-IP and identity headers reach the application (§7.8). An entry
+  broader than the front proxy, such as a container network, lets every host that
+  can connect from it do the same; with an allowlist, that is a complete bypass of
+  the gate, and an application that believes `X-Forwarded-User` from an
+  authenticating proxy would believe it from them too. List single addresses. A
+  list that misses the front proxy makes all visitors one IP block.
+* **Concurrency.** The caps on connections, requests in flight and tunnels (§7.4,
+  §7.8, §7.10) bound what one client group, and all clients together, can hold
+  open, at every level and on every route. A client that stops reading is cut off
+  by `timeouts.write_stall`, one that uploads too slowly by
+  `timeouts.upload_min_rate` (after a 10-second grace), and an idle tunnel by
+  `timeouts.tunnel_idle`.
+* **Escalation timing.** Levels change only at the one-second ticks: a burst before
+  the first tick reaches the application, and a pulsing attack gets through briefly
+  whenever it resumes after the level dropped. The engines count traffic, not
+  sources, so one client can hold the level up for every visitor. Tunnels opened
+  before the level rose stay open while they carry traffic.
+* **Admin API.** Unauthenticated (§7.9): open to every local process and to
+  server-side request forgery in other services on the machine. The `Host` check
+  only stops DNS rebinding from web pages.
+* **Paths.** `pass` routes match only the exact spelling of their prefix, and the
+  suspicious-path rule (§7.6) keeps them from being used to reach other paths
+  through dot-segments, encoded slashes, backslashes, double encoding, IIS `%u`
+  escapes, overlong UTF-8 or other non-ASCII bytes. `ratelimit` and `challenge`
+  routes match every spelling whose normal form `N1`, `N∞` or `Nw` lies under their
+  prefix, so other spellings fall onto them rather than off them. What stays out of
+  reach (Unicode case folding and normalization, spellings that need two of the
+  forms, and the first-match order between protecting routes) is listed under
+  Limits in §7.6.
+* **Query strings.** Routes judge the path only (§7.6). An application that routes
+  by a query parameter (WordPress's `/?rest_route=`) serves such requests outside
+  the route of the path they name: they get the route of their own path, usually
+  none.
 * **Cookie.** `HttpOnly`, `SameSite=Lax`, host-only, `Secure` over HTTPS. The
-  token cookie is never forwarded upstream.
+  token cookie is never forwarded upstream. A sibling subdomain can set cookies of
+  the same name for the parent domain; as only the first 8 token cookies are
+  checked (§6.4), 8 of them sent before the real one hide it, and the visitor is
+  challenged again and again. A `__Host-` cookie name prevents this on sites served
+  only over HTTPS (`cookie.name` in CONFIG.md).
 
 ## 9. Test vectors
 
@@ -834,7 +1157,10 @@ are in `parameters`.
 | `strip_cookie_cases`        | §7.8 cookie removal before forwarding                             |
 | `client_ip_cases`           | §3.1                                                              |
 | `effective_host_cases`, `effective_scheme_cases` | §3.2                                         |
-| `suspicious_path_cases`, `route_match_cases`     | §7.6                                         |
+| `normalized_path_cases`     | §7.6 normal form `N1(path)`, step by step                         |
+| `path_variant_cases`        | §7.6 normal forms `N1`, `N∞` and `Nw` of each path (`n1`, `ninf`, `nw`) |
+| `suspicious_path_cases`     | §7.6 suspicious paths                                             |
+| `route_match_cases`         | §7.6 route matching, in several route tables; a table's `strip_prefixes`, where present, replaces the default `["/index.php"]`; a case with a `target` shows that only its path (before `?`) is matched |
 | `navigation_cases`          | §7.5 navigation (`expected`) and navigation-like (`wants_html`)   |
 | `admin_host_cases`          | §7.9 loopback `Host` check                                        |
 | `lang_cases`                | §7.3 language choice                                              |
