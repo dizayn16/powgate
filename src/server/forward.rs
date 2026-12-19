@@ -10,21 +10,20 @@ use http::header::{
 use http::request::Parts;
 use http::uri::{PathAndQuery, Scheme as UriScheme};
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri, Version};
-use hyper::body::Incoming;
+use hyper::body::{Body as _, Incoming};
 use hyper::upgrade::OnUpgrade;
 
 use super::ConnInfo;
 use super::body::ResBody;
 use super::capacity::TunnelSlot;
 use super::headers::{
-    KEEP_ALIVE, PROXY_CONNECTION, X_FORWARDED_FOR, X_FORWARDED_HOST, X_FORWARDED_PORT,
-    X_FORWARDED_PREFIX, X_FORWARDED_PROTO, X_FORWARDED_SCHEME, X_FORWARDED_SERVER, X_FORWARDED_SSL,
+    KEEP_ALIVE, PROXY_CONNECTION, X_FORWARDED_FOR, X_FORWARDED_HOST, X_FORWARDED_PROTO,
     X_ORIGINAL_URL, X_REAL_IP, X_REWRITE_URL, lines,
 };
 use super::respond;
 use super::state::State;
 use super::tunnel::Tunnel;
-use super::upload::{self, Expired, UploadBody, UploadClock};
+use super::upload::{self, Expired, UploadBody, UploadClock, UploadLimits};
 use super::visitor::{Visitor, target_host};
 use crate::adaptive::Event;
 use crate::clientip::{Scheme, trim_sp_htab};
@@ -56,15 +55,30 @@ const HOP_BY_HOP: [HeaderName; 9] = [
 ///   powgate sets.
 const ALWAYS_STRIPPED: [HeaderName; 4] = [EXPECT, X_ORIGINAL_URL, X_REWRITE_URL, FORWARDED];
 
-/// Forwarding headers that powgate does not set; passed on only from a trusted
-/// proxy.
-const TRUSTED_ONLY: [HeaderName; 5] = [
-    X_FORWARDED_PORT,
-    X_FORWARDED_PREFIX,
-    X_FORWARDED_SERVER,
-    X_FORWARDED_SSL,
-    X_FORWARDED_SCHEME,
+/// Client-IP headers that some applications and frameworks believe.
+const CLIENT_IP_HEADERS: [&str; 6] = [
+    "x-client-ip",
+    "true-client-ip",
+    "client-ip",
+    "cf-connecting-ip",
+    "fastly-client-ip",
+    "x-cluster-client-ip",
 ];
+
+/// Whether `name` is a header that only a trusted proxy may send upstream: every
+/// `X-Forwarded-*` header (powgate sets its own `X-Forwarded-For`, `-Proto` and
+/// `-Host` afterwards), every `X-Original-*` header, `X-Host` and the client-IP
+/// headers. Applications behind proxies trust them for the client's address, the
+/// original URL or host, and the identity of an authenticating proxy
+/// (`X-Forwarded-User`, `-Email`, `-Groups`, `-Client-Cert`).
+fn trusted_only(name: &HeaderName) -> bool {
+    // Header names are always lowercase.
+    let name = name.as_str();
+    name.starts_with("x-forwarded-")
+        || name.starts_with("x-original-")
+        || name == "x-host"
+        || CLIENT_IP_HEADERS.contains(&name)
+}
 
 /// What the forwarding headers say about the client, computed before the request
 /// headers are rewritten.
@@ -134,7 +148,7 @@ pub(crate) async fn forward(
 ) -> Response<ResBody> {
     let tunnel = match upgrade_offer(&parts) {
         Some(protocols) => {
-            let Some(slot) = state.capacity.tunnel(forwarding.visitor.block.key()) else {
+            let Some(slot) = state.capacity.tunnel(forwarding.visitor.concurrency_key) else {
                 tracing::debug!("upgrade refused: tunnel limit reached");
                 return respond::too_many_tunnels();
             };
@@ -171,16 +185,12 @@ pub(crate) async fn forward(
     parts.uri = uri;
     parts.version = Version::HTTP_11;
     parts.extensions.clear();
-    let clock = UploadClock::new();
+    let clock = UploadClock::new(body.is_end_stream());
     let (body, abort) = UploadBody::new(body, Arc::clone(&clock));
     let request = Request::from_parts(parts, body);
 
-    let upstream = upload::response_head(
-        state.client.request(request),
-        &clock,
-        abort,
-        state.config.timeouts.upstream,
-    );
+    let limits = UploadLimits::new(&state.config.timeouts);
+    let upstream = upload::response_head(state.client.request(request), &clock, &limits, abort);
     let mut response = match upstream.await {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
@@ -309,7 +319,12 @@ fn rewrite_request_headers(
         headers.remove(name);
     }
     if !forwarding.visitor.peer_trusted {
-        for name in TRUSTED_ONLY {
+        let untrusted: Vec<HeaderName> = headers
+            .keys()
+            .filter(|name| trusted_only(name))
+            .cloned()
+            .collect();
+        for name in untrusted {
             headers.remove(name);
         }
     }
@@ -401,6 +416,39 @@ mod tests {
         strip_hop_by_hop(&mut headers);
         let names: Vec<&str> = headers.keys().map(HeaderName::as_str).collect();
         assert_eq!(names, ["host"]);
+    }
+
+    #[test]
+    fn headers_only_a_trusted_proxy_may_send() {
+        for name in [
+            "x-forwarded-for",
+            "x-forwarded-user",
+            "x-forwarded-client-cert",
+            "x-forwarded-anything",
+            "x-original-uri",
+            "x-original-host",
+            "x-host",
+            "x-client-ip",
+            "true-client-ip",
+            "client-ip",
+            "cf-connecting-ip",
+            "fastly-client-ip",
+            "x-cluster-client-ip",
+        ] {
+            assert!(trusted_only(&HeaderName::from_static(name)), "{name}");
+        }
+        for name in [
+            "x-forwarded",
+            "x-hostname",
+            "x-originals",
+            "x-real-ip",
+            "host",
+            "cookie",
+            "user-agent",
+            "x-client-ip-extra",
+        ] {
+            assert!(!trusted_only(&HeaderName::from_static(name)), "{name}");
+        }
     }
 
     #[test]

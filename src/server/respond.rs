@@ -96,8 +96,15 @@ pub(crate) fn too_many_tunnels() -> Response<ResBody> {
     response
 }
 
-/// `408 {"error":"request_timeout"}`: the client's request body stopped arriving
-/// for `timeouts.upstream` while it was being forwarded.
+/// `414 {"error":"uri_too_long"}`: a request path longer than
+/// [`crate::policy::MAX_PATH_LEN`]. JSON only: there is no page for it, and
+/// browsers do not produce such paths.
+pub(crate) fn uri_too_long() -> Response<ResBody> {
+    json_error(StatusCode::URI_TOO_LONG, "uri_too_long")
+}
+
+/// `408 {"error":"request_timeout"}`: the client delivered the request body too
+/// slowly while it was being forwarded (see `upload`).
 pub(crate) fn request_timeout() -> Response<ResBody> {
     json_error(StatusCode::REQUEST_TIMEOUT, "request_timeout")
 }

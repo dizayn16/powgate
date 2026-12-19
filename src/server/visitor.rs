@@ -23,6 +23,11 @@ pub(crate) struct Visitor {
     pub(crate) ip: IpAddr,
     /// The client's IP block (cookie prefixes).
     pub(crate) block: IpBlock,
+    /// The group whose places `limits.per_block_in_flight` and
+    /// `limits.per_block_tunnels` count: the IPv4 block of `cookie.ipv4_prefix`, or
+    /// the IPv6 block of `limits.ipv6_concurrency_prefix` (wider than a /64, which a
+    /// single allocation holds by the thousands).
+    pub(crate) concurrency_key: u128,
 }
 
 impl Visitor {
@@ -37,11 +42,13 @@ impl Visitor {
         };
         let ip = client_ip(peer, &forwarded_for, &state.trusted);
         let cookie = &state.config.cookie;
+        let ipv6_concurrency_prefix = state.config.limits.ipv6_concurrency_prefix;
         Visitor {
             peer,
             peer_trusted,
             ip,
             block: IpBlock::new(ip, cookie.ipv4_prefix, cookie.ipv6_prefix),
+            concurrency_key: IpBlock::new(ip, cookie.ipv4_prefix, ipv6_concurrency_prefix).key(),
         }
     }
 

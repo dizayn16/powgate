@@ -33,6 +33,10 @@ pub(crate) async fn handle(
         Some(target) if parts.method != Method::CONNECT => target,
         _ => return respond::bad_request(),
     };
+    // Bounds the work of route matching, which normalizes the path in several ways.
+    if parts.uri.path().len() > policy::MAX_PATH_LEN {
+        return respond::uri_too_long();
+    }
 
     let visitor = Visitor::identify(state, conn.peer, &parts.headers);
     let route = policy::match_route(parts.uri.path().as_bytes(), &state.config.routes);
@@ -102,7 +106,7 @@ pub(crate) async fn handle(
         Admission::Admitted => {
             // A place among the IP block's requests in flight, held until the
             // response is complete (by the response body).
-            let Some(slot) = state.capacity.in_flight(visitor.block.key()) else {
+            let Some(slot) = state.capacity.in_flight(visitor.concurrency_key) else {
                 tracing::debug!("refused: the IP block has too many requests in flight");
                 return too_many_requests(
                     state,

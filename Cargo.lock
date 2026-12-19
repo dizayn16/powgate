@@ -798,6 +798,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sha2",
+ "socket2",
  "subtle",
  "thiserror",
  "tokio",

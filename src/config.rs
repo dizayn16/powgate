@@ -27,7 +27,7 @@
 use std::ffi::OsStr;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -190,6 +190,12 @@ pub struct LimitsConfig {
     /// Most upgraded connections of one IP block at once. Default 256, range
     /// 1..=1 000 000.
     pub per_block_tunnels: NonZeroUsize,
+    /// IPv6 prefix length at which clients are grouped for `per_block_in_flight`
+    /// and `per_block_tunnels` (IPv4 clients are grouped by `cookie.ipv4_prefix`).
+    /// Independent of `cookie.ipv6_prefix`: one site's /48 holds 65 536 /64s, so
+    /// counting per /64 would let a single allocation take every place. Default 48,
+    /// range 32..=64.
+    pub ipv6_concurrency_prefix: u8,
 }
 
 /// The per-IP-block cap for verified traffic (`limits.per_block_rps` /
@@ -220,6 +226,7 @@ impl Default for LimitsConfig {
             per_block_in_flight: const { nonzero_usize(256) },
             max_tunnels: const { nonzero_usize(1024) },
             per_block_tunnels: const { nonzero_usize(256) },
+            ipv6_concurrency_prefix: 48,
         }
     }
 }
@@ -498,6 +505,15 @@ pub struct TimeoutsConfig {
     /// How long an upgraded (WebSocket) connection may carry no bytes in either
     /// direction before it is closed. Default 10 minutes, range 1s..=24h.
     pub tunnel_idle: Duration,
+    /// Slowest average rate, in bytes per second, at which a client may deliver a
+    /// request body that powgate forwards, measured over the time powgate waits for
+    /// it once that time exceeds a 10-second grace period. `None` (YAML `null`)
+    /// disables the check. Default 1024, range 1..=1 000 000 000.
+    pub upload_min_rate: Option<NonZeroU64>,
+    /// Longest time a forwarded request body may take to arrive in full, counted
+    /// from forwarding; `None` (the default, YAML `null`) for no limit. Range
+    /// 1s..=24h.
+    pub upload: Option<Duration>,
 }
 
 impl Default for TimeoutsConfig {
@@ -508,6 +524,8 @@ impl Default for TimeoutsConfig {
             idle: Duration::from_secs(5 * 60),
             write_stall: Duration::from_secs(30),
             tunnel_idle: Duration::from_secs(10 * 60),
+            upload_min_rate: NonZeroU64::new(1024),
+            upload: None,
         }
     }
 }
@@ -900,6 +918,7 @@ struct RawLimits {
     per_block_in_flight: Slot<i64>,
     max_tunnels: Slot<i64>,
     per_block_tunnels: Slot<i64>,
+    ipv6_concurrency_prefix: Slot<i64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -950,6 +969,8 @@ struct RawTimeouts {
     idle: Slot<String>,
     write_stall: Slot<String>,
     tunnel_idle: Slot<String>,
+    upload_min_rate: Slot<i64>,
+    upload: Slot<String>,
 }
 
 /// Upper bound of every rate and burst setting.
@@ -994,8 +1015,10 @@ const COOLDOWN_RANGE: DurationRange = (secs(1), secs(86_400));
 const HEADER_READ_RANGE: DurationRange = (secs(1), secs(300));
 /// `timeouts.upstream`, `timeouts.idle` and `timeouts.write_stall`: 1s to 1h.
 const TIMEOUT_RANGE: DurationRange = (secs(1), secs(3_600));
-/// `timeouts.tunnel_idle`: 1s to 24h.
+/// `timeouts.tunnel_idle` and `timeouts.upload`: 1s to 24h.
 const TUNNEL_IDLE_RANGE: DurationRange = (secs(1), secs(86_400));
+/// Upper bound of `timeouts.upload_min_rate` (bytes per second).
+const MAX_UPLOAD_MIN_RATE: i64 = 1_000_000_000;
 
 fn invalid(key: impl Into<String>, message: impl Into<String>) -> ConfigError {
     ConfigError::Invalid {
@@ -1547,6 +1570,12 @@ fn limits(slot: Slot<RawLimits>) -> Result<LimitsConfig, ConfigError> {
             *target = concurrency(key, v)?;
         }
     }
+    if let Some(v) = raw
+        .ipv6_concurrency_prefix
+        .value("limits.ipv6_concurrency_prefix")?
+    {
+        limits.ipv6_concurrency_prefix = int_in("limits.ipv6_concurrency_prefix", v, 32, 64)?;
+    }
     Ok(limits)
 }
 
@@ -1975,6 +2004,26 @@ fn timeouts(slot: Slot<RawTimeouts>) -> Result<TimeoutsConfig, ConfigError> {
             false,
             timeouts.tunnel_idle,
         )?;
+        // `null` disables the minimum rate; absent keeps the default.
+        timeouts.upload_min_rate = match raw.upload_min_rate {
+            Slot::Absent => timeouts.upload_min_rate,
+            Slot::Null => None,
+            Slot::Value(v) => {
+                let key = "timeouts.upload_min_rate";
+                let rate: u64 = int_in(key, v, 1, MAX_UPLOAD_MIN_RATE)?;
+                Some(NonZeroU64::new(rate).ok_or_else(|| invalid(key, "must not be 0"))?)
+            }
+        };
+        // Absent or `null`: no total deadline.
+        timeouts.upload = match raw.upload {
+            Slot::Absent | Slot::Null => None,
+            Slot::Value(text) => Some(duration_in(
+                "timeouts.upload",
+                &text,
+                TUNNEL_IDLE_RANGE,
+                false,
+            )?),
+        };
     }
     Ok(timeouts)
 }
@@ -2062,6 +2111,9 @@ mod tests {
             ),
             (4096, 256, 1024, 256)
         );
+        assert_eq!(l.ipv6_concurrency_prefix, 48);
+        assert_eq!(t.upload_min_rate.map(NonZeroU64::get), Some(1024));
+        assert_eq!(t.upload, None);
         assert_eq!(DEFAULT_LISTEN.to_string(), "127.0.0.1:8080");
         assert_eq!(
             default_trusted_proxies()
@@ -2334,6 +2386,10 @@ mod tests {
             ),
             ("limits: {max_tunnels: ~}", "limits.max_tunnels"),
             ("limits: {per_block_tunnels: ~}", "limits.per_block_tunnels"),
+            (
+                "limits: {ipv6_concurrency_prefix: ~}",
+                "limits.ipv6_concurrency_prefix",
+            ),
             ("adaptive: {hysteresis: ~}", "adaptive.hysteresis"),
             ("adaptive: {levels: ~}", "adaptive.levels"),
             (
@@ -2511,6 +2567,21 @@ mod tests {
             ("timeouts: {tunnel_idle: 999ms}", "timeouts.tunnel_idle"),
             ("timeouts: {tunnel_idle: 86401s}", "timeouts.tunnel_idle"),
             ("timeouts: {tunnel_idle: 600}", "timeouts.tunnel_idle"),
+            (
+                "limits: {ipv6_concurrency_prefix: 31}",
+                "limits.ipv6_concurrency_prefix",
+            ),
+            (
+                "limits: {ipv6_concurrency_prefix: 65}",
+                "limits.ipv6_concurrency_prefix",
+            ),
+            ("timeouts: {upload_min_rate: 0}", "timeouts.upload_min_rate"),
+            (
+                "timeouts: {upload_min_rate: 1000000001}",
+                "timeouts.upload_min_rate",
+            ),
+            ("timeouts: {upload: 999ms}", "timeouts.upload"),
+            ("timeouts: {upload: 86401s}", "timeouts.upload"),
         ] {
             rejects(&with(extra), key);
         }
@@ -2604,6 +2675,23 @@ mod tests {
             ),
             (1_000_000, 1_000_000, 1_000_000, 1_000_000)
         );
+        let l = parse(&with("limits: {ipv6_concurrency_prefix: 32}")).limits;
+        assert_eq!(l.ipv6_concurrency_prefix, 32);
+        let l = parse(&with("limits: {ipv6_concurrency_prefix: 64}")).limits;
+        assert_eq!(l.ipv6_concurrency_prefix, 64);
+        let t = parse(&with("timeouts: {upload_min_rate: 1, upload: 1s}")).timeouts;
+        assert_eq!(t.upload_min_rate.map(NonZeroU64::get), Some(1));
+        assert_eq!(t.upload, Some(Duration::from_secs(1)));
+        let t = parse(&with(
+            "timeouts: {upload_min_rate: 1000000000, upload: 24h}",
+        ))
+        .timeouts;
+        assert_eq!(t.upload_min_rate.map(NonZeroU64::get), Some(1_000_000_000));
+        assert_eq!(t.upload, Some(Duration::from_secs(86_400)));
+        // `null` turns both off.
+        let t = parse(&with("timeouts: {upload_min_rate: ~, upload: ~}")).timeouts;
+        assert_eq!((t.upload_min_rate, t.upload), (None, None));
+
         let t = parse(&with("timeouts: {write_stall: 1s, tunnel_idle: 24h}")).timeouts;
         assert_eq!(
             (t.write_stall, t.tunnel_idle),
