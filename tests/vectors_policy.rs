@@ -213,7 +213,7 @@ fn normalized_path_cases() {
 #[test]
 fn path_variant_cases() {
     let v = vectors();
-    for case in cases(&v, "path_variant_cases", 40) {
+    for case in cases(&v, "path_variant_cases", 46) {
         let path = bytes(&case["path"]);
         let n1 = bytes(&case["n1"]);
         let ninf = bytes(&case["ninf"]);
@@ -244,7 +244,18 @@ fn suspicious_path_cases() {
 fn route_match_cases() {
     let v = vectors();
     // (number of routes, number of cases) of each route table.
-    let sizes = [(4, 46), (4, 19), (3, 15), (3, 22), (3, 9), (4, 19), (2, 7)];
+    let sizes = [
+        (4, 46),
+        (4, 19),
+        (3, 15),
+        (3, 22),
+        (3, 9),
+        (4, 19),
+        (3, 23),
+        (2, 3),
+        (2, 2),
+        (2, 7),
+    ];
     let mut targets = 0;
     let tables = cases(&v, "route_match_cases", sizes.len());
     for (table, (n_routes, n_cases)) in tables.iter().zip(sizes) {
@@ -259,7 +270,20 @@ fn route_match_cases() {
                     },
                     ActionKind::Challenge => RouteAction::Challenge { adaptive: None },
                 };
-                Route::new(str_of(r, "prefix"), action)
+                let route = Route::new(str_of(r, "prefix"), action);
+                // A table without `strip_prefixes` uses the default list.
+                match table.get("strip_prefixes") {
+                    Some(list) => {
+                        let list: Vec<&str> = list
+                            .as_array()
+                            .expect("strip_prefixes is an array")
+                            .iter()
+                            .map(|entry| entry.as_str().expect("a strip prefix is a string"))
+                            .collect();
+                        route.with_strip_prefixes(&list)
+                    }
+                    None => route,
+                }
             })
             .collect();
         for case in cases(table, "cases", n_cases) {

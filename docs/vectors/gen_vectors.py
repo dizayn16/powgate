@@ -710,28 +710,70 @@ def normalize_decoded(path):
     return later_steps(path)
 
 
-def trim_dots_and_spaces(segment):
-    while True:
-        if segment.endswith(b".") or segment.endswith(b" "):
-            segment = segment[:-1]
-        elif segment.endswith(b"%20"):
-            segment = segment[:-3]
-        else:
-            return segment
+# How Nw reads a segment of N1(path): '%20', '%3a' and '%24' (N1 lowercases hex
+# digits) are a space, ':' and '$'; anything else is one byte.
+WINDOWS_UNITS = re.compile(rb"%20|%3a|%24|.", re.S)
+WINDOWS_CHARS = {b"%20": b" ", b"%3a": b":", b"%24": b"$"}
+
+
+def windows_segment(segment):
+    units = WINDOWS_UNITS.findall(segment)
+    chars = [WINDOWS_CHARS.get(unit, unit) for unit in units]
+    # 1. An NTFS stream suffix: from the first ':' on, if ':$' follows later.
+    if b":" in chars:
+        first = chars.index(b":")
+        if b":$" in b"".join(chars[first + 1:]):
+            units, chars = units[:first], chars[:first]
+    # 2. The trailing dots and spaces, 3. the leading spaces.
+    while chars and chars[-1] in (b".", b" "):
+        units.pop()
+        chars.pop()
+    while chars and chars[0] == b" ":
+        units.pop(0)
+        chars.pop(0)
+    return b"".join(units)
 
 
 def normalize_windows(path):
-    """Nw(path): N1(path) without the trailing dots and spaces of its segments."""
+    """Nw(path): N1(path) with every segment read as Windows reads names."""
     segments = normalize_path(path).split(b"/")
-    return merge_slashes(b"/".join(trim_dots_and_spaces(s) for s in segments))
+    return merge_slashes(b"/".join(windows_segment(s) for s in segments))
 
 
-def match_route(path, routes):
+DEFAULT_STRIP_PREFIXES = ["/index.php"]
+
+
+def strip_forms(form, strip):
+    """The form, and what follows every strip prefix that it starts with at a
+    segment boundary ('/' if nothing does)."""
+    out = [form]
+    for entry in strip:
+        if form == entry or form.startswith(entry + b"/"):
+            out.append(form[len(entry):] or b"/")
+    return out
+
+
+def covers(prefix, form):
+    """A byte-wise prefix, or the bare directory: '/admin/' covers '/admin'."""
+    return form.startswith(prefix) or (
+        len(prefix) > 1 and prefix.endswith(b"/") and form == prefix[:-1])
+
+
+def match_route(path, routes, strip_prefixes=None):
     """The first route that matches under its own rule: a `pass` route matches the
     raw path when the path starts with the prefix at a segment boundary (the prefix
     ends with '/', or the path ends or continues with '/' right after it) and is not
-    suspicious; any other route matches when N1(path), N-infinity(path) or Nw(path)
-    starts with N1(prefix), or N-infinity(path) starts with N-infinity(prefix)."""
+    suspicious; any other route matches when N1(prefix) covers N1(path),
+    N-infinity(path) or Nw(path), or N-infinity(prefix) covers N-infinity(path),
+    each form also taken with a strip prefix removed."""
+    if strip_prefixes is None:
+        strip_prefixes = DEFAULT_STRIP_PREFIXES
+    strip = []
+    for entry in strip_prefixes:
+        entry = normalize_path(entry.encode("ascii"))
+        entry = entry[:-1] if entry.endswith(b"/") else entry
+        if entry:
+            strip.append(entry)
     forms = (normalize_path(path), normalize_decoded(path), normalize_windows(path))
     for i, (prefix, action) in enumerate(routes):
         prefix = prefix.encode("ascii")
@@ -740,8 +782,9 @@ def match_route(path, routes):
                 prefix.endswith(b"/") or path[len(prefix):len(prefix) + 1] in (b"", b"/"))
             matched = under and not is_suspicious_path(path)
         else:
-            matched = (any(form.startswith(normalize_path(prefix)) for form in forms)
-                       or forms[1].startswith(normalize_decoded(prefix)))
+            n1, ninf = normalize_path(prefix), normalize_decoded(prefix)
+            matched = (any(covers(n1, f) for form in forms for f in strip_forms(form, strip))
+                       or any(covers(ninf, f) for f in strip_forms(forms[1], strip)))
         if matched:
             return {"index": i, "action": action}
     return "default"
@@ -1635,7 +1678,16 @@ def section_path_variants():
         (b"/...", b"/...", same, b"/"),
         (b"/x/..%20/api", b"/x/..%20/api", b"/x/.. /api", b"/x/api"),
         (b"/a%%20", b"/a%%20", b"/a% ", b"/a%"),
-        (b"/a.b/.c/%20d", b"/a.b/.c/%20d", b"/a.b/.c/ d", same),
+        (b"/a.b/.c/%20d", b"/a.b/.c/%20d", b"/a.b/.c/ d", b"/a.b/.c/d"),
+        # Nw also drops leading spaces and NTFS stream suffixes ('%3a' is ':' and
+        # '%24' is '$'), but no other colon.
+        (b"/%20admin/x", b"/%20admin/x", b"/ admin/x", b"/admin/x"),
+        (b"/admin::$INDEX_ALLOCATION/x", b"/admin::$index_allocation/x", same, b"/admin/x"),
+        (b"/admin:$i30:$INDEX_ALLOCATION/x", b"/admin:$i30:$index_allocation/x", same,
+         b"/admin/x"),
+        (b"/admin%3A%3A%24DATA/x", b"/admin%3a%3a%24data/x", b"/admin::$data/x", b"/admin/x"),
+        (b"/admin.%20::$DATA/x", b"/admin.%20::$data/x", b"/admin. ::$data/x", b"/admin/x"),
+        (b"/a:b/a::b/a:$b/x", b"/a:b/a::b/a:$b/x", same, same),
     ]
     out = []
     for path, n1, ninf, nw in cases:
@@ -1673,7 +1725,8 @@ def section_route_matches():
              ("/static", "pass")],
             [
                 (b"/api/v1/items", hit(0, "ratelimit")),
-                (b"/api", "default"),
+                # The bare directory of '/api/'.
+                (b"/api", hit(0, "ratelimit")),
                 (b"/API/v1", hit(0, "ratelimit")),
                 (b"/webhooks/github", hit(1, "pass")),
                 (b"/webhooks//github", hit(1, "pass")),
@@ -1845,6 +1898,56 @@ def section_route_matches():
             ],
         ),
         (
+            # Front controllers (strip prefixes, default '/index.php'), bare
+            # directories and the Windows extras, for protecting routes only.
+            [("/admin/", "challenge"), ("/api", "ratelimit"), ("/", "pass")],
+            [
+                (b"/admin/x", hit(0, "challenge")),
+                (b"/admin", hit(0, "challenge")),
+                (b"/ADMIN", hit(0, "challenge")),
+                (b"/admin.", hit(0, "challenge")),
+                (b"/adminx", hit(2, "pass")),
+                (b"/index.php/admin/x", hit(0, "challenge")),
+                (b"/index.php/admin", hit(0, "challenge")),
+                (b"/INDEX.PHP/Admin/x", hit(0, "challenge")),
+                (b"/index.php/%61dmin/x", hit(0, "challenge")),
+                (b"/index.php./admin/x", hit(0, "challenge")),
+                (b"/index.php/api/v1", hit(1, "ratelimit")),
+                (b"/index.php", hit(2, "pass")),
+                (b"/index.phpx/admin/x", hit(2, "pass")),
+                (b"/app/index.php/admin/x", hit(2, "pass")),
+                (b"/index.php/index.php/admin/x", hit(2, "pass")),
+                (b"/%20admin/x", hit(0, "challenge")),
+                (b"/admin::$INDEX_ALLOCATION/x", hit(0, "challenge")),
+                (b"/admin:$i30:$INDEX_ALLOCATION/x", hit(0, "challenge")),
+                (b"/admin%3A%3A%24DATA/x", hit(0, "challenge")),
+                (b"/admin::$DATA", hit(0, "challenge")),
+                (b"/index.php/%20admin./x", hit(0, "challenge")),
+                (b"/a:b/x", hit(2, "pass")),
+                # 8.3 short names are out of scope.
+                (b"/ADMINI~1/x", hit(2, "pass")),
+            ],
+        ),
+        (
+            # Another list of strip prefixes.
+            [("/admin/", "challenge"), ("/", "pass")],
+            [
+                (b"/app.php/admin/x", hit(0, "challenge")),
+                (b"/cgi-bin/run/admin", hit(0, "challenge")),
+                (b"/index.php/admin/x", hit(1, "pass")),
+            ],
+            ["/app.php", "/cgi-bin/run"],
+        ),
+        (
+            # No strip prefixes.
+            [("/admin/", "challenge"), ("/", "pass")],
+            [
+                (b"/index.php/admin/x", hit(1, "pass")),
+                (b"/admin", hit(0, "challenge")),
+            ],
+            [],
+        ),
+        (
             # The first route that matches under any normal form wins.
             [("/v1.", "challenge"), ("/v1/", "ratelimit")],
             [
@@ -1859,7 +1962,9 @@ def section_route_matches():
         ),
     ]
     out = []
-    for routes, cases in tables:
+    for table in tables:
+        routes, cases = table[0], table[1]
+        strip = table[2] if len(table) > 2 else None
         out_cases = []
         for path, expected in cases:
             entry = {}
@@ -1868,13 +1973,14 @@ def section_route_matches():
                 target = path.value
                 path = target.split(b"?", 1)[0]
                 entry["target"] = text_or_hex(target)
-            got = match_route(path, routes)
+            got = match_route(path, routes, strip)
             assert got == expected, (path, got, expected)
             out_cases.append({"path": text_or_hex(path), **entry, "expected": expected})
-        out.append({
-            "routes": [{"prefix": p, "action": a} for p, a in routes],
-            "cases": out_cases,
-        })
+        out_table = {"routes": [{"prefix": p, "action": a} for p, a in routes]}
+        if strip is not None:
+            out_table["strip_prefixes"] = strip
+        out_table["cases"] = out_cases
+        out.append(out_table)
     return out
 
 

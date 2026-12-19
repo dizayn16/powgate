@@ -22,6 +22,11 @@ use crate::token::TokenStatus;
 /// are never forwarded upstream.
 pub const RESERVED_PREFIX: &str = "/.powgate/";
 
+/// Longest request path, in bytes, that powgate is meant to route: 8 KiB. It is
+/// for the server to refuse a longer path with `414 URI Too Long` before routing,
+/// which bounds the work of [`match_route`] per request; nothing here enforces it.
+pub const MAX_PATH_LEN: usize = 8 * 1024;
+
 /// Whether `path` is reserved: it equals `/.powgate` or starts with `/.powgate/`.
 pub fn is_reserved(path: &[u8]) -> bool {
     path == b"/.powgate" || path.starts_with(RESERVED_PREFIX.as_bytes())
@@ -388,18 +393,26 @@ fn overlong_ascii(s: &[u8]) -> Option<(u8, usize)> {
 }
 
 /// The Windows normal form `Nw(path)` (PROTOCOL.md §7.6): [`normalize_path`], then
-/// every segment loses its trailing run of `.`, space and `%20` (which Windows and
-/// IIS ignore in names), and runs of `/` that this leaves are merged. So `/api./x`,
-/// `/api%20/x` and `/api.%20./x` become `/api/x`.
+/// every segment is changed as Windows, IIS and some Java servers read names, and
+/// runs of `/` that this leaves are merged:
+///
+/// 1. an NTFS stream suffix is cut off: at the first `:` of the segment, if `:$`
+///    follows later in it (`admin::$INDEX_ALLOCATION`, `file::$DATA`,
+///    `admin:$i30:$INDEX_ALLOCATION` all become `admin` or `file`);
+/// 2. the trailing run of `.` and spaces goes (`/api./x`, `/api%20/x`);
+/// 3. the leading run of spaces goes (`/%20admin/x`).
+///
+/// `%20`, `%3a` and `%24` count as a space, `:` and `$` (`N1` keeps these escapes,
+/// with lowercase hex digits). So `/api./x`, `/API.%20./x`, `/%20api/x` and
+/// `/api::$DATA/x` all become `/api/x`.
 ///
 /// Dot-segments are removed before the trimming, as Windows path normalization
 /// evaluates `.` and `..` segments before it trims trailing periods and spaces: a
 /// segment such as `..%20` or `...` is trimmed to an empty segment, which the
-/// merging drops, and never resolved as `..`. The result has the
-/// shape of a [`normalize_path`] result and no segment that ends in `.`, space or
-/// `%20`; normalizing it again changes nothing. When no segment of `N1(path)` ends
-/// in one of them, the result is `normalize_path(path)` itself, which does not
-/// allocate if `path` is plainly in normal form.
+/// merging drops, and never resolved as `..`. The result has the shape of a
+/// [`normalize_path`] result, and normalizing it again changes nothing. When no
+/// segment of `N1(path)` changes, the result is `normalize_path(path)` itself, which
+/// does not allocate if `path` is plainly in normal form.
 pub fn normalize_path_windows(path: &[u8]) -> Cow<'_, [u8]> {
     let normal = normalize_path(path);
     match trim_segments(&normal) {
@@ -408,13 +421,13 @@ pub fn normalize_path_windows(path: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
-/// The trimming of [`normalize_path_windows`] applied to `normal`, a result of
-/// [`normalize_path`], or `None` if no segment of it ends in `.`, space or `%20`.
+/// The segment changes of [`normalize_path_windows`] applied to `normal`, a result
+/// of [`normalize_path`], or `None` if they change no segment of it.
 fn trim_segments(normal: &[u8]) -> Option<Vec<u8>> {
     let mut segments = normal.split(|&b| b == b'/');
     if segments
         .clone()
-        .all(|segment| trim_dots_and_spaces(segment).len() == segment.len())
+        .all(|segment| windows_segment(segment).len() == segment.len())
     {
         return None;
     }
@@ -425,7 +438,7 @@ fn trim_segments(normal: &[u8]) -> Option<Vec<u8>> {
     out.push(b'/');
     let mut last_kept = false;
     for segment in segments {
-        let segment = trim_dots_and_spaces(segment);
+        let segment = windows_segment(segment);
         last_kept = !segment.is_empty();
         if last_kept {
             out.extend_from_slice(segment);
@@ -438,17 +451,64 @@ fn trim_segments(normal: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `segment` without its trailing run of `.`, space and `%20`.
-fn trim_dots_and_spaces(mut segment: &[u8]) -> &[u8] {
+/// One segment of `N1(path)` as [`normalize_path_windows`] keeps it: cut before an
+/// NTFS stream suffix, then without its trailing run of `.` and spaces and its
+/// leading run of spaces. Always a part of `segment`.
+fn windows_segment(segment: &[u8]) -> &[u8] {
+    let mut segment = cut_stream_suffix(segment);
     loop {
         if let [rest @ .., b'.' | b' '] = segment {
             segment = rest;
         } else if let Some(rest) = segment.strip_suffix(b"%20") {
             segment = rest;
         } else {
+            break;
+        }
+    }
+    loop {
+        if let [b' ', rest @ ..] = segment {
+            segment = rest;
+        } else if let Some(rest) = segment.strip_prefix(b"%20") {
+            segment = rest;
+        } else {
             return segment;
         }
     }
+}
+
+/// `segment` up to its first `:` if `:$` follows later in it, else all of it. Reads
+/// `%3a` as `:` and `%24` as `$`. (In `N1(path)` these escapes always start where
+/// they appear: the two bytes after an escape's `%` are hex digits, never `%`.)
+fn cut_stream_suffix(segment: &[u8]) -> &[u8] {
+    let mut chars = windows_chars(segment).skip_while(|&(_, char)| char != b':');
+    let Some((colon, _)) = chars.next() else {
+        return segment;
+    };
+    let mut previous = None;
+    for (_, char) in chars {
+        if previous == Some(b':') && char == b'$' {
+            return &segment[..colon];
+        }
+        previous = Some(char);
+    }
+    segment
+}
+
+/// The characters of a segment of `N1(path)` as [`cut_stream_suffix`] reads them,
+/// with the offset of each: `%3a` is `:`, `%24` is `$`, any other byte is itself.
+fn windows_chars(segment: &[u8]) -> impl Iterator<Item = (usize, u8)> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let (char, len) = match segment.get(at..)? {
+            [] => return None,
+            [b'%', b'3', b'a', ..] => (b':', 3),
+            [b'%', b'2', b'4', ..] => (b'$', 3),
+            [byte, ..] => (*byte, 1),
+        };
+        let item = (at, char);
+        at += len;
+        Some(item)
+    })
 }
 
 /// Which route a request matched.
@@ -504,11 +564,15 @@ pub fn is_segment_prefix(prefix: &[u8], path: &[u8]) -> bool {
 ///   of `path` (case-sensitive, no decoding) and `path` is not
 ///   [suspicious](is_suspicious_path).
 /// * A `ratelimit` or `challenge` route matches iff its
-///   [normalized prefix](Route::normalized_prefix) `N1(prefix)` is a byte-wise prefix
-///   of `N1(path)`, `N∞(path)` or `Nw(path)` ([`normalize_path`],
-///   [`normalize_path_decoded`], [`normalize_path_windows`]), or its
-///   [decoded prefix](Route::decoded_prefix) `N∞(prefix)` is a byte-wise prefix of
-///   `N∞(path)`.
+///   [normalized prefix](Route::normalized_prefix) `N1(prefix)` covers `N1(path)`,
+///   `N∞(path)` or `Nw(path)` ([`normalize_path`], [`normalize_path_decoded`],
+///   [`normalize_path_windows`]), or its [decoded prefix](Route::decoded_prefix)
+///   `N∞(prefix)` covers `N∞(path)`. A prefix covers a form if it is a byte-wise
+///   prefix of it, or if the prefix ends with `/` and the form is the prefix
+///   without that `/` (`/admin/` covers `/admin`). A form also counts with a
+///   [strip prefix](Route::strip_prefixes) (`/index.php`) removed, when it starts
+///   with one at a segment boundary: `/index.php/admin/x` counts as `/admin/x`,
+///   and `/index.php` as `/`.
 ///
 /// Other spellings of a path (`/%61pi/x`, `//api/x`, `/API/x`, `/x/../api/x`,
 /// `/%2561pi/x`, `/%u0061pi/x`, `/api./x`) thus reach the `ratelimit` and `challenge`
@@ -520,7 +584,8 @@ pub fn is_segment_prefix(prefix: &[u8], path: &[u8]) -> bool {
 /// The two kinds of prefix differ on purpose: a `pass` prefix is a path-segment
 /// prefix, so that the unchecked route stays narrow, while a `ratelimit` or
 /// `challenge` prefix is a plain string prefix of the normal forms, deliberately
-/// broad (`/api` also protects `/apix`).
+/// broad (`/api` also protects `/apix`), and the strip prefixes and the bare
+/// directory only ever widen it.
 ///
 /// The suspicious check and each normal form of `path` are computed at most once,
 /// and only when a route needs them. None of them allocates for the common path that
@@ -591,19 +656,55 @@ impl<'a> NormalForms<'a> {
     }
 
     /// Whether the path lies under the prefix of `route`, a `ratelimit` or
-    /// `challenge` route, in one of its normal forms. The forms are tried in the
-    /// order `N1`, `N∞`, `Nw`, so the later ones are only computed when needed.
+    /// `challenge` route, in one of its normal forms ([`match_route`]). The forms are
+    /// tried in the order `N1`, `N∞`, `Nw`, so the later ones are only computed
+    /// when needed; stripping a prefix only takes a part of a form.
     fn are_under(&self, route: &Route) -> bool {
+        let strip = route.strip_prefixes();
+        let under = |form: &[u8], prefix: &[u8]| {
+            stripped_forms(form, strip).any(|form| covers(prefix, form))
+        };
         let normalized = route.normalized_prefix();
-        self.once().starts_with(normalized) || {
+        under(self.once(), normalized) || {
             let decoded = self.decoded();
-            decoded.starts_with(normalized)
-                || decoded.starts_with(route.decoded_prefix())
+            under(decoded, normalized)
+                || under(decoded, route.decoded_prefix())
                 || self
                     .windows()
-                    .is_some_and(|windows| windows.starts_with(normalized))
+                    .is_some_and(|windows| under(windows, normalized))
         }
     }
+}
+
+/// Whether `route`, a `ratelimit` or `challenge` route, matches `path` on its own:
+/// the rule of [`match_route`] for that one route.
+pub(crate) fn lies_under(path: &[u8], route: &Route) -> bool {
+    NormalForms::new(path).are_under(route)
+}
+
+/// `form`, then, for every entry of `strip` that `form` starts with at a segment
+/// boundary, what follows that entry in `form` (`/` if nothing does). The entries
+/// start with `/` and do not end with it, so each result is a path in normal form.
+fn stripped_forms<'a>(
+    form: &'a [u8],
+    strip: &'a [Box<[u8]>],
+) -> impl Iterator<Item = &'a [u8]> + 'a {
+    std::iter::once(form).chain(strip.iter().filter_map(move |entry| {
+        match form.strip_prefix(&entry[..])? {
+            [] => Some(&b"/"[..]),
+            rest @ [b'/', ..] => Some(rest),
+            _ => None,
+        }
+    }))
+}
+
+/// Whether the normalized prefix `prefix` of a `ratelimit` or `challenge` route
+/// covers the normal form `form`: `form` starts with `prefix`, or `prefix` ends with
+/// `/` and `form` is `prefix` without that `/` (the bare directory: `/admin/`
+/// covers `/admin`; `/` covers no empty form, as forms are never empty).
+fn covers(prefix: &[u8], form: &[u8]) -> bool {
+    form.starts_with(prefix)
+        || matches!(prefix.split_last(), Some((b'/', bare)) if !bare.is_empty() && form == bare)
 }
 
 /// Whether the client is allowlisted: `allowlist.contains(client_ip)` (which
@@ -1131,6 +1232,140 @@ mod tests {
     }
 
     #[test]
+    fn front_controller_prefixes_are_looked_behind() {
+        let routes = [
+            route("/admin/", challenge()),
+            route("/api", ratelimit()),
+            route("/", RouteAction::Pass),
+        ];
+        let at = |index, action| RouteMatch::Route { index, action };
+        // `/index.php/<path>` is also matched as `<path>`, in every normal form.
+        for path in [
+            &b"/index.php/admin/x"[..],
+            b"/index.php/admin/",
+            b"/index.php/admin",
+            b"/INDEX.PHP/Admin/x",
+            b"/index.php;x/admin/x",
+            b"/index.php./admin/x",
+            b"/index.php/%61dmin/x",
+            b"/./index.php/admin/x",
+            b"/index.php/%2561dmin/x",
+        ] {
+            assert_eq!(
+                match_route(path, &routes),
+                at(0, ActionKind::Challenge),
+                "{path:?}"
+            );
+        }
+        assert_eq!(
+            match_route(b"/index.php/api/v1", &routes),
+            at(1, ActionKind::RateLimit)
+        );
+        // Only a whole leading segment, and only once.
+        for path in [
+            &b"/index.php"[..],
+            b"/index.phpx/admin/x",
+            b"/app/index.php/admin/x",
+            b"/index.php/index.php/admin/x",
+        ] {
+            assert_eq!(
+                match_route(path, &routes),
+                at(2, ActionKind::Pass),
+                "{path:?}"
+            );
+        }
+        // Other lists of strip prefixes, and none.
+        let custom: Vec<Route> = routes
+            .iter()
+            .cloned()
+            .map(|route| route.with_strip_prefixes(&["/app.php", "/cgi-bin/run/"]))
+            .collect();
+        assert_eq!(
+            custom[0].strip_prefixes(),
+            [&b"/app.php"[..], b"/cgi-bin/run"].map(Box::from)
+        );
+        for path in [&b"/app.php/admin/x"[..], b"/CGI-BIN/run/admin"] {
+            assert_eq!(
+                match_route(path, &custom),
+                at(0, ActionKind::Challenge),
+                "{path:?}"
+            );
+        }
+        assert_eq!(
+            match_route(b"/index.php/admin/x", &custom),
+            at(2, ActionKind::Pass)
+        );
+        let none: Vec<Route> = routes
+            .iter()
+            .cloned()
+            .map(|route| route.with_strip_prefixes::<&str>(&[]))
+            .collect();
+        assert_eq!(
+            match_route(b"/index.php/admin/x", &none),
+            at(2, ActionKind::Pass)
+        );
+        // `/` alone strips nothing; `pass` routes never strip.
+        let root = [route("/admin/", challenge()).with_strip_prefixes(&["/"])];
+        assert!(root[0].strip_prefixes().is_empty());
+        let hooks = [route("/hooks/", RouteAction::Pass)];
+        assert_eq!(
+            match_route(b"/index.php/hooks/x", &hooks),
+            RouteMatch::Default
+        );
+    }
+
+    #[test]
+    fn a_directory_prefix_also_covers_the_bare_directory() {
+        let routes = [
+            route("/admin/", challenge()),
+            route("/api/v1/", ratelimit()),
+            route("/", RouteAction::Pass),
+        ];
+        let at = |index, action| RouteMatch::Route { index, action };
+        for path in [
+            &b"/admin"[..],
+            b"/ADMIN",
+            b"/admin/",
+            b"/admin.",
+            b"/%61dmin",
+            b"/x/../admin",
+            b"/admin;x",
+            b"/admin%20",
+            b"/admin::$DATA",
+            b"/index.php/admin",
+        ] {
+            assert_eq!(
+                match_route(path, &routes),
+                at(0, ActionKind::Challenge),
+                "{path:?}"
+            );
+        }
+        assert_eq!(
+            match_route(b"/api/v1", &routes),
+            at(1, ActionKind::RateLimit)
+        );
+        for path in [&b"/adminx"[..], b"/admi", b"/admin-x", b"/api/v", b"/api"] {
+            assert_eq!(
+                match_route(path, &routes),
+                at(2, ActionKind::Pass),
+                "{path:?}"
+            );
+        }
+        // Keyed on the normalized prefix: `/admin/.` and `/admin/;v` are `/admin/`.
+        for prefix in ["/admin/.", "/admin/;v", "/ADMIN//"] {
+            let routes = [route(prefix, challenge())];
+            assert_eq!(
+                match_route(b"/admin", &routes),
+                at(0, ActionKind::Challenge),
+                "{prefix}"
+            );
+        }
+        // `/` has no bare form, and `pass` prefixes have none either.
+        let hooks = [route("/hooks/", RouteAction::Pass)];
+        assert_eq!(match_route(b"/hooks", &hooks), RouteMatch::Default);
+    }
+
+    #[test]
     fn decoded_prefixes_match_the_bytes_their_escapes_stand_for() {
         // Prefixes with escapes that N1 keeps: a non-ASCII name and an escaped `:`.
         let routes = [
@@ -1486,7 +1721,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_form_trims_dots_and_spaces_from_segments() {
+    fn windows_form_trims_segments() {
         for (path, expected) in [
             ("/api./x", "/api/x"),
             ("/api%20/x", "/api/x"),
@@ -1502,11 +1737,32 @@ mod tests {
             // Dot-segments are resolved first: `..%20` is trimmed away, not `..`.
             ("/x/..%20/api", "/x/api"),
             ("/x/y./../api", "/x/api"),
-            // Only trailing dots and spaces go.
-            ("/a.b/.c/%20d", "/a.b/.c/%20d"),
+            // Trailing dots and spaces, and leading spaces, go.
+            ("/a.b/.c/%20d", "/a.b/.c/d"),
+            ("/%20admin/x", "/admin/x"),
+            ("/%20%20admin%20/x", "/admin/x"),
+            ("/a%20b/x", "/a%20b/x"),
+            ("/.a/x", "/.a/x"),
+            ("/%20/x", "/x"),
             ("/a%2", "/a%2"),
             ("/a%202", "/a%202"),
             ("/a%%20", "/a%"),
+            // NTFS stream suffixes, also escaped, and also after other trimming.
+            ("/admin::$INDEX_ALLOCATION/x", "/admin/x"),
+            ("/Admin::$Index_Allocation", "/admin"),
+            ("/file.txt::$DATA", "/file.txt"),
+            ("/admin:$i30:$INDEX_ALLOCATION/x", "/admin/x"),
+            ("/admin%3A%3A%24DATA/x", "/admin/x"),
+            ("/admin:%3a$data/x", "/admin/x"),
+            ("/admin.%20::$DATA/x", "/admin/x"),
+            ("/%20admin::$DATA./x", "/admin/x"),
+            ("/::$DATA/x", "/x"),
+            // Colons without a stream suffix stay.
+            ("/a:b/x", "/a:b/x"),
+            ("/a::b/x", "/a::b/x"),
+            ("/a:$b/x", "/a:$b/x"),
+            ("/a$:/x", "/a$:/x"),
+            ("/a%3a%3a%2524/x", "/a%3a%3a%2524/x"),
         ] {
             assert_eq!(
                 *normalize_path_windows(path.as_bytes()),
@@ -1874,20 +2130,46 @@ mod tests {
         let normal = reference_normalize(path);
         let segments: Vec<Vec<u8>> = normal
             .split(|&b| b == b'/')
-            .map(|segment| {
-                let mut segment = segment.to_vec();
-                loop {
-                    if segment.ends_with(b".") || segment.ends_with(b" ") {
-                        segment.pop();
-                    } else if segment.ends_with(b"%20") {
-                        segment.truncate(segment.len() - 3);
-                    } else {
-                        return segment;
-                    }
-                }
-            })
+            .map(reference_windows_segment)
             .collect();
         reference_merge_slashes(&segments.join(&b'/'))
+    }
+
+    /// `windows_segment`: units are `%20`, `%3a`, `%24` or one byte.
+    fn reference_windows_segment(segment: &[u8]) -> Vec<u8> {
+        let mut units: Vec<&[u8]> = Vec::new();
+        let mut i = 0;
+        while i < segment.len() {
+            let special = [&b"%20"[..], b"%3a", b"%24"]
+                .iter()
+                .any(|unit| segment[i..].starts_with(unit));
+            let len = if special { 3 } else { 1 };
+            units.push(&segment[i..i + len]);
+            i += len;
+        }
+        let char_of = |unit: &[u8]| match unit {
+            b"%20" => b' ',
+            b"%3a" => b':',
+            b"%24" => b'$',
+            _ => unit[0],
+        };
+        let mut chars: Vec<u8> = units.iter().map(|unit| char_of(unit)).collect();
+        // An NTFS stream: from the first ':' on, if ':$' follows later.
+        if let Some(first) = chars.iter().position(|&c| c == b':')
+            && chars[first + 1..].windows(2).any(|pair| pair == b":$")
+        {
+            units.truncate(first);
+            chars.truncate(first);
+        }
+        while matches!(chars.last(), Some(b'.' | b' ')) {
+            units.pop();
+            chars.pop();
+        }
+        while chars.first() == Some(&b' ') {
+            units.remove(0);
+            chars.remove(0);
+        }
+        units.concat()
     }
 
     /// `match_route`.
@@ -1905,14 +2187,37 @@ mod tests {
             } else {
                 let normalized = reference_normalize(prefix);
                 let decoded = reference_normalize_decoded(prefix);
+                let strip: Vec<&[u8]> = route.strip_prefixes().iter().map(|s| &s[..]).collect();
+                // `stripped`: the form, and what follows each strip prefix it
+                // starts with at a segment boundary.
+                let stripped = |form: Vec<u8>| -> Vec<Vec<u8>> {
+                    let mut out = vec![form.clone()];
+                    for s in &strip {
+                        if form == *s || form.starts_with(&[s, &b"/"[..]].concat()) {
+                            let rest = form[s.len()..].to_vec();
+                            out.push(if rest.is_empty() { b"/".to_vec() } else { rest });
+                        }
+                    }
+                    out
+                };
+                // `covers`: a byte-wise prefix, or the bare directory.
+                let covers = |prefix: &[u8], form: &[u8]| {
+                    form.starts_with(prefix)
+                        || (prefix.len() > 1
+                            && prefix.ends_with(b"/")
+                            && form == &prefix[..prefix.len() - 1])
+                };
                 [
                     reference_normalize(path),
                     reference_normalize_decoded(path),
                     reference_normalize_windows(path),
                 ]
-                .iter()
-                .any(|form| form.starts_with(&normalized))
-                    || reference_normalize_decoded(path).starts_with(&decoded)
+                .into_iter()
+                .flat_map(stripped)
+                .any(|form| covers(&normalized, &form))
+                    || stripped(reference_normalize_decoded(path))
+                        .iter()
+                        .any(|form| covers(&decoded, form))
             };
             if matched {
                 return RouteMatch::Route { index, action };
@@ -2040,12 +2345,62 @@ mod tests {
     /// escaped and raw overlong UTF-8 bytes, `;`, `\`, dots and spaces.
     fn path_tokens() -> impl Strategy<Value = Vec<u8>> {
         let tokens: Vec<&'static [u8]> = vec![
-            b"/", b"/", b".", b"a", b"A", b"p", b";", b"\\", b" ", b"%", b"2", b"5", b"e", b"0",
-            b"1", b"6", b"c", b"%25", b"%2e", b"%2E", b"%2f", b"%20", b"%61", b"%41", b"%u00",
-            b"%U", b"%c0", b"%c1", b"%e0", b"%80", b"%81", b"%ae", b"%a1", b"\xc0", b"\xc1",
-            b"\xe0", b"\x80", b"\xae", b"\xa1",
+            b"/",
+            b"/",
+            b".",
+            b"a",
+            b"A",
+            b"p",
+            b";",
+            b"\\",
+            b" ",
+            b"%",
+            b"2",
+            b"5",
+            b"e",
+            b"0",
+            b"1",
+            b"6",
+            b"c",
+            b"%25",
+            b"%2e",
+            b"%2E",
+            b"%2f",
+            b"%20",
+            b"%61",
+            b"%41",
+            b"%u00",
+            b"%U",
+            b"%c0",
+            b"%c1",
+            b"%e0",
+            b"%80",
+            b"%81",
+            b"%ae",
+            b"%a1",
+            b"\xc0",
+            b"\xc1",
+            b"\xe0",
+            b"\x80",
+            b"\xae",
+            b"\xa1",
+            b"/index.php",
+            b":",
+            b"$",
+            b"%3a",
+            b"%24",
         ];
         prop::collection::vec(prop::sample::select(tokens), 0..12).prop_map(|t| t.concat())
+    }
+
+    /// Paths of segments made of what the Windows normal form looks at: colons and
+    /// dollar signs (raw and escaped), stream suffixes, dots and spaces.
+    fn windows_paths() -> impl Strategy<Value = Vec<u8>> {
+        let tokens: Vec<&'static [u8]> = vec![
+            b"/", b"/", b"a", b"A", b":", b"$", b"%3a", b"%3A", b"%24", b"::$DATA", b":$i30", b".",
+            b" ", b"%20", b"%2e", b"x",
+        ];
+        prop::collection::vec(prop::sample::select(tokens), 0..14).prop_map(|t| t.concat())
     }
 
     /// Paths from [`path_bytes`], [`path_tokens`] or any bytes.
@@ -2058,18 +2413,33 @@ mod tests {
     }
 
     /// Up to five routes with short prefixes over the same kind of alphabet (not
-    /// necessarily valid in a configuration) and any actions.
+    /// necessarily valid in a configuration), any actions, and one list of strip
+    /// prefixes for all of them, as configuration loading gives them.
     fn route_table() -> impl Strategy<Value = Vec<Route>> {
         let tokens = vec![
             "/", "a", "A", "p", ".", ";", "\\", " ", "%", "4", "%2e", "%25", "%61", "%20", "%c1",
         ];
-        let prefix = prop::collection::vec(prop::sample::select(tokens), 0..6)
-            .prop_map(|tail| format!("/{}", tail.concat()));
-        let action = prop::sample::select(vec![RouteAction::Pass, ratelimit(), challenge()]);
-        prop::collection::vec(
-            (prefix, action).prop_map(|(prefix, action)| Route::new(prefix, action)),
-            0..5,
+        // Half of the prefixes end with `/`, as directory prefixes do.
+        let prefix = (
+            prop::collection::vec(prop::sample::select(tokens), 0..6),
+            any::<bool>(),
         )
+            .prop_map(|(tail, slash)| {
+                format!("/{}{}", tail.concat(), if slash { "/" } else { "" })
+            });
+        let action = prop::sample::select(vec![RouteAction::Pass, ratelimit(), challenge()]);
+        let strip = prop::sample::select(vec![
+            vec![],
+            vec!["/index.php"],
+            vec!["/a"],
+            vec!["/A", "/p/a"],
+        ]);
+        (prop::collection::vec((prefix, action), 0..5), strip).prop_map(|(routes, strip)| {
+            routes
+                .into_iter()
+                .map(|(prefix, action)| Route::new(prefix, action).with_strip_prefixes(&strip))
+                .collect()
+        })
     }
 
     /// One to four routes with short plain prefixes (`/` and the bytes `a b - .`)
@@ -2222,15 +2592,49 @@ mod tests {
             }
         }
 
+        /// Paths built from a strip prefix, a route prefix (at times without its
+        /// trailing `/`) and a tail, so that stripping and bare directories are
+        /// common.
+        #[test]
+        fn stripped_and_bare_forms_match_reference(
+            routes in route_table(),
+            pick in any::<prop::sample::Index>(),
+            strip in any::<bool>(),
+            bare in any::<bool>(),
+            tail in prop_oneof![Just(Vec::new()), path_tokens()],
+        ) {
+            let mut path = Vec::new();
+            if let Some(route) = routes.get(pick.index(routes.len().max(1))) {
+                if strip && let Some(entry) = route.strip_prefixes().first() {
+                    path.extend_from_slice(entry);
+                }
+                let prefix = route.prefix.as_bytes();
+                path.extend_from_slice(match prefix.split_last() {
+                    Some((b'/', rest)) if bare => rest,
+                    _ => prefix,
+                });
+            }
+            path.extend_from_slice(&tail);
+            prop_assert_eq!(match_route(&path, &routes), reference_match_route(&path, &routes));
+        }
+
+        #[test]
+        fn windows_extras_match_reference(path in windows_paths()) {
+            prop_assert_eq!(
+                &*normalize_path_windows(&path),
+                &reference_normalize_windows(&path)[..]
+            );
+        }
+
         #[test]
         fn windows_form_matches_reference(path in any_path()) {
             let windows = normalize_path_windows(&path);
             prop_assert_eq!(&*windows, &reference_normalize_windows(&path)[..]);
             prop_assert!(is_normal_shape(&windows), "{:?} -> {:?}", path, windows);
-            // No segment ends in a dot or a space, and Nw only depends on N1.
+            // No segment changes again, and Nw only depends on N1.
             prop_assert!(windows
                 .split(|&b| b == b'/')
-                .all(|segment| trim_dots_and_spaces(segment) == segment));
+                .all(|segment| windows_segment(segment) == segment));
             let normal = normalize_path(&path);
             prop_assert_eq!(&*normalize_path_windows(&normal), &*windows);
             if let Cow::Borrowed(windows) = windows {
@@ -2380,6 +2784,51 @@ mod tests {
                     path,
                     normal
                 );
+            }
+        }
+
+        /// What makes the configuration rule against `pass` routes under an
+        /// earlier `ratelimit` or `challenge` route sound: if such a route matches a
+        /// valid `pass` prefix itself, read as a path, it matches every path that the
+        /// `pass` route would match, so the `pass` route is dead.
+        #[test]
+        fn routes_that_match_a_pass_prefix_match_every_path_under_it(
+            front in prop::sample::select(vec![&b""[..], b"/index.php", b"/a"]),
+            prefix in pass_prefix(),
+            cut in any::<prop::sample::Index>(),
+            slash in any::<bool>(),
+            strip in prop::sample::select(vec![vec![], vec!["/index.php"], vec!["/a"]]),
+            tail in prop::collection::vec(
+                prop::sample::select(vec!["/", "a", "B", ".", ";", "%2e", "%20", "%3a", "::$x", "~"]),
+                0..5,
+            ),
+        ) {
+            let prefix = [front, &prefix[..]].concat();
+            // The protecting prefix: a start of the pass prefix, at times with `/`.
+            let mut protecting = prefix[..1 + cut.index(prefix.len())].to_vec();
+            if slash {
+                protecting.push(b'/');
+            }
+            let route = Route::new(String::from_utf8(protecting).unwrap(), challenge())
+                .with_strip_prefixes(&strip);
+            if is_suspicious_path(&prefix) || !lies_under(&prefix, &route) {
+                return Ok(());
+            }
+            let tail = tail.concat();
+            for path in [
+                prefix.clone(),
+                [&prefix[..], b"/", tail.as_bytes()].concat(),
+                [&prefix[..], tail.as_bytes()].concat(),
+            ] {
+                if is_segment_prefix(&prefix, &path) && !is_suspicious_path(&path) {
+                    prop_assert!(
+                        lies_under(&path, &route),
+                        "{:?} matches {:?} but not {:?}",
+                        route.prefix,
+                        String::from_utf8_lossy(&prefix),
+                        String::from_utf8_lossy(&path)
+                    );
+                }
             }
         }
 

@@ -1650,7 +1650,38 @@
     {"path": "/...", "n1": "/...", "ninf": "/...", "nw": "/"},
     {"path": "/x/..%20/api", "n1": "/x/..%20/api", "ninf": "/x/.. /api", "nw": "/x/api"},
     {"path": "/a%%20", "n1": "/a%%20", "ninf": "/a% ", "nw": "/a%"},
-    {"path": "/a.b/.c/%20d", "n1": "/a.b/.c/%20d", "ninf": "/a.b/.c/ d", "nw": "/a.b/.c/%20d"}
+    {"path": "/a.b/.c/%20d", "n1": "/a.b/.c/%20d", "ninf": "/a.b/.c/ d", "nw": "/a.b/.c/d"},
+    {"path": "/%20admin/x", "n1": "/%20admin/x", "ninf": "/ admin/x", "nw": "/admin/x"},
+    {
+      "path": "/admin::$INDEX_ALLOCATION/x",
+      "n1": "/admin::$index_allocation/x",
+      "ninf": "/admin::$index_allocation/x",
+      "nw": "/admin/x"
+    },
+    {
+      "path": "/admin:$i30:$INDEX_ALLOCATION/x",
+      "n1": "/admin:$i30:$index_allocation/x",
+      "ninf": "/admin:$i30:$index_allocation/x",
+      "nw": "/admin/x"
+    },
+    {
+      "path": "/admin%3A%3A%24DATA/x",
+      "n1": "/admin%3a%3a%24data/x",
+      "ninf": "/admin::$data/x",
+      "nw": "/admin/x"
+    },
+    {
+      "path": "/admin.%20::$DATA/x",
+      "n1": "/admin.%20::$data/x",
+      "ninf": "/admin. ::$data/x",
+      "nw": "/admin/x"
+    },
+    {
+      "path": "/a:b/a::b/a:$b/x",
+      "n1": "/a:b/a::b/a:$b/x",
+      "ninf": "/a:b/a::b/a:$b/x",
+      "nw": "/a:b/a::b/a:$b/x"
+    }
   ],
   "suspicious_path_cases": [
     {"path": "/", "expected": false},
@@ -1726,7 +1757,7 @@
       ],
       "cases": [
         {"path": "/api/v1/items", "expected": {"index": 0, "action": "ratelimit"}},
-        {"path": "/api", "expected": "default"},
+        {"path": "/api", "expected": {"index": 0, "action": "ratelimit"}},
         {"path": "/API/v1", "expected": {"index": 0, "action": "ratelimit"}},
         {"path": "/webhooks/github", "expected": {"index": 1, "action": "pass"}},
         {"path": "/webhooks//github", "expected": {"index": 1, "action": "pass"}},
@@ -1913,6 +1944,55 @@
           "target": "/search?q=oauth",
           "expected": {"index": 3, "action": "challenge"}
         }
+      ]
+    },
+    {
+      "routes": [
+        {"prefix": "/admin/", "action": "challenge"},
+        {"prefix": "/api", "action": "ratelimit"},
+        {"prefix": "/", "action": "pass"}
+      ],
+      "cases": [
+        {"path": "/admin/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/admin", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/ADMIN", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/admin.", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/adminx", "expected": {"index": 2, "action": "pass"}},
+        {"path": "/index.php/admin/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/index.php/admin", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/INDEX.PHP/Admin/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/index.php/%61dmin/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/index.php./admin/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/index.php/api/v1", "expected": {"index": 1, "action": "ratelimit"}},
+        {"path": "/index.php", "expected": {"index": 2, "action": "pass"}},
+        {"path": "/index.phpx/admin/x", "expected": {"index": 2, "action": "pass"}},
+        {"path": "/app/index.php/admin/x", "expected": {"index": 2, "action": "pass"}},
+        {"path": "/index.php/index.php/admin/x", "expected": {"index": 2, "action": "pass"}},
+        {"path": "/%20admin/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/admin::$INDEX_ALLOCATION/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/admin:$i30:$INDEX_ALLOCATION/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/admin%3A%3A%24DATA/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/admin::$DATA", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/index.php/%20admin./x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/a:b/x", "expected": {"index": 2, "action": "pass"}},
+        {"path": "/ADMINI~1/x", "expected": {"index": 2, "action": "pass"}}
+      ]
+    },
+    {
+      "routes": [{"prefix": "/admin/", "action": "challenge"}, {"prefix": "/", "action": "pass"}],
+      "strip_prefixes": ["/app.php", "/cgi-bin/run"],
+      "cases": [
+        {"path": "/app.php/admin/x", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/cgi-bin/run/admin", "expected": {"index": 0, "action": "challenge"}},
+        {"path": "/index.php/admin/x", "expected": {"index": 1, "action": "pass"}}
+      ]
+    },
+    {
+      "routes": [{"prefix": "/admin/", "action": "challenge"}, {"prefix": "/", "action": "pass"}],
+      "strip_prefixes": [],
+      "cases": [
+        {"path": "/index.php/admin/x", "expected": {"index": 1, "action": "pass"}},
+        {"path": "/admin", "expected": {"index": 0, "action": "challenge"}}
       ]
     },
     {
