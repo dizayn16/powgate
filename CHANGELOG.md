@@ -9,7 +9,9 @@ Before 1.0, minor versions may change the configuration, the wire protocol and t
 
 ## [Unreleased]
 
-The first release, v0.1.0, is in preparation. It will contain:
+## [0.1.0] - 2026-12-19
+
+The first release.
 
 ### Added
 
@@ -118,4 +120,5 @@ Hardening from a security review of the server, before the first release:
   with a strip prefix (write `/admin/`, not `/index.php/admin/`), a suspicious `pass`
   prefix, and a `%` in a prefix that is not followed by two hex digits.
 
-[Unreleased]: https://github.com/dizayn16/powgate/commits/main
+[Unreleased]: https://github.com/dizayn16/powgate/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/dizayn16/powgate/releases/tag/v0.1.0
