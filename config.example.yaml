@@ -12,8 +12,10 @@ upstream: "http://127.0.0.1:3000"
 # Default: null (disabled).
 admin_listen: "127.0.0.1:9090"
 
-# Peers whose X-Forwarded-For / -Host / -Proto headers are believed. List the
-# front proxy's own addresses (/32, /128), never a whole subnet such as a Docker
+# Peers whose X-Forwarded-For / -Host / -Proto headers are believed, and the only
+# ones whose other X-Forwarded-*, X-Original-*, X-Host and client-IP headers (such
+# as X-Forwarded-User or True-Client-IP) reach the application. List the front
+# proxy's own addresses (/32, /128), never a whole subnet such as a Docker
 # network: anything that can connect from a trusted address can fake its client
 # address, and get past the gate if you use an allowlist.
 trusted_proxies: ["127.0.0.1/32", "::1/128"]
@@ -48,9 +50,11 @@ limits:
                             # the kernel's queue. Each can take up to about 0.2 MB
                             # (about 0.8 GB at 4096) and 2 file descriptors, so
                             # lower this on a small server.
-  per_block_in_flight: 256  # forwarded requests of one IP block at once; then 429
+  per_block_in_flight: 256  # forwarded requests of one client group at once; then 429
   max_tunnels: 1024         # WebSocket connections at once; then 503
-  per_block_tunnels: 256    # WebSocket connections of one IP block; then 503
+  per_block_tunnels: 256    # WebSocket connections of one client group; then 503
+  ipv6_concurrency_prefix: 48  # the client group of an IPv6 client for the two
+                               # per-block caps (IPv4: cookie.ipv4_prefix); 32 to 64
 
 adaptive:
   window: 10s
@@ -61,12 +65,23 @@ adaptive:
     - { bits: 16, rps: 200, not_found_per_sec: 30 }   # level 1
     - { bits: 20, rps: 800 }                          # level 2
 
+# Path prefixes that the application removes before routing, such as a PHP front
+# controller (/index.php/admin/x is /admin/x to Symfony or Laravel). ratelimit
+# and challenge routes also match a path with one of them removed; pass routes
+# never do. [] turns this off.
+path_normalization:
+  strip_prefixes: ["/index.php"]
+
 # First matching route wins; unmatched requests use the challenge action.
-# ratelimit and challenge prefixes match every spelling of a path (decoded,
-# case-insensitive, dot-segments resolved); pass prefixes match the raw path
-# exactly and never a suspicious one (dot-segments, encoded slashes, ...).
-# End pass and ratelimit prefixes with "/": "/webhooks" would also match
-# "/webhooks-admin". "/search" below is a challenge route, which may leave it out.
+# pass prefixes match the raw path in whole segments, case-sensitively, and never
+# a suspicious one (dot-segments, encoded slashes, ...): "/oauth/callback" matches
+# itself and "/oauth/callback/x", not "/oauth/callback-x".
+# ratelimit and challenge prefixes are plain string prefixes of every spelling of
+# a path (decoded, case-insensitive, dot-segments resolved), deliberately broad:
+# "/search" also covers "/searchable", and "/api/" also covers "/api". End
+# ratelimit prefixes with "/", or "/api" would also take "/api-admin" away from
+# the gate. List specific routes before broad ones; --check-config says why a
+# table is rejected.
 # Default: [] (the entries below are examples).
 routes:
   - { prefix: "/api/", action: ratelimit, per_ip_rps: 20, burst: 40 }
@@ -85,6 +100,10 @@ timeouts:
   header_read: 10s   # to receive a request head
   upstream: 60s      # without progress: 504 if the application does not answer,
                      # 408 if the client's request body stalls
+  upload_min_rate: 1024  # bytes/s that a request body must average once the client
+                         # has kept powgate waiting 10 s; then 408. null: no check
+  upload: null       # total time for a request body (408, or 504 if the
+                     # application is not reading it); null: no limit
   idle: 5m           # between requests on a kept-alive connection
   write_stall: 30s   # a write to the client blocked this long closes the connection
   tunnel_idle: 10m   # a WebSocket with no bytes in either direction is closed
