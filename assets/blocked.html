@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="{{POWGATE_LANG}}" data-reason="{{POWGATE_REASON}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Please try again shortly · Lütfen biraz sonra yeniden deneyin</title>
+<link rel="stylesheet" href="/.powgate/challenge.css">
+<link rel="icon" href="/.powgate/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<main class="pg-card">
+<h1 class="pg-title">
+<span class="pg-if-challenge" lang="en">One more step needed</span>
+<span class="pg-if-challenge" lang="tr">Bir adım daha gerekiyor</span>
+<span class="pg-if-limited" lang="en">Too many requests</span>
+<span class="pg-if-limited" lang="tr">Çok fazla istek</span>
+</h1>
+<p class="pg-lead pg-if-challenge" lang="en">This site is under heavy load, and your browser has not completed its check yet. Open the page again to continue. If you were sending a form, you may need to send it again.</p>
+<p class="pg-lead pg-if-challenge" lang="tr">Bu site şu anda yoğun trafik altında ve tarayıcınız kontrolü henüz tamamlamadı. Devam etmek için sayfayı yeniden açın. Bir form gönderiyorsanız formu yeniden göndermeniz gerekebilir.</p>
+<p class="pg-lead pg-if-limited" lang="en">This site has received more requests from your browser or network than it allows right now.</p>
+<p class="pg-lead pg-if-limited" lang="tr">Bu site şu anda tarayıcınızdan veya ağınızdan izin verdiğinden daha fazla istek aldı.</p>
+<p class="pg-retry"><span lang="en">Please wait </span><span lang="tr">Lütfen </span><strong>{{POWGATE_RETRY_AFTER}}</strong><span lang="en"> s, then try again.</span><span lang="tr"> saniye bekleyip yeniden deneyin.</span></p>
+</main>
+</body>
+</html>

@@ -26,19 +26,21 @@
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use hmac::{Hmac, KeyInit};
 use ipnet::IpNet;
+use serde::Deserialize;
+use serde::de::{Deserializer, IgnoredAny};
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
 
 use crate::adaptive::Mode;
-
-// Crates the Phase 2 implementation of this module needs; delete these lines once
-// they are used for real (they only silence cargo's `unused_dependencies` lint).
-use serde as _;
-use serde_saphyr as _;
+use crate::pow::{MAX_BITS, MIN_BITS};
+use crate::token::parse_canonical_decimal;
 
 /// Name of the environment variable that carries the HMAC secret.
 ///
@@ -182,15 +184,18 @@ pub struct BlockLimit {
     pub burst: NonZeroU32,
 }
 
+/// Default of `limits.per_block_rps` / `limits.per_block_burst`.
+const DEFAULT_PER_BLOCK: BlockLimit = BlockLimit {
+    rps: const { nonzero(300) },
+    burst: const { nonzero(600) },
+};
+
 impl Default for LimitsConfig {
     fn default() -> Self {
         LimitsConfig {
             per_token_rps: const { nonzero(50) },
             per_token_burst: const { nonzero(200) },
-            per_block: Some(BlockLimit {
-                rps: const { nonzero(300) },
-                burst: const { nonzero(600) },
-            }),
+            per_block: Some(DEFAULT_PER_BLOCK),
             verify_per_ip_per_min: const { nonzero(300) },
             max_keys: const { nonzero_usize(100_000) },
         }
@@ -371,14 +376,18 @@ impl Config {
     /// Applies the defaults documented in `docs/CONFIG.md`, then checks every rule
     /// listed there. Errors carry the key path of the first offending value.
     pub fn from_yaml_str(yaml: &str) -> Result<Config, ConfigError> {
-        let _ = yaml;
-        todo!("Phase 2: parse with serde-saphyr into raw structs, then validate")
+        let raw: RawConfig = serde_saphyr::from_str_with_options(yaml, yaml_options())
+            .map_err(|e| ConfigError::Yaml(e.to_string()))?;
+        raw.validate()
     }
 
     /// Reads the file at `path` (UTF-8) and calls [`Config::from_yaml_str`].
     pub fn load(path: &Path) -> Result<Config, ConfigError> {
-        let _ = path;
-        todo!("Phase 2: read the file, map I/O errors to ConfigError::Io")
+        let yaml = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        Config::from_yaml_str(&yaml)
     }
 
     /// Resolves the HMAC secret for this configuration: reads `POWGATE_SECRET`
@@ -411,8 +420,46 @@ pub fn resolve_secret(
     env_value: Option<&OsStr>,
     secret_file: Option<&Path>,
 ) -> Result<LoadedSecret, ConfigError> {
-    let _ = (env_value, secret_file);
-    todo!("Phase 2: implement the three rules above")
+    if let Some(value) = env_value {
+        let key = value.as_encoded_bytes().trim_ascii();
+        if !key.is_empty() {
+            if key.len() < Secret::MIN_LEN {
+                return Err(secret_too_short(SECRET_ENV_VAR, key.len()));
+            }
+            return Ok(LoadedSecret {
+                secret: Secret::from_bytes(key.to_vec())?,
+                source: SecretSource::Env,
+            });
+        }
+    }
+    if let Some(path) = secret_file {
+        let bytes = std::fs::read(path).map_err(|source| ConfigError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        let key = bytes.trim_ascii();
+        if key.len() < Secret::MIN_LEN {
+            let origin = format!("secret file {}", path.display());
+            return Err(secret_too_short(&origin, key.len()));
+        }
+        return Ok(LoadedSecret {
+            secret: Secret::from_bytes(key.to_vec())?,
+            source: SecretSource::File(path.to_owned()),
+        });
+    }
+    Ok(LoadedSecret {
+        secret: Secret::generate()?,
+        source: SecretSource::Generated,
+    })
+}
+
+/// The error for a key that is too short. Names its origin and length, never the
+/// key itself.
+fn secret_too_short(origin: &str, len: usize) -> ConfigError {
+    ConfigError::Secret(format!(
+        "{origin} holds {len} bytes after trimming whitespace, at least {} are required",
+        Secret::MIN_LEN
+    ))
 }
 
 /// Parses a duration string: `^[0-9]{1,9}(ms|s|m|h|d)$`.
@@ -422,8 +469,30 @@ pub fn resolve_secret(
 /// Per-key ranges and the whole-seconds rule are checked by the caller.
 /// The error is a human-readable message.
 pub fn parse_duration(s: &str) -> Result<Duration, String> {
-    let _ = s;
-    todo!("Phase 2")
+    let error = || {
+        format!(
+            "invalid duration {s:?}: expected 1 to 9 digits and one unit (ms, s, m, h or d), \
+             such as 90s or 30m"
+        )
+    };
+    let digits_len = s.bytes().take_while(u8::is_ascii_digit).count();
+    let (digits, unit) = s.split_at_checked(digits_len).ok_or_else(error)?;
+    if !(1..=9).contains(&digits.len()) {
+        return Err(error());
+    }
+    // At most 9 ASCII digits: always fits a u64, and no sign can slip through.
+    let n: u64 = digits.parse().map_err(|_| error())?;
+    let seconds_per_unit = match unit {
+        "ms" => return Ok(Duration::from_millis(n)),
+        "s" => 1,
+        "m" => 60,
+        "h" => 60 * 60,
+        "d" => 24 * 60 * 60,
+        _ => return Err(error()),
+    };
+    n.checked_mul(seconds_per_unit)
+        .map(Duration::from_secs)
+        .ok_or_else(error)
 }
 
 /// Parses one entry of `trusted_proxies` or `allowlist`.
@@ -434,15 +503,54 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
 /// (`::ffff:0:0/96` and its subnets; write the IPv4 form instead).
 /// The error is a human-readable message.
 pub fn parse_net(s: &str) -> Result<IpNet, String> {
-    let _ = s;
-    todo!("Phase 2")
+    let (addr_text, prefix_text) = match s.split_once('/') {
+        Some((addr, prefix)) => (addr, Some(prefix)),
+        None => (s, None),
+    };
+    // std's parser rejects whitespace, zone ids, brackets and IPv4 octets with
+    // leading zeros.
+    let addr: IpAddr = addr_text
+        .parse()
+        .map_err(|_| format!("{s:?} is not an IP address or a network in CIDR notation"))?;
+    let max_prefix: u8 = if addr.is_ipv4() { 32 } else { 128 };
+    let prefix = match prefix_text {
+        None => max_prefix,
+        Some(text) => parse_canonical_decimal(text.as_bytes())
+            .and_then(|n| u8::try_from(n).ok())
+            .filter(|&n| n <= max_prefix)
+            .ok_or_else(|| {
+                format!("{s:?}: the prefix length must be a number from 0 to {max_prefix}")
+            })?,
+    };
+    let net = IpNet::new(addr, prefix)
+        .map_err(|_| format!("{s:?}: the prefix length must be a number from 0 to {max_prefix}"))?;
+    if net.trunc() != net {
+        return Err(format!(
+            "{s:?} has host bits set; write the network address, {}",
+            net.trunc()
+        ));
+    }
+    if let IpNet::V6(v6) = net
+        && v6.network().to_ipv4_mapped().is_some()
+    {
+        return Err(format!(
+            "{s:?} is an IPv4-mapped IPv6 network; write the IPv4 form instead"
+        ));
+    }
+    Ok(net)
 }
 
 /// The HMAC key shared by challenge seeds and tokens.
 ///
 /// Its `Debug` output never contains the key bytes.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Secret(Vec<u8>);
+#[derive(Clone)]
+pub struct Secret {
+    /// The raw key bytes, at least [`Secret::MIN_LEN`] long.
+    bytes: Vec<u8>,
+    /// HMAC-SHA256 keyed with `bytes` and not fed yet. Cloning it is cheaper than
+    /// keying a new instance (the inner and outer key blocks are already hashed).
+    hmac: Hmac<Sha256>,
+}
 
 impl Secret {
     /// Minimum accepted secret length in bytes.
@@ -459,23 +567,44 @@ impl Secret {
                 Self::MIN_LEN
             )));
         }
-        Ok(Secret(bytes))
+        // HMAC accepts keys of every length, so this never fails; the error is
+        // mapped rather than unwrapped to keep the code free of panic paths.
+        let hmac = <Hmac<Sha256> as KeyInit>::new_from_slice(&bytes)
+            .map_err(|_| ConfigError::Secret("HMAC-SHA256 rejected the key".to_owned()))?;
+        Ok(Secret { bytes, hmac })
     }
 
     /// Generates [`Secret::GENERATED_LEN`] random bytes from the OS CSPRNG.
     pub fn generate() -> Result<Secret, ConfigError> {
-        todo!("Phase 2: getrandom::fill")
+        let mut bytes = vec![0u8; Self::GENERATED_LEN];
+        getrandom::fill(&mut bytes)
+            .map_err(|e| ConfigError::Secret(format!("cannot generate a random secret: {e}")))?;
+        Secret::from_bytes(bytes)
     }
 
     /// The raw key bytes.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
+    }
+
+    /// A fresh HMAC-SHA256 instance keyed with this secret (PROTOCOL.md §2.2).
+    pub(crate) fn hmac(&self) -> Hmac<Sha256> {
+        self.hmac.clone()
     }
 }
 
+impl PartialEq for Secret {
+    /// Compares the key bytes (in constant time for equal lengths).
+    fn eq(&self, other: &Secret) -> bool {
+        self.bytes.as_slice().ct_eq(other.bytes.as_slice()).into()
+    }
+}
+
+impl Eq for Secret {}
+
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Secret(<redacted, {} bytes>)", self.0.len())
+        write!(f, "Secret(<redacted, {} bytes>)", self.bytes.len())
     }
 }
 
@@ -497,6 +626,887 @@ pub struct LoadedSecret {
     pub secret: Secret,
     /// Where it came from.
     pub source: SecretSource,
+}
+
+// ---------------------------------------------------------------------------
+// Parsing: YAML -> raw structs -> validated `Config`
+// ---------------------------------------------------------------------------
+
+/// serde-saphyr settings: unknown keys are rejected by the raw structs; this adds
+/// duplicate keys (YAML 1.2 requires unique keys), YAML 1.1 merge keys (`<<`,
+/// which would let one entry silently override another) and application tags.
+fn yaml_options() -> serde_saphyr::Options {
+    let mut options = serde_saphyr::Options::default();
+    options.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::Error;
+    options.merge_keys = serde_saphyr::MergeKeyPolicy::Error;
+    options.reject_unsupported_tags = true;
+    // One-line messages ("... at line 3, column 5"), without a source snippet.
+    options.with_snippet = false;
+    options
+}
+
+/// A YAML key that is absent, explicitly null (`~`, `null` or no value), or set.
+///
+/// Every raw field uses this type, so that the validation decides what null
+/// means: only `admin_listen`, `secret_file`, `limits.per_block_rps` and
+/// `limits.per_block_burst` accept it (their documented type includes null).
+#[derive(Default)]
+enum Slot<T> {
+    #[default]
+    Absent,
+    Null,
+    Value(T),
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Slot<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match Option::<T>::deserialize(deserializer)? {
+            None => Slot::Null,
+            Some(value) => Slot::Value(value),
+        })
+    }
+}
+
+impl<T> Slot<T> {
+    /// For keys whose type does not include null: null is an error.
+    fn value(self, key: &str) -> Result<Option<T>, ConfigError> {
+        match self {
+            Slot::Absent => Ok(None),
+            Slot::Null => Err(invalid(
+                key,
+                "must not be null (remove the key to use its default)",
+            )),
+            Slot::Value(value) => Ok(Some(value)),
+        }
+    }
+
+    /// For keys whose type includes null and whose default is null.
+    fn nullable(self) -> Option<T> {
+        match self {
+            Slot::Value(value) => Some(value),
+            Slot::Absent | Slot::Null => None,
+        }
+    }
+
+    fn is_absent(&self) -> bool {
+        matches!(self, Slot::Absent)
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawConfig {
+    listen: Slot<String>,
+    upstream: Slot<String>,
+    admin_listen: Slot<String>,
+    trusted_proxies: Slot<Vec<String>>,
+    secret_file: Slot<String>,
+    mode: Slot<String>,
+    cookie: Slot<RawCookie>,
+    challenge: Slot<RawChallenge>,
+    limits: Slot<RawLimits>,
+    adaptive: Slot<RawAdaptive>,
+    routes: Slot<Vec<RawRoute>>,
+    allowlist: Slot<Vec<String>>,
+    timeouts: Slot<RawTimeouts>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawCookie {
+    name: Slot<String>,
+    ttl: Slot<String>,
+    ipv4_prefix: Slot<i64>,
+    ipv6_prefix: Slot<i64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawChallenge {
+    ttl: Slot<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawLimits {
+    per_token_rps: Slot<i64>,
+    per_token_burst: Slot<i64>,
+    per_block_rps: Slot<i64>,
+    per_block_burst: Slot<i64>,
+    verify_per_ip_per_min: Slot<i64>,
+    max_keys: Slot<i64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawAdaptive {
+    window: Slot<String>,
+    cooldown: Slot<String>,
+    hysteresis: Slot<f64>,
+    max_bits: Slot<i64>,
+    levels: Slot<Vec<RawLevel>>,
+}
+
+/// A route's `adaptive:` block. `max_bits` is only read to reject it with a
+/// clear message.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawRouteAdaptive {
+    window: Slot<String>,
+    cooldown: Slot<String>,
+    hysteresis: Slot<f64>,
+    max_bits: Slot<IgnoredAny>,
+    levels: Slot<Vec<RawLevel>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawLevel {
+    bits: Slot<i64>,
+    rps: Slot<f64>,
+    not_found_per_sec: Slot<f64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawRoute {
+    prefix: Slot<String>,
+    action: Slot<String>,
+    per_ip_rps: Slot<i64>,
+    burst: Slot<i64>,
+    adaptive: Slot<RawRouteAdaptive>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawTimeouts {
+    header_read: Slot<String>,
+    upstream: Slot<String>,
+    idle: Slot<String>,
+}
+
+/// Upper bound of every rate and burst setting.
+const MAX_RATE: u32 = 1_000_000;
+/// Upper bound of `limits.max_keys`.
+const MAX_LIMITER_KEYS: usize = 10_000_000;
+/// Most entries of `trusted_proxies`.
+const MAX_TRUSTED_PROXIES: usize = 1024;
+/// Most entries of `allowlist`.
+const MAX_ALLOWLIST: usize = 10_000;
+/// Most entries of `routes`.
+const MAX_ROUTES: usize = 256;
+/// Most entries of a `levels` list.
+const MAX_LEVELS: usize = 8;
+/// Longest route prefix in bytes.
+const MAX_ROUTE_PREFIX_LEN: usize = 1024;
+/// Longest upstream host name in characters.
+const MAX_UPSTREAM_HOST_LEN: usize = 253;
+
+/// Inclusive range of a duration key.
+type DurationRange = (Duration, Duration);
+
+const fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+/// `cookie.ttl`: 1m to 7d.
+const COOKIE_TTL_RANGE: DurationRange = (secs(60), secs(7 * 86_400));
+/// `challenge.ttl`: 30s to 1h.
+const CHALLENGE_TTL_RANGE: DurationRange = (secs(30), secs(3_600));
+/// `adaptive.window`: 1s to 300s.
+const WINDOW_RANGE: DurationRange = (secs(1), secs(300));
+/// `adaptive.cooldown`: 1s to 24h.
+const COOLDOWN_RANGE: DurationRange = (secs(1), secs(86_400));
+/// `timeouts.header_read`: 1s to 5m.
+const HEADER_READ_RANGE: DurationRange = (secs(1), secs(300));
+/// `timeouts.upstream` and `timeouts.idle`: 1s to 1h.
+const TIMEOUT_RANGE: DurationRange = (secs(1), secs(3_600));
+
+fn invalid(key: impl Into<String>, message: impl Into<String>) -> ConfigError {
+    ConfigError::Invalid {
+        key: key.into(),
+        message: message.into(),
+    }
+}
+
+fn required(key: &str) -> ConfigError {
+    invalid(key, "is required")
+}
+
+/// `<parent>.<name>`.
+fn child(parent: &str, name: &str) -> String {
+    format!("{parent}.{name}")
+}
+
+/// `<parent>[<index>]`.
+fn item(parent: &str, index: usize) -> String {
+    format!("{parent}[{index}]")
+}
+
+/// An integer in `min..=max`, converted to the target type.
+fn int_in<T: TryFrom<i64>>(key: &str, value: i64, min: i64, max: i64) -> Result<T, ConfigError> {
+    if !(min..=max).contains(&value) {
+        return Err(invalid(
+            key,
+            format!("{value} is out of range: expected {min} to {max}"),
+        ));
+    }
+    T::try_from(value).map_err(|_| invalid(key, format!("{value} is out of range")))
+}
+
+/// A rate or burst setting: `1..=MAX_RATE`.
+fn rate(key: &str, value: i64) -> Result<NonZeroU32, ConfigError> {
+    let value: u32 = int_in(key, value, 1, MAX_RATE.into())?;
+    NonZeroU32::new(value).ok_or_else(|| invalid(key, "must not be 0"))
+}
+
+/// A duration string in `min..=max`; with `whole_seconds`, sub-second parts are
+/// rejected.
+fn duration_in(
+    key: &str,
+    text: &str,
+    (min, max): DurationRange,
+    whole_seconds: bool,
+) -> Result<Duration, ConfigError> {
+    let value = parse_duration(text).map_err(|message| invalid(key, message))?;
+    if whole_seconds && value.subsec_nanos() != 0 {
+        return Err(invalid(
+            key,
+            format!("{text} is not a whole number of seconds"),
+        ));
+    }
+    if value < min || value > max {
+        return Err(invalid(
+            key,
+            format!(
+                "{text} is out of range: expected {} to {}",
+                human(min),
+                human(max)
+            ),
+        ));
+    }
+    Ok(value)
+}
+
+/// An optional duration key; absent gives `default`.
+fn duration_or(
+    slot: Slot<String>,
+    key: &str,
+    range: DurationRange,
+    whole_seconds: bool,
+    default: Duration,
+) -> Result<Duration, ConfigError> {
+    match slot.value(key)? {
+        Some(text) => duration_in(key, &text, range, whole_seconds),
+        None => Ok(default),
+    }
+}
+
+/// Short form of the range bounds used in error messages (`30s`, `5m`, `1h`, `7d`).
+fn human(d: Duration) -> String {
+    let secs = d.as_secs();
+    for (unit, size) in [("d", 86_400u64), ("h", 3_600), ("m", 60)] {
+        if secs >= size && secs.is_multiple_of(size) {
+            return format!("{}{unit}", secs / size);
+        }
+    }
+    format!("{secs}s")
+}
+
+/// A threshold: finite and greater than zero.
+fn threshold(key: &str, value: f64) -> Result<f64, ConfigError> {
+    if value.is_finite() && value > 0.0 {
+        Ok(value)
+    } else {
+        Err(invalid(
+            key,
+            format!("{value} must be a finite number above 0"),
+        ))
+    }
+}
+
+/// `0 < hysteresis <= 1` (NaN fails both comparisons).
+fn hysteresis(key: &str, value: f64) -> Result<f64, ConfigError> {
+    if value > 0.0 && value <= 1.0 {
+        Ok(value)
+    } else {
+        Err(invalid(
+            key,
+            format!("{value} must be above 0 and at most 1"),
+        ))
+    }
+}
+
+/// `IP:port`, IPv6 in brackets; no host names.
+fn socket_addr(key: &str, text: &str) -> Result<SocketAddr, ConfigError> {
+    text.parse().map_err(|_| {
+        invalid(
+            key,
+            format!("{text:?} is not IP:port (host names are not accepted; IPv6 goes in brackets)"),
+        )
+    })
+}
+
+/// A list of networks with at most `max` entries.
+fn networks(key: &str, list: Vec<String>, max: usize) -> Result<Vec<IpNet>, ConfigError> {
+    if list.len() > max {
+        return Err(invalid(
+            key,
+            format!("has {} entries, at most {max} are allowed", list.len()),
+        ));
+    }
+    list.iter()
+        .enumerate()
+        .map(|(i, text)| parse_net(text).map_err(|message| invalid(item(key, i), message)))
+        .collect()
+}
+
+/// Validates the `upstream` URL (see `docs/CONFIG.md`).
+fn upstream(url: &str) -> Result<Upstream, String> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or("must be an http:// URL such as http://127.0.0.1:3000")?;
+    if scheme.eq_ignore_ascii_case("https") {
+        return Err("https:// upstreams are not supported in v0.1; use http://".to_owned());
+    }
+    if !scheme.eq_ignore_ascii_case("http") {
+        return Err("must be an http:// URL such as http://127.0.0.1:3000".to_owned());
+    }
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.contains('@') {
+        return Err("must not contain user information".to_owned());
+    }
+    if authority.contains(['/', '?', '#']) {
+        return Err("must not have a path (other than /), a query or a fragment".to_owned());
+    }
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (literal, after) = bracketed
+            .split_once(']')
+            .ok_or("has an unterminated IPv6 literal")?;
+        literal
+            .parse::<Ipv6Addr>()
+            .map_err(|_| format!("[{literal}] is not an IPv6 address"))?;
+        (literal, after)
+    } else {
+        let host_len = authority.find(':').unwrap_or(authority.len());
+        let (host, after) = authority
+            .split_at_checked(host_len)
+            .ok_or("has an invalid host")?;
+        let valid = (1..=MAX_UPSTREAM_HOST_LEN).contains(&host.len())
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+        if !valid {
+            return Err(format!(
+                "host {host:?} must be a DNS name or IPv4 address (1 to 253 characters of \
+                 A-Z, a-z, 0-9, '.' and '-') or a bracketed IPv6 address"
+            ));
+        }
+        (host, after)
+    };
+    let port = match port {
+        "" => 80,
+        _ => port
+            .strip_prefix(':')
+            .and_then(|digits| parse_canonical_decimal(digits.as_bytes()))
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|&n| n != 0)
+            .ok_or_else(|| format!("port {port:?} must be :1 to :65535"))?,
+    };
+    Ok(Upstream {
+        host: host.to_ascii_lowercase(),
+        port,
+    })
+}
+
+/// An RFC 6265 cookie name: 1 to 64 `tchar`s.
+fn is_cookie_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// The route prefix rules other than the earlier-prefix rule.
+fn route_prefix_error(prefix: &str) -> Option<&'static str> {
+    if !prefix.starts_with('/') {
+        Some("must start with /")
+    } else if prefix.len() > MAX_ROUTE_PREFIX_LEN {
+        Some("must be at most 1024 bytes long")
+    } else if !prefix
+        .bytes()
+        .all(|b| (0x21..=0x7E).contains(&b) && b != b'?' && b != b'#')
+    {
+        Some("may only contain visible ASCII characters other than ? and #")
+    } else if prefix == "/.powgate" || prefix.starts_with("/.powgate/") {
+        Some("is reserved for powgate's own endpoints")
+    } else {
+        None
+    }
+}
+
+impl RawConfig {
+    fn validate(self) -> Result<Config, ConfigError> {
+        let listen = match self.listen.value("listen")? {
+            Some(text) => socket_addr("listen", &text)?,
+            None => DEFAULT_LISTEN,
+        };
+        let upstream = match self.upstream.value("upstream")? {
+            Some(url) => upstream(&url).map_err(|message| invalid("upstream", message))?,
+            None => return Err(required("upstream")),
+        };
+        let admin_listen = match self.admin_listen.nullable() {
+            Some(text) => {
+                let addr = socket_addr("admin_listen", &text)?;
+                if !addr.ip().is_loopback() {
+                    return Err(invalid(
+                        "admin_listen",
+                        "must be a loopback address (127.0.0.0/8 or ::1): the admin API has \
+                         no authentication",
+                    ));
+                }
+                if addr == listen && addr.port() != 0 {
+                    return Err(invalid("admin_listen", "must differ from listen"));
+                }
+                Some(addr)
+            }
+            None => None,
+        };
+        let trusted_proxies = match self.trusted_proxies.value("trusted_proxies")? {
+            Some(list) => networks("trusted_proxies", list, MAX_TRUSTED_PROXIES)?,
+            None => default_trusted_proxies(),
+        };
+        let secret_file = self.secret_file.nullable().map(PathBuf::from);
+        let mode = match self.mode.value("mode")? {
+            Some(text) => text
+                .parse::<Mode>()
+                .map_err(|e| invalid("mode", e.to_string()))?,
+            None => Mode::default(),
+        };
+        let cookie = cookie(self.cookie)?;
+        let challenge = challenge(self.challenge)?;
+        if cookie.ttl <= challenge.ttl {
+            return Err(invalid(
+                "cookie.ttl",
+                format!(
+                    "must be longer than challenge.ttl ({})",
+                    human(challenge.ttl)
+                ),
+            ));
+        }
+        let limits = limits(self.limits)?;
+        let adaptive = global_adaptive(self.adaptive)?;
+        let routes = routes(self.routes, &adaptive)?;
+        let allowlist = match self.allowlist.value("allowlist")? {
+            Some(list) => networks("allowlist", list, MAX_ALLOWLIST)?,
+            None => Vec::new(),
+        };
+        let timeouts = timeouts(self.timeouts)?;
+        Ok(Config {
+            listen,
+            upstream,
+            admin_listen,
+            trusted_proxies,
+            secret_file,
+            mode,
+            cookie,
+            challenge,
+            limits,
+            adaptive,
+            routes,
+            allowlist,
+            timeouts,
+        })
+    }
+}
+
+fn cookie(slot: Slot<RawCookie>) -> Result<CookieConfig, ConfigError> {
+    let mut cookie = CookieConfig::default();
+    let Some(raw) = slot.value("cookie")? else {
+        return Ok(cookie);
+    };
+    if let Some(name) = raw.name.value("cookie.name")? {
+        if !is_cookie_name(&name) {
+            return Err(invalid(
+                "cookie.name",
+                format!(
+                    "{name:?} must be 1 to 64 characters, each a letter, a digit or one of \
+                     !#$%&'*+-.^_`|~"
+                ),
+            ));
+        }
+        cookie.name = name;
+    }
+    cookie.ttl = duration_or(raw.ttl, "cookie.ttl", COOKIE_TTL_RANGE, true, cookie.ttl)?;
+    if let Some(prefix) = raw.ipv4_prefix.value("cookie.ipv4_prefix")? {
+        cookie.ipv4_prefix = int_in("cookie.ipv4_prefix", prefix, 8, 32)?;
+    }
+    if let Some(prefix) = raw.ipv6_prefix.value("cookie.ipv6_prefix")? {
+        cookie.ipv6_prefix = int_in("cookie.ipv6_prefix", prefix, 16, 128)?;
+    }
+    Ok(cookie)
+}
+
+fn challenge(slot: Slot<RawChallenge>) -> Result<ChallengeConfig, ConfigError> {
+    let mut challenge = ChallengeConfig::default();
+    if let Some(raw) = slot.value("challenge")? {
+        challenge.ttl = duration_or(
+            raw.ttl,
+            "challenge.ttl",
+            CHALLENGE_TTL_RANGE,
+            true,
+            challenge.ttl,
+        )?;
+    }
+    Ok(challenge)
+}
+
+fn limits(slot: Slot<RawLimits>) -> Result<LimitsConfig, ConfigError> {
+    let mut limits = LimitsConfig::default();
+    let Some(raw) = slot.value("limits")? else {
+        return Ok(limits);
+    };
+    if let Some(v) = raw.per_token_rps.value("limits.per_token_rps")? {
+        limits.per_token_rps = rate("limits.per_token_rps", v)?;
+    }
+    if let Some(v) = raw.per_token_burst.value("limits.per_token_burst")? {
+        limits.per_token_burst = rate("limits.per_token_burst", v)?;
+    }
+    // `per_block_rps: null` disables the cap; `per_block_burst` must then be absent
+    // or null, and must not be null otherwise.
+    let block_rps = match raw.per_block_rps {
+        Slot::Null => None,
+        Slot::Absent => Some(DEFAULT_PER_BLOCK.rps),
+        Slot::Value(v) => Some(rate("limits.per_block_rps", v)?),
+    };
+    limits.per_block = match (block_rps, raw.per_block_burst) {
+        (None, Slot::Absent | Slot::Null) => None,
+        (None, Slot::Value(_)) => {
+            return Err(invalid(
+                "limits.per_block_burst",
+                "must be absent or null when limits.per_block_rps is null",
+            ));
+        }
+        (Some(_), Slot::Null) => {
+            return Err(invalid(
+                "limits.per_block_burst",
+                "must not be null unless limits.per_block_rps is null",
+            ));
+        }
+        (Some(rps), Slot::Absent) => Some(BlockLimit {
+            rps,
+            burst: DEFAULT_PER_BLOCK.burst,
+        }),
+        (Some(rps), Slot::Value(v)) => Some(BlockLimit {
+            rps,
+            burst: rate("limits.per_block_burst", v)?,
+        }),
+    };
+    if let Some(v) = raw
+        .verify_per_ip_per_min
+        .value("limits.verify_per_ip_per_min")?
+    {
+        limits.verify_per_ip_per_min = rate("limits.verify_per_ip_per_min", v)?;
+    }
+    if let Some(v) = raw.max_keys.value("limits.max_keys")? {
+        let max = i64::try_from(MAX_LIMITER_KEYS).unwrap_or(i64::MAX);
+        let keys: usize = int_in("limits.max_keys", v, 1, max)?;
+        limits.max_keys =
+            NonZeroUsize::new(keys).ok_or_else(|| invalid("limits.max_keys", "must not be 0"))?;
+    }
+    Ok(limits)
+}
+
+fn global_adaptive(slot: Slot<RawAdaptive>) -> Result<AdaptiveConfig, ConfigError> {
+    let defaults = AdaptiveConfig::default();
+    let Some(raw) = slot.value("adaptive")? else {
+        return Ok(defaults);
+    };
+    let window = duration_or(
+        raw.window,
+        "adaptive.window",
+        WINDOW_RANGE,
+        true,
+        defaults.window,
+    )?;
+    let cooldown = duration_or(
+        raw.cooldown,
+        "adaptive.cooldown",
+        COOLDOWN_RANGE,
+        true,
+        defaults.cooldown,
+    )?;
+    let hysteresis = match raw.hysteresis.value("adaptive.hysteresis")? {
+        Some(v) => hysteresis("adaptive.hysteresis", v)?,
+        None => defaults.hysteresis,
+    };
+    let max_bits = match raw.max_bits.value("adaptive.max_bits")? {
+        Some(v) => int_in("adaptive.max_bits", v, MIN_BITS.into(), MAX_BITS.into())?,
+        None => defaults.max_bits,
+    };
+    let levels = match raw.levels.value("adaptive.levels")? {
+        Some(raw_levels) => levels("adaptive.levels", raw_levels, max_bits)?,
+        None => {
+            let highest = defaults.levels.iter().map(|l| l.bits).max().unwrap_or(0);
+            if highest > max_bits {
+                return Err(invalid(
+                    "adaptive.max_bits",
+                    format!(
+                        "{max_bits} is below the bits of the default levels ({highest}); \
+                         set adaptive.levels as well"
+                    ),
+                ));
+            }
+            defaults.levels
+        }
+    };
+    Ok(AdaptiveConfig {
+        window,
+        cooldown,
+        hysteresis,
+        max_bits,
+        levels,
+    })
+}
+
+/// A route's `adaptive:` block; absent keys inherit the global block.
+fn route_adaptive(
+    key: &str,
+    raw: RawRouteAdaptive,
+    global: &AdaptiveConfig,
+) -> Result<AdaptiveConfig, ConfigError> {
+    if !raw.max_bits.is_absent() {
+        return Err(invalid(
+            child(key, "max_bits"),
+            "cannot be set per route; the global adaptive.max_bits applies",
+        ));
+    }
+    let window = duration_or(
+        raw.window,
+        &child(key, "window"),
+        WINDOW_RANGE,
+        true,
+        global.window,
+    )?;
+    let cooldown = duration_or(
+        raw.cooldown,
+        &child(key, "cooldown"),
+        COOLDOWN_RANGE,
+        true,
+        global.cooldown,
+    )?;
+    let hysteresis = match raw.hysteresis.value(&child(key, "hysteresis"))? {
+        Some(v) => hysteresis(&child(key, "hysteresis"), v)?,
+        None => global.hysteresis,
+    };
+    let levels_key = child(key, "levels");
+    let levels = match raw.levels.value(&levels_key)? {
+        Some(raw_levels) => levels(&levels_key, raw_levels, global.max_bits)?,
+        None => return Err(required(&levels_key)),
+    };
+    Ok(AdaptiveConfig {
+        window,
+        cooldown,
+        hysteresis,
+        max_bits: global.max_bits,
+        levels,
+    })
+}
+
+/// A `levels` list: 1 to 8 entries, `bits` strictly increasing and at most
+/// `max_bits`, each with at least one threshold.
+fn levels(key: &str, raw: Vec<RawLevel>, max_bits: u8) -> Result<Vec<Level>, ConfigError> {
+    if !(1..=MAX_LEVELS).contains(&raw.len()) {
+        return Err(invalid(
+            key,
+            format!("has {} entries, 1 to {MAX_LEVELS} are allowed", raw.len()),
+        ));
+    }
+    let mut levels: Vec<Level> = Vec::with_capacity(raw.len());
+    for (i, raw_level) in raw.into_iter().enumerate() {
+        let level_key = item(key, i);
+        let bits_key = child(&level_key, "bits");
+        let raw_bits = raw_level
+            .bits
+            .value(&bits_key)?
+            .ok_or_else(|| required(&bits_key))?;
+        let bits = u8::try_from(raw_bits)
+            .ok()
+            .filter(|bits| (MIN_BITS..=max_bits).contains(bits))
+            .ok_or_else(|| {
+                invalid(
+                    &bits_key,
+                    format!(
+                        "{raw_bits} is out of range: expected {MIN_BITS} to adaptive.max_bits \
+                         ({max_bits})"
+                    ),
+                )
+            })?;
+        if let Some(previous) = levels.last()
+            && bits <= previous.bits
+        {
+            return Err(invalid(
+                &bits_key,
+                format!(
+                    "{bits} must be greater than the bits of the previous level ({})",
+                    previous.bits
+                ),
+            ));
+        }
+        let rps_key = child(&level_key, "rps");
+        let rps = raw_level
+            .rps
+            .value(&rps_key)?
+            .map(|v| threshold(&rps_key, v))
+            .transpose()?;
+        let nf_key = child(&level_key, "not_found_per_sec");
+        let not_found_per_sec = raw_level
+            .not_found_per_sec
+            .value(&nf_key)?
+            .map(|v| threshold(&nf_key, v))
+            .transpose()?;
+        if rps.is_none() && not_found_per_sec.is_none() {
+            return Err(invalid(
+                &level_key,
+                "needs at least one of rps and not_found_per_sec",
+            ));
+        }
+        levels.push(Level {
+            bits,
+            rps,
+            not_found_per_sec,
+        });
+    }
+    Ok(levels)
+}
+
+fn routes(slot: Slot<Vec<RawRoute>>, global: &AdaptiveConfig) -> Result<Vec<Route>, ConfigError> {
+    let Some(raw_routes) = slot.value("routes")? else {
+        return Ok(Vec::new());
+    };
+    if raw_routes.len() > MAX_ROUTES {
+        return Err(invalid(
+            "routes",
+            format!(
+                "has {} entries, at most {MAX_ROUTES} are allowed",
+                raw_routes.len()
+            ),
+        ));
+    }
+    let mut routes: Vec<Route> = Vec::with_capacity(raw_routes.len());
+    for (i, raw) in raw_routes.into_iter().enumerate() {
+        let key = item("routes", i);
+        let prefix_key = child(&key, "prefix");
+        let prefix = raw
+            .prefix
+            .value(&prefix_key)?
+            .ok_or_else(|| required(&prefix_key))?;
+        if let Some(message) = route_prefix_error(&prefix) {
+            return Err(invalid(&prefix_key, format!("{prefix:?} {message}")));
+        }
+        if let Some((j, earlier)) = routes
+            .iter()
+            .enumerate()
+            .find(|(_, earlier)| prefix.starts_with(&earlier.prefix))
+        {
+            return Err(invalid(
+                &prefix_key,
+                format!(
+                    "{prefix:?} starts with the prefix {:?} of routes[{j}], so it could never match",
+                    earlier.prefix
+                ),
+            ));
+        }
+        let action_key = child(&key, "action");
+        let action = raw
+            .action
+            .value(&action_key)?
+            .ok_or_else(|| required(&action_key))?;
+        let rps_key = child(&key, "per_ip_rps");
+        let burst_key = child(&key, "burst");
+        let adaptive_key = child(&key, "adaptive");
+        let per_ip_rps = raw.per_ip_rps.value(&rps_key)?;
+        let burst = raw.burst.value(&burst_key)?;
+        let adaptive = raw.adaptive.value(&adaptive_key)?;
+        let only_with = |present: bool, key: &str, action: &str| {
+            if present {
+                Err(invalid(
+                    key,
+                    format!("is only allowed with action {action}"),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let action = match action.as_str() {
+            "pass" => {
+                only_with(per_ip_rps.is_some(), &rps_key, "ratelimit")?;
+                only_with(burst.is_some(), &burst_key, "ratelimit")?;
+                only_with(adaptive.is_some(), &adaptive_key, "challenge")?;
+                RouteAction::Pass
+            }
+            "ratelimit" => {
+                let per_ip_rps = rate(
+                    &rps_key,
+                    per_ip_rps
+                        .ok_or_else(|| invalid(&rps_key, "is required with action ratelimit"))?,
+                )?;
+                let burst = match burst {
+                    Some(v) => rate(&burst_key, v)?,
+                    // 2 x per_ip_rps, kept within the documented range of `burst`.
+                    None => per_ip_rps
+                        .saturating_mul(const { nonzero(2) })
+                        .min(const { nonzero(MAX_RATE) }),
+                };
+                only_with(adaptive.is_some(), &adaptive_key, "challenge")?;
+                RouteAction::RateLimit { per_ip_rps, burst }
+            }
+            "challenge" => {
+                only_with(per_ip_rps.is_some(), &rps_key, "ratelimit")?;
+                only_with(burst.is_some(), &burst_key, "ratelimit")?;
+                let adaptive = adaptive
+                    .map(|raw| route_adaptive(&adaptive_key, raw, global))
+                    .transpose()?;
+                RouteAction::Challenge { adaptive }
+            }
+            other => {
+                return Err(invalid(
+                    &action_key,
+                    format!("{other:?} must be pass, ratelimit or challenge"),
+                ));
+            }
+        };
+        routes.push(Route { prefix, action });
+    }
+    Ok(routes)
+}
+
+fn timeouts(slot: Slot<RawTimeouts>) -> Result<TimeoutsConfig, ConfigError> {
+    let mut timeouts = TimeoutsConfig::default();
+    if let Some(raw) = slot.value("timeouts")? {
+        timeouts.header_read = duration_or(
+            raw.header_read,
+            "timeouts.header_read",
+            HEADER_READ_RANGE,
+            false,
+            timeouts.header_read,
+        )?;
+        timeouts.upstream = duration_or(
+            raw.upstream,
+            "timeouts.upstream",
+            TIMEOUT_RANGE,
+            false,
+            timeouts.upstream,
+        )?;
+        timeouts.idle = duration_or(
+            raw.idle,
+            "timeouts.idle",
+            TIMEOUT_RANGE,
+            false,
+            timeouts.idle,
+        )?;
+    }
+    Ok(timeouts)
 }
 
 /// Errors from loading or validating the configuration.
@@ -618,5 +1628,1200 @@ mod tests {
         assert_send_sync::<Config>();
         assert_send_sync::<Secret>();
         assert_send_sync::<LoadedSecret>();
+    }
+
+    // -----------------------------------------------------------------------
+    // Parsing and validation
+    // -----------------------------------------------------------------------
+
+    use proptest::prelude::*;
+
+    const UPSTREAM: &str = "upstream: http://127.0.0.1:3000\n";
+
+    /// A minimal valid document followed by `extra`.
+    fn with(extra: &str) -> String {
+        format!("{UPSTREAM}{extra}")
+    }
+
+    #[track_caller]
+    fn parse(yaml: &str) -> Config {
+        Config::from_yaml_str(yaml).unwrap_or_else(|e| panic!("{yaml:?}: {e}"))
+    }
+
+    /// Asserts that `yaml` fails validation with an error at `key`.
+    #[track_caller]
+    fn rejects(yaml: &str, key: &str) {
+        match Config::from_yaml_str(yaml) {
+            Err(ConfigError::Invalid { key: got, message }) => {
+                assert_eq!(got, key, "{yaml:?}: {message}");
+                assert!(!message.is_empty());
+            }
+            other => panic!("{yaml:?}: expected an error at {key}, got {other:?}"),
+        }
+    }
+
+    /// Asserts that the YAML / schema layer rejects `yaml` with a message
+    /// containing `needle`.
+    #[track_caller]
+    fn rejects_yaml(yaml: &str, needle: &str) {
+        match Config::from_yaml_str(yaml) {
+            Err(ConfigError::Yaml(message)) => {
+                assert!(message.contains(needle), "{yaml:?}: {message}");
+                assert!(message.contains("line"), "location missing: {message}");
+            }
+            other => panic!("{yaml:?}: expected a YAML error, got {other:?}"),
+        }
+    }
+
+    fn nz(n: u32) -> NonZeroU32 {
+        NonZeroU32::new(n).unwrap()
+    }
+
+    #[test]
+    fn example_file_parses() {
+        let config = parse(include_str!("../config.example.yaml"));
+        assert_eq!(config.listen, DEFAULT_LISTEN);
+        assert_eq!(
+            config.upstream,
+            Upstream {
+                host: "127.0.0.1".into(),
+                port: 3000
+            }
+        );
+        assert_eq!(config.admin_listen, Some("127.0.0.1:9090".parse().unwrap()));
+        assert_eq!(config.trusted_proxies, default_trusted_proxies());
+        assert_eq!(
+            config.secret_file,
+            Some(PathBuf::from("/etc/powgate/secret"))
+        );
+        assert_eq!(config.mode, Mode::Auto);
+        // The example shows every default.
+        assert_eq!(config.cookie, CookieConfig::default());
+        assert_eq!(config.challenge, ChallengeConfig::default());
+        assert_eq!(config.limits, LimitsConfig::default());
+        assert_eq!(config.adaptive, AdaptiveConfig::default());
+        assert_eq!(config.timeouts, TimeoutsConfig::default());
+        assert!(config.allowlist.is_empty());
+        let search_engine = AdaptiveConfig {
+            levels: vec![Level {
+                bits: 16,
+                rps: Some(30.0),
+                not_found_per_sec: None,
+            }],
+            ..AdaptiveConfig::default()
+        };
+        assert_eq!(
+            config.routes,
+            vec![
+                Route {
+                    prefix: "/api/".into(),
+                    action: RouteAction::RateLimit {
+                        per_ip_rps: nz(20),
+                        burst: nz(40)
+                    }
+                },
+                Route {
+                    prefix: "/webhooks/".into(),
+                    action: RouteAction::Pass
+                },
+                Route {
+                    prefix: "/search".into(),
+                    action: RouteAction::Challenge {
+                        adaptive: Some(search_engine)
+                    }
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn minimal_document_uses_defaults() {
+        let config = parse(UPSTREAM);
+        assert_eq!(config.listen, DEFAULT_LISTEN);
+        assert_eq!(config.admin_listen, None);
+        assert_eq!(config.trusted_proxies, default_trusted_proxies());
+        assert_eq!(config.secret_file, None);
+        assert_eq!(config.mode, Mode::Auto);
+        assert_eq!(config.cookie, CookieConfig::default());
+        assert_eq!(config.challenge, ChallengeConfig::default());
+        assert_eq!(config.limits, LimitsConfig::default());
+        assert_eq!(config.adaptive, AdaptiveConfig::default());
+        assert!(config.routes.is_empty());
+        assert!(config.allowlist.is_empty());
+        assert_eq!(config.timeouts, TimeoutsConfig::default());
+        // Empty blocks are the same as absent ones.
+        let empty_blocks =
+            with("cookie: {}\nchallenge: {}\nlimits: {}\nadaptive: {}\ntimeouts: {}\n");
+        assert_eq!(parse(&empty_blocks), config);
+    }
+
+    #[test]
+    fn upstream_is_required_and_the_top_level_is_a_mapping() {
+        rejects("", "upstream");
+        rejects("# only a comment\n", "upstream");
+        rejects("listen: 127.0.0.1:8080\n", "upstream");
+        rejects("upstream: ~\n", "upstream");
+        rejects_yaml("- upstream\n", "mapping");
+        rejects_yaml("just a string\n", "mapping");
+        rejects_yaml(&format!("{UPSTREAM}---\n{UPSTREAM}"), "multiple");
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected_at_every_level() {
+        let route_engine = "{levels: [{bits: 16, rps: 1}]";
+        for extra in [
+            "nope: 1".to_owned(),
+            "cookie: {nmae: x}".to_owned(),
+            "challenge: {tll: 5m}".to_owned(),
+            "limits: {per_token: 5}".to_owned(),
+            "adaptive: {windw: 10s}".to_owned(),
+            "adaptive: {levels: [{bits: 16, rsp: 5}]}".to_owned(),
+            "routes: [{prefix: /a, action: pass, extra: 1}]".to_owned(),
+            format!(
+                "routes: [{{prefix: /a, action: challenge, adaptive: {route_engine}, x: 1}}}}]"
+            ),
+            "routes: [{prefix: /a, action: challenge, adaptive: {levels: [{bits: 16, x: 1}]}}]"
+                .to_owned(),
+            "timeouts: {idl: 5m}".to_owned(),
+        ] {
+            rejects_yaml(&with(&extra), "unknown field");
+        }
+    }
+
+    #[test]
+    fn duplicate_keys_are_rejected() {
+        rejects_yaml(&format!("{UPSTREAM}{UPSTREAM}"), "duplicate");
+        rejects_yaml(&with("cookie:\n  ttl: 30m\n  ttl: 40m\n"), "duplicate");
+        rejects_yaml(
+            &with("routes: [{prefix: /a, prefix: /b, action: pass}]"),
+            "duplicate",
+        );
+        rejects_yaml(
+            &with("adaptive: {levels: [{bits: 16, rps: 1, rps: 2}]}"),
+            "duplicate",
+        );
+    }
+
+    #[test]
+    fn merge_keys_and_application_tags_are_rejected() {
+        rejects_yaml(&with("cookie:\n  <<: {ttl: 30m}\n"), "merge");
+        rejects_yaml(&with("mode: !secret auto\n"), "tag");
+        // Standard tags, anchors and aliases are plain YAML 1.2.
+        assert_eq!(parse(&with("mode: !!str always\n")).mode, Mode::Always);
+        let timeouts = parse(&with("timeouts: {upstream: &t 30s, idle: *t}\n")).timeouts;
+        assert_eq!(timeouts.idle, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn null_is_only_accepted_where_documented() {
+        for extra in ["admin_listen: ~", "admin_listen: null", "admin_listen:"] {
+            assert_eq!(parse(&with(extra)).admin_listen, None, "{extra}");
+        }
+        assert_eq!(parse(&with("secret_file: ~")).secret_file, None);
+        assert_eq!(
+            parse(&with("limits: {per_block_rps: ~}")).limits.per_block,
+            None
+        );
+        for (extra, key) in [
+            ("listen: ~", "listen"),
+            ("trusted_proxies: ~", "trusted_proxies"),
+            ("mode:", "mode"),
+            ("cookie:", "cookie"),
+            ("challenge: ~", "challenge"),
+            ("limits: ~", "limits"),
+            ("adaptive: ~", "adaptive"),
+            ("routes:", "routes"),
+            ("allowlist: ~", "allowlist"),
+            ("timeouts: ~", "timeouts"),
+            ("cookie: {name: ~}", "cookie.name"),
+            ("cookie: {ttl: ~}", "cookie.ttl"),
+            ("cookie: {ipv4_prefix: ~}", "cookie.ipv4_prefix"),
+            ("challenge: {ttl: ~}", "challenge.ttl"),
+            ("limits: {per_token_rps: ~}", "limits.per_token_rps"),
+            ("limits: {max_keys: ~}", "limits.max_keys"),
+            ("adaptive: {hysteresis: ~}", "adaptive.hysteresis"),
+            ("adaptive: {levels: ~}", "adaptive.levels"),
+            (
+                "adaptive: {levels: [{bits: 16, rps: ~}]}",
+                "adaptive.levels[0].rps",
+            ),
+            (
+                "adaptive: {levels: [{bits: 16, rps: 1, not_found_per_sec: ~}]}",
+                "adaptive.levels[0].not_found_per_sec",
+            ),
+            (
+                "routes: [{prefix: /a, action: pass, per_ip_rps: ~}]",
+                "routes[0].per_ip_rps",
+            ),
+            (
+                "routes: [{prefix: /a, action: challenge, adaptive: ~}]",
+                "routes[0].adaptive",
+            ),
+            ("routes: [{prefix: ~, action: pass}]", "routes[0].prefix"),
+            ("timeouts: {idle: ~}", "timeouts.idle"),
+        ] {
+            rejects(&with(extra), key);
+        }
+    }
+
+    #[test]
+    fn duration_grammar() {
+        for (text, expected) in [
+            ("1ms", Duration::from_millis(1)),
+            ("1500ms", Duration::from_millis(1500)),
+            ("90s", Duration::from_secs(90)),
+            ("30m", Duration::from_secs(1800)),
+            ("1h", Duration::from_secs(3600)),
+            ("7d", Duration::from_secs(7 * 86_400)),
+            ("0s", Duration::ZERO),
+            ("007s", Duration::from_secs(7)),
+            ("999999999d", Duration::from_secs(999_999_999 * 86_400)),
+        ] {
+            assert_eq!(parse_duration(text), Ok(expected), "{text}");
+        }
+        for text in [
+            "",
+            "s",
+            "5",
+            "1h30m",
+            "1.5s",
+            "-1s",
+            "+1s",
+            " 5s",
+            "5s ",
+            "5 s",
+            "5S",
+            "5sec",
+            "5mss",
+            "1234567890s",
+            "\u{663}s",
+            "5\u{2009}s",
+            "0x10s",
+            "1e3s",
+        ] {
+            assert!(parse_duration(text).is_err(), "{text:?}");
+        }
+        // A bare YAML number is rejected: a unit is always required.
+        rejects(&with("cookie: {ttl: 1800}"), "cookie.ttl");
+        rejects(&with("timeouts: {idle: 300}"), "timeouts.idle");
+    }
+
+    #[test]
+    fn whole_second_keys_reject_fractions() {
+        rejects(&with("cookie: {ttl: 1800500ms}"), "cookie.ttl");
+        rejects(&with("challenge: {ttl: 30001ms}"), "challenge.ttl");
+        rejects(&with("adaptive: {window: 1500ms}"), "adaptive.window");
+        rejects(&with("adaptive: {cooldown: 2500ms}"), "adaptive.cooldown");
+        let routed = "routes: [{prefix: /a, action: challenge, adaptive: \
+                      {window: 1500ms, levels: [{bits: 16, rps: 1}]}}]";
+        rejects(&with(routed), "routes[0].adaptive.window");
+        // A whole number of seconds written in milliseconds is fine.
+        assert_eq!(
+            parse(&with("cookie: {ttl: 1800000ms}")).cookie.ttl,
+            Duration::from_secs(1800)
+        );
+        // Timeouts are not whole-second keys.
+        assert_eq!(
+            parse(&with("timeouts: {header_read: 1500ms}"))
+                .timeouts
+                .header_read,
+            Duration::from_millis(1500)
+        );
+    }
+
+    #[test]
+    fn ranges_reject_values_just_outside() {
+        for (extra, key) in [
+            ("cookie: {ttl: 59s}\nchallenge: {ttl: 30s}", "cookie.ttl"),
+            ("cookie: {ttl: 604801s}", "cookie.ttl"),
+            ("challenge: {ttl: 29s}", "challenge.ttl"),
+            (
+                "challenge: {ttl: 3601s}\ncookie: {ttl: 2h}",
+                "challenge.ttl",
+            ),
+            ("cookie: {ipv4_prefix: 7}", "cookie.ipv4_prefix"),
+            ("cookie: {ipv4_prefix: 33}", "cookie.ipv4_prefix"),
+            ("cookie: {ipv4_prefix: -24}", "cookie.ipv4_prefix"),
+            ("cookie: {ipv6_prefix: 15}", "cookie.ipv6_prefix"),
+            ("cookie: {ipv6_prefix: 129}", "cookie.ipv6_prefix"),
+            ("limits: {per_token_rps: 0}", "limits.per_token_rps"),
+            ("limits: {per_token_rps: 1000001}", "limits.per_token_rps"),
+            ("limits: {per_token_burst: 0}", "limits.per_token_burst"),
+            (
+                "limits: {per_token_burst: 1000001}",
+                "limits.per_token_burst",
+            ),
+            ("limits: {per_block_rps: 0}", "limits.per_block_rps"),
+            ("limits: {per_block_rps: 1000001}", "limits.per_block_rps"),
+            ("limits: {per_block_burst: 0}", "limits.per_block_burst"),
+            (
+                "limits: {per_block_burst: 1000001}",
+                "limits.per_block_burst",
+            ),
+            (
+                "limits: {verify_per_ip_per_min: 0}",
+                "limits.verify_per_ip_per_min",
+            ),
+            (
+                "limits: {verify_per_ip_per_min: 1000001}",
+                "limits.verify_per_ip_per_min",
+            ),
+            ("limits: {max_keys: 0}", "limits.max_keys"),
+            ("limits: {max_keys: 10000001}", "limits.max_keys"),
+            ("limits: {max_keys: -1}", "limits.max_keys"),
+            ("adaptive: {window: 0s}", "adaptive.window"),
+            ("adaptive: {window: 301s}", "adaptive.window"),
+            ("adaptive: {cooldown: 0s}", "adaptive.cooldown"),
+            ("adaptive: {cooldown: 86401s}", "adaptive.cooldown"),
+            ("adaptive: {hysteresis: 0}", "adaptive.hysteresis"),
+            ("adaptive: {hysteresis: -0.5}", "adaptive.hysteresis"),
+            ("adaptive: {hysteresis: 1.01}", "adaptive.hysteresis"),
+            ("adaptive: {hysteresis: .nan}", "adaptive.hysteresis"),
+            ("adaptive: {hysteresis: .inf}", "adaptive.hysteresis"),
+            ("adaptive: {max_bits: 7}", "adaptive.max_bits"),
+            ("adaptive: {max_bits: 33}", "adaptive.max_bits"),
+            ("timeouts: {header_read: 999ms}", "timeouts.header_read"),
+            ("timeouts: {header_read: 301s}", "timeouts.header_read"),
+            ("timeouts: {upstream: 0s}", "timeouts.upstream"),
+            ("timeouts: {upstream: 3601s}", "timeouts.upstream"),
+            ("timeouts: {idle: 999ms}", "timeouts.idle"),
+            ("timeouts: {idle: 61m}", "timeouts.idle"),
+        ] {
+            rejects(&with(extra), key);
+        }
+    }
+
+    #[test]
+    fn ranges_accept_their_bounds() {
+        let c = parse(&with(
+            "cookie: {ttl: 1m, ipv4_prefix: 8, ipv6_prefix: 16}\nchallenge: {ttl: 30s}",
+        ));
+        assert_eq!(
+            (c.cookie.ttl, c.challenge.ttl),
+            (Duration::from_secs(60), Duration::from_secs(30))
+        );
+        assert_eq!((c.cookie.ipv4_prefix, c.cookie.ipv6_prefix), (8, 16));
+        let c = parse(&with(
+            "cookie: {ttl: 7d, ipv4_prefix: 32, ipv6_prefix: 128}\nchallenge: {ttl: 1h}",
+        ));
+        assert_eq!(c.cookie.ttl, Duration::from_secs(7 * 86_400));
+        assert_eq!(c.challenge.ttl, Duration::from_secs(3600));
+        assert_eq!((c.cookie.ipv4_prefix, c.cookie.ipv6_prefix), (32, 128));
+
+        let l = parse(&with(
+            "limits: {per_token_rps: 1, per_token_burst: 1000000, per_block_rps: 1, \
+             per_block_burst: 1000000, verify_per_ip_per_min: 1000000, max_keys: 10000000}",
+        ))
+        .limits;
+        assert_eq!(
+            (l.per_token_rps.get(), l.per_token_burst.get()),
+            (1, 1_000_000)
+        );
+        assert_eq!(
+            l.per_block,
+            Some(BlockLimit {
+                rps: nz(1),
+                burst: nz(1_000_000)
+            })
+        );
+        assert_eq!(l.verify_per_ip_per_min.get(), 1_000_000);
+        assert_eq!(l.max_keys.get(), 10_000_000);
+        assert_eq!(
+            parse(&with("limits: {max_keys: 1}")).limits.max_keys.get(),
+            1
+        );
+
+        let a = parse(&with(
+            "adaptive: {window: 1s, cooldown: 24h, hysteresis: 1, max_bits: 32}",
+        ))
+        .adaptive;
+        assert_eq!(
+            (a.window, a.cooldown),
+            (Duration::from_secs(1), Duration::from_secs(86_400))
+        );
+        assert_eq!((a.hysteresis, a.max_bits), (1.0, 32));
+        let a = parse(&with(
+            "adaptive: {window: 300s, cooldown: 1s, hysteresis: 0.0001, max_bits: 8, \
+             levels: [{bits: 8, rps: 1}]}",
+        ))
+        .adaptive;
+        assert_eq!(
+            (a.window, a.cooldown),
+            (Duration::from_secs(300), Duration::from_secs(1))
+        );
+        assert_eq!((a.hysteresis, a.max_bits), (0.0001, 8));
+
+        let t = parse(&with("timeouts: {header_read: 1s, upstream: 1h, idle: 1h}")).timeouts;
+        assert_eq!(
+            (t.header_read, t.upstream, t.idle),
+            (
+                Duration::from_secs(1),
+                Duration::from_secs(3600),
+                Duration::from_secs(3600)
+            )
+        );
+        let t = parse(&with("timeouts: {header_read: 5m, upstream: 1s, idle: 1s}")).timeouts;
+        assert_eq!(
+            (t.header_read, t.upstream, t.idle),
+            (
+                Duration::from_secs(300),
+                Duration::from_secs(1),
+                Duration::from_secs(1)
+            )
+        );
+    }
+
+    #[test]
+    fn integers_and_numbers_follow_their_yaml_types() {
+        rejects_yaml(&with("limits: {per_token_rps: 5.5}"), "invalid");
+        rejects_yaml(&with("limits: {per_token_rps: \"50\"}"), "invalid");
+        rejects_yaml(&with("cookie: {ipv4_prefix: true}"), "invalid");
+        rejects_yaml(&with("limits: {max_keys: 99999999999999999999}"), "invalid");
+        rejects_yaml(&with("adaptive: {hysteresis: \"0.5\"}"), "invalid");
+        // A number may be written as an integer.
+        assert_eq!(
+            parse(&with("adaptive: {hysteresis: 1}"))
+                .adaptive
+                .hysteresis,
+            1.0
+        );
+        // serde-saphyr also reads YAML 1.1 digit separators and hex integers.
+        let l = parse(&with(
+            "limits: {per_token_rps: 1_000, per_token_burst: 0x10}",
+        ))
+        .limits;
+        assert_eq!((l.per_token_rps.get(), l.per_token_burst.get()), (1000, 16));
+    }
+
+    #[test]
+    fn socket_addresses() {
+        assert_eq!(
+            parse(&with("listen: \"[::1]:8080\"")).listen,
+            "[::1]:8080".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(parse(&with("listen: 0.0.0.0:0")).listen.port(), 0);
+        for listen in [
+            "localhost:8080",
+            "127.0.0.1",
+            "\"::1:8080\"",
+            "8080",
+            "127.0.0.1:65536",
+            "\" 127.0.0.1:8080\"",
+            "127.0.0.1:8080/",
+            "http://127.0.0.1:8080",
+        ] {
+            rejects(&with(&format!("listen: {listen}")), "listen");
+        }
+    }
+
+    #[test]
+    fn upstream_urls() {
+        let host_253 = "a".repeat(253);
+        let url_253 = format!("http://{host_253}");
+        for (url, host, port) in [
+            ("http://127.0.0.1:3000", "127.0.0.1", 3000),
+            ("http://127.0.0.1:3000/", "127.0.0.1", 3000),
+            ("HTTP://App.Internal", "app.internal", 80),
+            ("Http://app-1.internal./", "app-1.internal.", 80),
+            ("http://[::1]:3000", "::1", 3000),
+            ("http://[2001:DB8::1]/", "2001:db8::1", 80),
+            ("http://localhost:65535", "localhost", 65535),
+            ("http://a:1", "a", 1),
+            (url_253.as_str(), host_253.as_str(), 80),
+        ] {
+            let upstream = upstream(url).unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert_eq!(
+                (upstream.host.as_str(), upstream.port),
+                (host, port),
+                "{url}"
+            );
+        }
+        let host_254 = format!("http://{}", "a".repeat(254));
+        for url in [
+            "https://127.0.0.1",
+            "HTTPS://127.0.0.1:443/",
+            "ftp://127.0.0.1",
+            "127.0.0.1:3000",
+            "//127.0.0.1",
+            "http:/127.0.0.1",
+            "http://",
+            "http:///",
+            "http://user@host",
+            "http://user:pass@host:80",
+            "http://host/path",
+            "http://host//",
+            "http://host?x=1",
+            "http://host/?x=1",
+            "http://host#frag",
+            "http://host:0",
+            "http://host:65536",
+            "http://host:",
+            "http://host:+80",
+            "http://host:080",
+            "http://host:8a",
+            "http://host:80:80",
+            "http://[::1",
+            "http://[fe80::1%25eth0]",
+            "http://[::1]x",
+            "http://[::1]:",
+            "http://[1.2.3.4]",
+            "http://exa_mple.com",
+            "http://ho st",
+            "http://h\u{e4}st",
+            "http://::1:80",
+            " http://host",
+            host_254.as_str(),
+        ] {
+            assert!(upstream(url).is_err(), "{url:?}");
+        }
+        rejects("upstream: https://127.0.0.1\n", "upstream");
+        rejects("upstream: http://host/path\n", "upstream");
+    }
+
+    #[test]
+    fn admin_listen_must_be_loopback_and_differ_from_listen() {
+        assert_eq!(
+            parse(&with("admin_listen: 127.0.0.2:9090")).admin_listen,
+            Some("127.0.0.2:9090".parse().unwrap())
+        );
+        assert!(
+            parse(&with("admin_listen: \"[::1]:9090\""))
+                .admin_listen
+                .is_some()
+        );
+        for admin in [
+            "0.0.0.0:9090",
+            "10.0.0.1:9090",
+            "\"[::]:9090\"",
+            "\"[::ffff:127.0.0.1]:9090\"",
+            "localhost:9090",
+        ] {
+            rejects(&with(&format!("admin_listen: {admin}")), "admin_listen");
+        }
+        rejects(
+            &with("listen: 127.0.0.1:8080\nadmin_listen: 127.0.0.1:8080"),
+            "admin_listen",
+        );
+        // Both on ephemeral ports (tests) is allowed; different ports are fine.
+        parse(&with("listen: 127.0.0.1:0\nadmin_listen: 127.0.0.1:0"));
+        parse(&with(
+            "listen: 127.0.0.1:8080\nadmin_listen: 127.0.0.1:8081",
+        ));
+    }
+
+    #[test]
+    fn network_entries() {
+        for (text, expected) in [
+            ("10.0.0.0/8", "10.0.0.0/8"),
+            ("10.1.2.3", "10.1.2.3/32"),
+            ("0.0.0.0/0", "0.0.0.0/0"),
+            ("::1", "::1/128"),
+            ("2001:db8::/32", "2001:db8::/32"),
+            ("::/0", "::/0"),
+            ("::/80", "::/80"),
+            ("::198.51.100.0/120", "::c633:6400/120"),
+        ] {
+            assert_eq!(
+                parse_net(text).map(|n| n.to_string()),
+                Ok(expected.to_owned()),
+                "{text}"
+            );
+        }
+        for text in [
+            "",
+            "10.0.0.1/8",
+            "2001:db8::1/32",
+            " 10.0.0.0/8",
+            "10.0.0.0/8 ",
+            "10.0.0.0 /8",
+            "10.0.0.0/33",
+            "::/129",
+            "10.0.0.0/",
+            "/8",
+            "10.0.0.0/08",
+            "10.0.0.0/+8",
+            "10.0.0.0/-1",
+            "10.0.0.0/8/8",
+            "010.0.0.0/8",
+            "10.0.0",
+            "::ffff:10.0.0.0/104",
+            "::ffff:0:0/96",
+            "::ffff:1.2.3.4",
+            "fe80::1%eth0",
+            "[::1]",
+            "[::1]/128",
+            "example.com",
+        ] {
+            assert!(parse_net(text).is_err(), "{text:?}");
+        }
+        rejects(&with("trusted_proxies: [10.0.0.1/8]"), "trusted_proxies[0]");
+        rejects(&with("allowlist: [10.0.0.0/8, nope]"), "allowlist[1]");
+        assert!(
+            parse(&with("trusted_proxies: []"))
+                .trusted_proxies
+                .is_empty()
+        );
+        let allowlist = parse(&with("allowlist: [192.0.2.0/24, \"2001:db8::/48\"]")).allowlist;
+        assert_eq!(allowlist.len(), 2);
+    }
+
+    /// `count` distinct IPv4 /32 entries as a YAML flow list.
+    fn ip_list(count: usize) -> String {
+        let entries: Vec<String> = (0..count)
+            .map(|i| format!("10.{}.{}.1", i / 256, i % 256))
+            .collect();
+        format!("[{}]", entries.join(", "))
+    }
+
+    #[test]
+    fn list_lengths_are_limited() {
+        assert_eq!(
+            parse(&with(&format!("trusted_proxies: {}", ip_list(1024))))
+                .trusted_proxies
+                .len(),
+            1024
+        );
+        rejects(
+            &with(&format!("trusted_proxies: {}", ip_list(1025))),
+            "trusted_proxies",
+        );
+        assert_eq!(
+            parse(&with(&format!("allowlist: {}", ip_list(10_000))))
+                .allowlist
+                .len(),
+            10_000
+        );
+        rejects(
+            &with(&format!("allowlist: {}", ip_list(10_001))),
+            "allowlist",
+        );
+        let routes = |n: usize| {
+            let entries: Vec<String> = (0..n)
+                .map(|i| format!("{{prefix: /r{i:03}/, action: pass}}"))
+                .collect();
+            format!("routes: [{}]", entries.join(", "))
+        };
+        assert_eq!(parse(&with(&routes(256))).routes.len(), 256);
+        rejects(&with(&routes(257)), "routes");
+    }
+
+    #[test]
+    fn mode_values() {
+        for (text, mode) in [
+            ("off", Mode::Off),
+            ("auto", Mode::Auto),
+            ("always", Mode::Always),
+        ] {
+            assert_eq!(parse(&with(&format!("mode: {text}"))).mode, mode);
+        }
+        for text in ["Off", "AUTO", "on", "false", "\"auto \"", "\"\"", "1"] {
+            rejects(&with(&format!("mode: {text}")), "mode");
+        }
+    }
+
+    #[test]
+    fn cookie_names() {
+        let name_64 = "n".repeat(64);
+        for name in ["__Host-powgate", "a", "x!#$%&*+-.^_`|~9", name_64.as_str()] {
+            assert_eq!(
+                parse(&with(&format!("cookie: {{name: \"{name}\"}}")))
+                    .cookie
+                    .name,
+                name
+            );
+        }
+        assert_eq!(parse(&with("cookie: {name: 'it''s'}")).cookie.name, "it's");
+        let name_65 = "n".repeat(65);
+        for name in [
+            "",
+            name_65.as_str(),
+            "a b",
+            "a=b",
+            "a;b",
+            "a,b",
+            "a/b",
+            "a\\\"b",
+            "\u{e4}",
+            "a\\tb",
+        ] {
+            rejects(
+                &with(&format!("cookie: {{name: \"{name}\"}}")),
+                "cookie.name",
+            );
+        }
+    }
+
+    #[test]
+    fn cookie_ttl_must_exceed_challenge_ttl() {
+        rejects(&with("cookie: {ttl: 5m}"), "cookie.ttl");
+        rejects(&with("challenge: {ttl: 40m}"), "cookie.ttl");
+        parse(&with("cookie: {ttl: 301s}"));
+        parse(&with("cookie: {ttl: 2h}\nchallenge: {ttl: 1h}"));
+    }
+
+    #[test]
+    fn per_block_cap_null_rules() {
+        let block = |extra: &str| parse(&with(extra)).limits.per_block;
+        assert_eq!(block("limits: {per_block_rps: ~}"), None);
+        assert_eq!(
+            block("limits: {per_block_rps: null, per_block_burst: ~}"),
+            None
+        );
+        assert_eq!(
+            block("limits: {per_block_rps: 10}"),
+            Some(BlockLimit {
+                rps: nz(10),
+                burst: nz(600)
+            })
+        );
+        assert_eq!(
+            block("limits: {per_block_burst: 7}"),
+            Some(BlockLimit {
+                rps: nz(300),
+                burst: nz(7)
+            })
+        );
+        rejects(
+            &with("limits: {per_block_rps: ~, per_block_burst: 5}"),
+            "limits.per_block_burst",
+        );
+        rejects(
+            &with("limits: {per_block_burst: ~}"),
+            "limits.per_block_burst",
+        );
+        rejects(
+            &with("limits: {per_block_rps: 10, per_block_burst: ~}"),
+            "limits.per_block_burst",
+        );
+    }
+
+    #[test]
+    fn adaptive_levels() {
+        let levels = |list: &str| format!("adaptive: {{levels: {list}}}");
+        rejects(&with(&levels("[]")), "adaptive.levels");
+        let nine: Vec<String> = (8..17).map(|b| format!("{{bits: {b}, rps: 1}}")).collect();
+        rejects(
+            &with(&levels(&format!("[{}]", nine.join(", ")))),
+            "adaptive.levels",
+        );
+        let eight = &nine[..8];
+        assert_eq!(
+            parse(&with(&levels(&format!("[{}]", eight.join(", ")))))
+                .adaptive
+                .levels
+                .len(),
+            8
+        );
+        for (list, key) in [
+            (
+                "[{bits: 16, rps: 1}, {bits: 16, rps: 2}]",
+                "adaptive.levels[1].bits",
+            ),
+            (
+                "[{bits: 16, rps: 1}, {bits: 12, rps: 2}]",
+                "adaptive.levels[1].bits",
+            ),
+            ("[{rps: 1}]", "adaptive.levels[0].bits"),
+            ("[{bits: 7, rps: 1}]", "adaptive.levels[0].bits"),
+            ("[{bits: 23, rps: 1}]", "adaptive.levels[0].bits"),
+            ("[{bits: 300, rps: 1}]", "adaptive.levels[0].bits"),
+            ("[{bits: 16}]", "adaptive.levels[0]"),
+            ("[{bits: 16, rps: 0}]", "adaptive.levels[0].rps"),
+            ("[{bits: 16, rps: -1}]", "adaptive.levels[0].rps"),
+            ("[{bits: 16, rps: .inf}]", "adaptive.levels[0].rps"),
+            ("[{bits: 16, rps: .nan}]", "adaptive.levels[0].rps"),
+            (
+                "[{bits: 16, not_found_per_sec: 0}]",
+                "adaptive.levels[0].not_found_per_sec",
+            ),
+            (
+                "[{bits: 16, not_found_per_sec: -.inf}]",
+                "adaptive.levels[0].not_found_per_sec",
+            ),
+        ] {
+            rejects(&with(&levels(list)), key);
+        }
+        let only_404s = parse(&with(&levels("[{bits: 16, not_found_per_sec: 0.5}]")));
+        assert_eq!(
+            only_404s.adaptive.levels,
+            vec![Level {
+                bits: 16,
+                rps: None,
+                not_found_per_sec: Some(0.5)
+            }]
+        );
+        // Level bits are bounded by the configured max_bits, including the
+        // default levels when only max_bits is set.
+        rejects(
+            &with("adaptive: {max_bits: 18, levels: [{bits: 16, rps: 1}, {bits: 19, rps: 2}]}"),
+            "adaptive.levels[1].bits",
+        );
+        rejects(&with("adaptive: {max_bits: 19}"), "adaptive.max_bits");
+        assert_eq!(
+            parse(&with("adaptive: {max_bits: 20}")).adaptive.max_bits,
+            20
+        );
+    }
+
+    #[test]
+    fn route_prefixes() {
+        let route = |prefix: &str| format!("routes: [{{prefix: \"{prefix}\", action: pass}}]");
+        let long_1024 = format!("/{}", "a".repeat(1023));
+        let long_1025 = format!("/{}", "a".repeat(1024));
+        for prefix in [
+            "/",
+            "/api/",
+            "/.powgatex",
+            "/.powgat",
+            "/a;b",
+            "/%2e",
+            long_1024.as_str(),
+        ] {
+            assert_eq!(parse(&with(&route(prefix))).routes[0].prefix, prefix);
+        }
+        for prefix in [
+            "",
+            "api",
+            "/a b",
+            "/a?b",
+            "/a#b",
+            "/\u{e4}",
+            "/a\\tb",
+            "/.powgate",
+            "/.powgate/",
+            "/.powgate/verify",
+            long_1025.as_str(),
+        ] {
+            rejects(&with(&route(prefix)), "routes[0].prefix");
+        }
+        rejects(&with("routes: [{action: pass}]"), "routes[0].prefix");
+        // A route that starts with an earlier route's prefix could never match.
+        for list in [
+            "[{prefix: /api, action: pass}, {prefix: /api/v1, action: pass}]",
+            "[{prefix: /api, action: pass}, {prefix: /api, action: challenge}]",
+            "[{prefix: /, action: pass}, {prefix: /x, action: pass}]",
+        ] {
+            rejects(&with(&format!("routes: {list}")), "routes[1].prefix");
+        }
+        let specific_first = parse(&with(
+            "routes: [{prefix: /api/v1, action: pass}, {prefix: /api, action: pass}]",
+        ));
+        assert_eq!(specific_first.routes.len(), 2);
+    }
+
+    #[test]
+    fn route_actions_and_their_settings() {
+        let route = |body: &str| with(&format!("routes: [{{prefix: /a, {body}}}]"));
+        rejects(&with("routes: [{prefix: /a}]"), "routes[0].action");
+        for action in ["Pass", "block", "\"\"", "\"challenge \""] {
+            rejects(&route(&format!("action: {action}")), "routes[0].action");
+        }
+        // ratelimit: per_ip_rps required, burst defaults to twice the rate.
+        rejects(&route("action: ratelimit"), "routes[0].per_ip_rps");
+        rejects(
+            &route("action: ratelimit, per_ip_rps: 0"),
+            "routes[0].per_ip_rps",
+        );
+        rejects(
+            &route("action: ratelimit, per_ip_rps: 1000001"),
+            "routes[0].per_ip_rps",
+        );
+        rejects(
+            &route("action: ratelimit, per_ip_rps: 5, burst: 0"),
+            "routes[0].burst",
+        );
+        rejects(
+            &route("action: ratelimit, per_ip_rps: 5, burst: 1000001"),
+            "routes[0].burst",
+        );
+        let action = |body: &str| parse(&route(body)).routes[0].action.clone();
+        assert_eq!(
+            action("action: ratelimit, per_ip_rps: 20"),
+            RouteAction::RateLimit {
+                per_ip_rps: nz(20),
+                burst: nz(40)
+            }
+        );
+        assert_eq!(
+            action("action: ratelimit, per_ip_rps: 5, burst: 1"),
+            RouteAction::RateLimit {
+                per_ip_rps: nz(5),
+                burst: nz(1)
+            }
+        );
+        // The default burst stays within the documented range of `burst`.
+        assert_eq!(
+            action("action: ratelimit, per_ip_rps: 600000"),
+            RouteAction::RateLimit {
+                per_ip_rps: nz(600_000),
+                burst: nz(1_000_000)
+            }
+        );
+        assert_eq!(action("action: pass"), RouteAction::Pass);
+        assert_eq!(
+            action("action: challenge"),
+            RouteAction::Challenge { adaptive: None }
+        );
+        // Settings that belong to another action.
+        let engine = "adaptive: {levels: [{bits: 16, rps: 1}]}";
+        for (body, key) in [
+            (
+                "action: pass, per_ip_rps: 5".to_owned(),
+                "routes[0].per_ip_rps",
+            ),
+            ("action: pass, burst: 5".to_owned(), "routes[0].burst"),
+            (format!("action: pass, {engine}"), "routes[0].adaptive"),
+            (
+                "action: challenge, per_ip_rps: 5".to_owned(),
+                "routes[0].per_ip_rps",
+            ),
+            ("action: challenge, burst: 5".to_owned(), "routes[0].burst"),
+            (
+                format!("action: ratelimit, per_ip_rps: 5, {engine}"),
+                "routes[0].adaptive",
+            ),
+        ] {
+            rejects(&route(&body), key);
+        }
+    }
+
+    #[test]
+    fn route_engines_inherit_the_global_block() {
+        let yaml = with(
+            "adaptive: {window: 20s, cooldown: 10m, hysteresis: 0.5, max_bits: 24}\n\
+             routes:\n\
+             - {prefix: /a, action: challenge, adaptive: {levels: [{bits: 24, rps: 5}]}}\n\
+             - {prefix: /b, action: challenge, adaptive: \
+                {window: 5s, cooldown: 1m, hysteresis: 0.9, levels: [{bits: 8, rps: 1}]}}\n",
+        );
+        let config = parse(&yaml);
+        let engine = |i: usize| match &config.routes[i].action {
+            RouteAction::Challenge {
+                adaptive: Some(engine),
+            } => engine.clone(),
+            other => panic!("{other:?}"),
+        };
+        let a = engine(0);
+        assert_eq!(
+            (a.window, a.cooldown),
+            (Duration::from_secs(20), Duration::from_secs(600))
+        );
+        assert_eq!((a.hysteresis, a.max_bits), (0.5, 24));
+        let b = engine(1);
+        assert_eq!(
+            (b.window, b.cooldown),
+            (Duration::from_secs(5), Duration::from_secs(60))
+        );
+        assert_eq!((b.hysteresis, b.max_bits), (0.9, 24));
+
+        let routed = |engine: &str| {
+            with(&format!(
+                "routes: [{{prefix: /a, action: challenge, adaptive: {engine}}}]"
+            ))
+        };
+        rejects(&routed("{}"), "routes[0].adaptive.levels");
+        rejects(
+            &routed("{max_bits: 22, levels: [{bits: 16, rps: 1}]}"),
+            "routes[0].adaptive.max_bits",
+        );
+        rejects(
+            &routed("{levels: [{bits: 23, rps: 1}]}"),
+            "routes[0].adaptive.levels[0].bits",
+        );
+        rejects(
+            &routed("{levels: [{bits: 16}]}"),
+            "routes[0].adaptive.levels[0]",
+        );
+        rejects(
+            &routed("{hysteresis: 0, levels: [{bits: 16, rps: 1}]}"),
+            "routes[0].adaptive.hysteresis",
+        );
+        rejects(
+            &routed("{cooldown: 2d, levels: [{bits: 16, rps: 1}]}"),
+            "routes[0].adaptive.cooldown",
+        );
+    }
+
+    #[test]
+    fn errors_name_the_key() {
+        let err = Config::from_yaml_str(&with(
+            "adaptive: {levels: [{bits: 16, rps: 1}, {bits: 9, rps: 2}]}",
+        ))
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(text.starts_with("adaptive.levels[1].bits: "), "{text}");
+        let err = Config::from_yaml_str(&with("cookie: {tll: 5m}")).unwrap_err();
+        assert!(err.to_string().starts_with("invalid YAML: "), "{err}");
+    }
+
+    #[test]
+    fn load_reads_utf8_files() {
+        let dir = TempDir::new("load");
+        let path = dir.file("powgate.yaml", UPSTREAM.as_bytes());
+        assert_eq!(Config::load(&path).unwrap(), parse(UPSTREAM));
+        let missing = dir.path.join("missing.yaml");
+        assert!(
+            matches!(Config::load(&missing), Err(ConfigError::Io { path, .. }) if path == missing)
+        );
+        let latin1 = dir.file("latin1.yaml", b"upstream: http://h\xe4st\n");
+        assert!(matches!(Config::load(&latin1), Err(ConfigError::Io { .. })));
+    }
+
+    // -----------------------------------------------------------------------
+    // Secret
+    // -----------------------------------------------------------------------
+
+    /// A scratch directory under the system temp dir, removed on drop.
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(name: &str) -> TempDir {
+            let path = std::env::temp_dir()
+                .join(format!("powgate-config-test-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir { path }
+        }
+
+        fn file(&self, name: &str, contents: &[u8]) -> PathBuf {
+            let path = self.path.join(name);
+            std::fs::write(&path, contents).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    const KEY_32: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn secret_from_the_environment_wins_and_is_trimmed() {
+        let env = format!(" \t{KEY_32}xyz\r\n");
+        let loaded =
+            resolve_secret(Some(OsStr::new(&env)), Some(Path::new("/nonexistent"))).unwrap();
+        assert_eq!(loaded.source, SecretSource::Env);
+        assert_eq!(loaded.secret.as_bytes(), format!("{KEY_32}xyz").as_bytes());
+    }
+
+    #[test]
+    fn short_secrets_are_errors_that_do_not_reveal_the_key() {
+        let short = "s3cr3t-value-short";
+        let err = resolve_secret(Some(OsStr::new(short)), None).unwrap_err();
+        let text = err.to_string();
+        assert!(matches!(err, ConfigError::Secret(_)), "{text}");
+        assert!(
+            text.contains("POWGATE_SECRET") && text.contains("18 bytes"),
+            "{text}"
+        );
+        assert!(!text.contains(short), "{text}");
+
+        let dir = TempDir::new("short");
+        let path = dir.file("secret", format!("  {short}\n").as_bytes());
+        let err = resolve_secret(None, Some(&path)).unwrap_err();
+        let text = err.to_string();
+        assert!(matches!(err, ConfigError::Secret(_)), "{text}");
+        assert!(text.contains("18 bytes") && !text.contains(short), "{text}");
+        // An empty file is too short as well; there is no fallback.
+        let empty = dir.file("empty", b"\n");
+        assert!(matches!(
+            resolve_secret(None, Some(&empty)),
+            Err(ConfigError::Secret(_))
+        ));
+    }
+
+    #[test]
+    fn blank_environment_value_counts_as_unset() {
+        let dir = TempDir::new("blank-env");
+        let path = dir.file("secret", format!("\n{KEY_32}\n\n").as_bytes());
+        for env in ["", " ", "\t\r\n"] {
+            let loaded = resolve_secret(Some(OsStr::new(env)), Some(&path)).unwrap();
+            assert_eq!(loaded.source, SecretSource::File(path.clone()));
+            assert_eq!(loaded.secret.as_bytes(), KEY_32.as_bytes());
+        }
+        let generated = resolve_secret(Some(OsStr::new(" ")), None).unwrap();
+        assert_eq!(generated.source, SecretSource::Generated);
+    }
+
+    #[test]
+    fn missing_secret_file_is_an_error() {
+        let path = Path::new("/nonexistent/powgate/secret");
+        match resolve_secret(None, Some(path)) {
+            Err(ConfigError::Io { path: got, .. }) => assert_eq!(got, path),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn generated_secrets_are_random() {
+        let a = resolve_secret(None, None).unwrap();
+        let b = resolve_secret(None, None).unwrap();
+        assert_eq!(a.source, SecretSource::Generated);
+        assert_eq!(a.secret.as_bytes().len(), Secret::GENERATED_LEN);
+        assert_ne!(a.secret, b.secret);
+        assert!(!format!("{a:?}").contains(&format!("{:?}", a.secret.as_bytes())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_bytes_are_used_raw() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = [0xFFu8; 40];
+        let loaded = resolve_secret(Some(OsStr::from_bytes(&raw)), None).unwrap();
+        assert_eq!(loaded.secret.as_bytes(), raw);
+    }
+
+    #[test]
+    fn keyed_hmac_matches_the_hmac_crate() {
+        for len in [32usize, 63, 64, 65, 100, 200] {
+            let key: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8).collect();
+            let secret = Secret::from_bytes(key.clone()).unwrap();
+            let mut ours = secret.hmac();
+            hmac::Mac::update(&mut ours, b"message");
+            let mut reference = <Hmac<Sha256> as KeyInit>::new_from_slice(&key).unwrap();
+            hmac::Mac::update(&mut reference, b"message");
+            assert_eq!(
+                hmac::Mac::finalize(ours).into_bytes(),
+                hmac::Mac::finalize(reference).into_bytes(),
+                "key length {len}"
+            );
+        }
+        let a = Secret::from_bytes(KEY_32.as_bytes().to_vec()).unwrap();
+        let b = Secret::from_bytes(KEY_32.as_bytes().to_vec()).unwrap();
+        let c = Secret::from_bytes(format!("{KEY_32}!").into_bytes()).unwrap();
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    proptest! {
+        #[test]
+        fn parsers_never_panic(text in "\\PC{0,64}") {
+            let _ = parse_duration(&text);
+            let _ = parse_net(&text);
+            let _ = upstream(&text);
+            let _ = Config::from_yaml_str(&text);
+        }
+
+        #[test]
+        fn yaml_with_arbitrary_values_never_panics(
+            key in prop::sample::select(vec![
+                "listen", "upstream", "admin_listen", "mode", "cookie", "routes",
+                "trusted_proxies", "limits", "adaptive", "timeouts",
+            ]),
+            value in "[ -~]{0,40}",
+        ) {
+            let _ = Config::from_yaml_str(&format!("{UPSTREAM}{key}: {value}\n"));
+        }
+
+        #[test]
+        fn durations_round_trip(n in 0u64..1_000_000_000, unit in 0usize..5) {
+            let (suffix, unit_ms) = [("ms", 1u64), ("s", 1000), ("m", 60_000), ("h", 3_600_000), ("d", 86_400_000)][unit];
+            let parsed = parse_duration(&format!("{n}{suffix}")).unwrap();
+            prop_assert_eq!(parsed.as_millis(), u128::from(n) * u128::from(unit_ms));
+        }
     }
 }
