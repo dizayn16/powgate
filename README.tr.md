@@ -7,13 +7,16 @@
 powgate, TLS'i sonlandıran ön proxy'niz (Caddy ya da Nginx) ile web uygulamanız
 arasında çalışan, kendi sunucunuzda barındırdığınız bir reverse proxy'dir. Normal
 trafikte tamamen şeffaftır: istekleri uygulamaya iletir (yalnızca API rotaları için
-koyduğunuz hız sınırları geçerlidir), çerez koymaz, JavaScript çalıştırmaz. Trafik saldırıya benzemeye başladığında "saldırı altında" modunu
+koyduğunuz hız sınırları ve [kaynak sınırları](#kaynak-sınırları) geçerlidir), çerez
+koymaz, JavaScript çalıştırmaz. Trafik saldırıya benzemeye başladığında "saldırı
+altında" modunu
 kendiliğinden açar: tarayıcılar, istekleri uygulamaya ulaşmadan önce kısa bir
 SHA-256 proof-of-work (iş kanıtı) bulmacası çözer. Trafik sakinleşince koruma yine
 kendiliğinden kapanır.
 
 - **Saldırı olana kadar görünmez.** Koruma seviyesi 0'dayken powgate, `ratelimit`
-  rotaları için tanımladığınız hız sınırları dışında sıradan bir proxy'dir.
+  rotaları için tanımladığınız hız sınırları ile bağlantı, işlenmekte olan istek ve
+  tünel sınırları dışında sıradan bir proxy'dir.
 - **Kendiliğinden devreye girer.** İstek hızı ya da uygulamanın döndürdüğü `404`
   yanıtlarının hızı bir eşiği aşınca koruma seviyesi hemen yükselir, sonra yavaşça
   (histerezisle) iner; kimsenin nöbet tutması gerekmez. İsterseniz korumayı çalışma
@@ -21,7 +24,9 @@ kendiliğinden kapanır.
 - **Durumsuz.** Challenge'lar ve çerezler HMAC ile imzalanır; veritabanı ya da
   Redis yoktur. Birden çok instance için aynı gizli anahtar (ve senkronize saatler)
   yeterlidir.
-- **Sınırlı bellek.** Tüm sayaçlar bellekte, boyutu sınırlı tablolarda tutulur.
+- **Sınırlı kaynak kullanımı.** Tüm sayaçlar bellekte, boyutu sınırlı tablolarda
+  tutulur; bağlantıların, işlenmekte olan isteklerin ve WebSocket tünellerinin sayısı
+  da sınırlıdır.
 - **Küçük ve denetlenebilir.** Kendi kodunda `unsafe` bulunmayan tek bir Rust
   binary'si ve bağımsız bir referans uygulamasından üretilen test vektörleriyle
   yazılı bir [protokol belgesi](docs/PROTOCOL.md).
@@ -61,6 +66,11 @@ ziyaretçi --HTTPS--> Caddy / Nginx --HTTP--> powgate --HTTP--> uygulama
     geçerli token yok, sayfa gezinmesi .. 503 challenge sayfası (proof-of-work)
     geçerli token yok, diğer istekler ... 429 challenge_required
 ```
+
+Hangi satır karar verirse versin, iletilecek bir istek için bağlantı, işlenmekte olan
+istek ve tünel sınırlarının altında yer olmalıdır; bu sınırlar izin listesindeki
+istemcilere ve `pass` rotalarına da uygulanır (bkz.
+[Kaynak sınırları](#kaynak-sınırları)).
 
 ### Koruma seviyeleri ve histerezis
 
@@ -171,14 +181,22 @@ sonra da geçerli kalır:
 ```sh
 (umask 077 && openssl rand -base64 48 > powgate.secret)
 
+POWGATE_SECRET="$(cat powgate.secret)" powgate --config config.yaml --check-config
 POWGATE_SECRET="$(cat powgate.secret)" powgate --config config.yaml
 ```
 
+İlk komut yalnızca kontrol eder: yapılandırmayı doğrular ve gizli anahtarı sunucunun
+yükleyeceği şekilde yükler. Sorun yoksa `config.yaml: configuration OK (secret from
+POWGATE_SECRET)` yazar ve 0 çıkış koduyla biter; sorun varsa ilk hatayı yazar ve 1
+çıkış koduyla biter. Yapılandırmayı her değiştirdiğinizde çalıştırın. İkinci komut
+powgate'i başlatır.
+
 Ortam değişkeni yerine yapılandırmadaki `secret_file` anahtarıyla bu dosyayı
 gösterebilirsiniz; systemd gibi bir servis yöneticisiyle bu daha kullanışlıdır
-(dosyayı yalnızca powgate'i çalıştıran kullanıcı okuyabilsin). İkisi de yoksa
-powgate açılışta rastgele bir anahtar üretir ve bir uyarı loglar; tokenlar o zaman
-her yeniden başlatmada geçersiz olur.
+(dosyayı yalnızca powgate'i çalıştıran kullanıcı okuyabilsin). Bu durumda dosya
+yoksa ya da okunamıyorsa `--check-config` de hata verir. İkisi de yoksa powgate
+açılışta rastgele bir anahtar üretir ve bir uyarı loglar; tokenlar o zaman her
+yeniden başlatmada geçersiz olur.
 
 Saldırı olmadan korumayı görmek için modu yönetim API'si üzerinden değiştirin:
 
@@ -200,9 +218,12 @@ olun:
 - powgate ile HTTP/1.1 konuşmalı ve WebSocket upgrade isteklerini geçirmeli;
 - **`trusted_proxies`, proxy'nin bağlandığı adresi içermeli.** powgate
   `X-Forwarded-*` başlıklarına yalnızca bu adreslerden gelirse inanır. Proxy'nin
-  adresi listede yoksa her ziyaretçi proxy'nin kendisi gibi görünür; hepsi tek bir
-  IP bloğunu, onun sınırlarını ve token bağını paylaşır. Liste gereğinden genişse
-  istemciler adreslerini taklit edebilir.
+  adresi listede yoksa her ziyaretçi proxy'nin kendisi gibi görünür ve hepsi tek bir
+  IP bloğunu paylaşır: onun hız sınırlarını, işlenmekte olan istek ve tünel
+  sınırlarını ve token bağını. Liste gereğinden genişse istemciler adreslerini
+  taklit edebilir; bir izin listesi (`allowlist`) varsa bu, korumayı tamamen aşmak
+  demektir. Tek adresleri (`/32`, `/128`) tercih edin; bir ağın tamamına ancak oradan
+  proxy'lerinizden başka hiçbir şey bağlanamıyorsa güvenin.
 
 **Caddy**
 
@@ -260,6 +281,40 @@ adreste durur; yani sahte bir başlık işe yaramaz. Uygulamanız server-sent ev
 da uzun süren başka yanıtlar kullanıyorsa `proxy_buffering off;` ekleyin ve
 `proxy_read_timeout` değerini (varsayılan 60 saniye) yükseltin.
 
+**Yalnızca HTTPS ile çalışan sitelerde** çereze `__Host-` önekiyle başlayan bir ad
+verin, örneğin `cookie: { name: "__Host-powgate" }`. Tarayıcılar bu önekli bir çerezi
+yalnızca `Secure` ise, yalnızca o host için (host-only) ve `Path=/` ile konmuşsa kabul
+eder; böylece alan adınızın başka bir alt alan adı bu adla çerez yerleştiremez
+(cookie tossing). Önek olmadan kardeş bir alt alan adı, bütün alan adı için `powgate`
+adlı çerezler koyabilir. powgate bir istekte en fazla 8 token çerezine bakar; bu
+yüzden yerleştirilmiş 8 ya da daha fazla çerez gerçek tokenı gizler ve ziyaretçi
+tekrar tekrar challenge görür. Öneki yalnızca her istek powgate'e HTTPS üzerinden
+geliyorsa (güvenilen bir proxy'den `X-Forwarded-Proto: https` ile) kullanın: düz
+HTTP'de powgate çerezi `Secure` olmadan koyar, tarayıcı onu reddeder ve challenge
+tekrarlanır.
+
+### Uygulamaya ne ulaşır
+
+powgate isteğin yöntemini (method), hedefini ve gövdesini değiştirmeden iletir (yollar
+hiçbir zaman yeniden yazılmaz), upstream ile HTTP/1.1 konuşur ve yanıtları
+bekletmeden (buffering olmadan) aktarır. Şu başlıkları değiştirir:
+
+- `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host` ve `X-Real-IP`
+  (belirlediği istemci adresi) başlıklarını kendisi ayarlar. İstemcinin gönderdiği
+  değerleri yalnızca güvenilen bir proxy'den gelirse dikkate alır.
+- `Expect`, `X-Original-URL`, `X-Rewrite-URL` ve `Forwarded` başlıklarını her zaman
+  siler; `X-Forwarded-Port`, `X-Forwarded-Prefix`, `X-Forwarded-Server`,
+  `X-Forwarded-Ssl` ve `X-Forwarded-Scheme` başlıklarını yalnızca güvenilen bir
+  proxy'den gelirse iletir.
+- Kendi çerezini ve hop-by-hop başlıklarını (`Connection`, `Keep-Alive`,
+  `Transfer-Encoding`, `Upgrade` ve diğerleri) siler.
+
+WebSocket upgrade istekleri HTTP/1.1 üzerinden çalışır. `h2c` upgrade teklifleri
+reddedilir: istek upstream'e düz bir HTTP/1.1 isteği olarak gider, çünkü bir
+tünelden geçen HTTP/2, korumanın hiç görmediği istekler taşırdı. `OPTIONS *` ve
+`CONNECT` istekleri `400`, 64 KiB'tan büyük ya da 100'den fazla başlık satırı içeren
+istek başlıkları `431` alır.
+
 ### Docker
 
 Henüz yayımlanmış bir imaj yok; [Dockerfile](Dockerfile) ile kendiniz derleyin:
@@ -277,7 +332,7 @@ yukarıdakinden farklıdır:
 listen: "0.0.0.0:8080"              # konteynerde zorunlu
 upstream: "http://app:3000"         # uygulama konteyneri; 127.0.0.1 değil
 admin_listen: "127.0.0.1:9090"      # konteynerin kendi loopback adresi
-trusted_proxies: ["172.18.0.0/16"]  # örnek; kendi değerinizi aşağıdaki gibi bulun
+trusted_proxies: ["172.18.0.1/32"]  # yalnızca ön proxy'nin adresi; aşağıya bakın
 ```
 
 ```sh
@@ -297,12 +352,18 @@ docker run -d --name powgate --restart unless-stopped \
 - **`upstream`**, uygulamayı konteynerin içinden görüldüğü haliyle göstermeli;
   örneğin ortak ağdaki (yukarıda `mynet`) konteyner adıyla. `127.0.0.1`, powgate
   konteynerinin kendisidir.
-- **`trusted_proxies`:** Konteynerin içinden bakıldığında ön proxy `127.0.0.1`
-  adresinden bağlanmaz. Host üzerindeki bir proxy genellikle Docker ağının gateway
-  adresinden, bir proxy konteyneri ise ortak ağdaki kendi adresinden gelir.
-  `docker network inspect mynet` alt ağı (subnet) ve gateway'i gösterir; bundan
-  fazlasına güvenmeyin. Sonucu kontrol etmek için uygulamanıza gelen `X-Real-IP`
-  başlığına bakın: Bir Docker adresi değil, ziyaretçinin adresi olmalı.
+- **`trusted_proxies` yalnızca ön proxy'nin tek adresi olmalı** (bir `/32`); **asla
+  ağın `/16` gibi bütün bir alt ağı (subnet) değil.** Aksi halde o ağdaki her
+  konteyner powgate'e doğrudan bağlanıp sahte bir `X-Forwarded-For` gönderebilir; bir
+  izin listesi (`allowlist`) varsa bu, korumayı tamamen aşmak demektir. Konteynerin
+  içinden bakıldığında ön proxy `127.0.0.1` adresinden bağlanmaz: host üzerindeki bir
+  proxy genellikle Docker ağının gateway adresinden (yukarıdaki `172.18.0.1` bir
+  örnektir), bir proxy konteyneri ise ortak ağdaki kendi adresinden gelir.
+  `docker network inspect mynet` ikisini de gösterir. Bir konteynerin adresi yeniden
+  oluşturulunca değişebilir ve eski adres başka bir konteynere geçebilir; bu yüzden
+  proxy konteynerine sabit bir adres verin. Sonucu kontrol etmek için uygulamanıza
+  gelen `X-Real-IP` başlığına bakın: Bir Docker adresi değil, ziyaretçinin adresi
+  olmalı.
 - **Yönetim API'si:** `admin_listen` bir loopback adresi olmak zorunda olduğundan
   API'ye yalnızca konteynerin ağ ad alanının (network namespace) içinden ulaşılır;
   imajda da shell ya da `curl` yoktur. Aynı ağ ad alanını paylaşan yardımcı bir
@@ -326,10 +387,10 @@ dönüşmez.
 | `mode`                               | `off`, `auto` ya da `always`                                   |
 | `adaptive`                           | pencere, cooldown, histerezis, seviyeler (zorluk, eşikler)     |
 | `routes`                             | hangi yollarda ne yapılacağını                                 |
-| `limits`                             | token başına, IP bloğu başına ve doğrulama için hız sınırlarını |
-| `cookie`, `challenge`                | token ömrünü, IP bloğu boyutlarını, challenge ömrünü           |
+| `limits`                             | token başına, IP bloğu başına ve doğrulama için hız sınırlarını; bağlantı, işlenmekte olan istek ve tünel sınırlarını |
+| `cookie`, `challenge`                | çerez adını, token ömrünü, IP bloğu boyutlarını, challenge ömrünü |
 | `allowlist`                          | hiç challenge görmeyecek istemci ağlarını                      |
-| `timeouts`                           | istek başlığı, upstream yanıtı ve boşta bekleme zaman aşımlarını |
+| `timeouts`                           | istek başlığı, upstream ilerlemesi, boştaki bağlantılar, tıkanan yazmalar ve boştaki tüneller için zaman aşımlarını |
 
 Hiçbir rotayla eşleşmeyen istekler korunur. Yol önekine göre sırayla denenen
 rotalar bunu değiştirir:
@@ -337,9 +398,9 @@ rotalar bunu değiştirir:
 ```yaml
 routes:
   # Başka sunucuların ya da siteler arası form POST'larının çağırdığı yollar: challenge yok.
-  - { prefix: "/webhooks/", action: pass }
-  - { prefix: "/oauth/callback", action: pass }
-  - { prefix: "/payments/notify", action: pass }
+  - { prefix: "/webhooks/", action: pass }          # /webhooks/github, ...
+  - { prefix: "/oauth/callback/", action: pass }    # /oauth/callback/google, ...
+  - { prefix: "/payments/notify/", action: pass }   # /payments/notify/<sağlayıcı>
   # Uygulamaların ve betiklerin kullandığı API: challenge yerine IP bloğu başına sınır.
   - { prefix: "/api/", action: ratelimit, per_ip_rps: 20, burst: 40 }
   # Pahalı bir sayfa: kendi, daha hassas seviyeleri.
@@ -357,46 +418,139 @@ routes:
   assertion'ları ya da bankanın 3-D Secure dönüşü bu türden isteklerdir. Saldırı
   sırasında bunların hepsi reddedilirdi. `pass` öneklerini dar tutun ve bu
   istekleri uygulamanın doğrulamasını sağlayın (örneğin imza kontrolüyle): `pass`
-  trafiği ne hız sınırına tabidir ne de sayılır.
+  trafiği hız sınırına tabi değildir ve koruma seviyelerinde sayılmaz; yalnızca
+  [kaynak sınırları](#kaynak-sınırları) uygulanır.
 - **API'ler için `ratelimit` kullanın** (uygulamaların, betiklerin ve
   entegrasyonların çağırdığı uç noktalar). Bu istekler IP bloğu başına bir sınıra
   (`per_ip_rps`, `burst`) tabidir ve sınır aşılınca `429` alır, ama hiçbir zaman
   challenge görmez; koruma seviyesini de etkilemez.
-- Nokta segmentleri, kodlanmış eğik çizgi ya da ters eğik çizgi içeren yollar
-  (`/webhooks/../admin`) hiçbir rotayla eşleşmez ve her zaman `challenge` sayılır;
-  böylece bir `pass` öneki başka yollara ulaşmak için kullanılamaz.
+- **Önekleri `/` ile bitirin.** Bir önek, onunla başlayan her yolla eşleşir; yani
+  `/webhooks` öneki `/webhooks-admin` ile de eşleşirdi. `/` ile biten bir önek ise
+  sondaki eğik çizgi olmadan yazılan yolla eşleşmez: `/webhooks/`, `/webhooks` ya da
+  `/webhooks?id=1` ile eşleşmez; bu tür uç noktaları bir dizinin altına koyun. Bu,
+  istekleri korumanın dışına alan `pass` ve `ratelimit` rotaları için önemlidir. Bir
+  `challenge` rotası, yukarıdaki `/search` gibi, eğik çizgiyi atlayabilir: daha
+  fazla yolla eşleşmesi yalnızca daha fazla yolu korur; `/search/` ise
+  `/search?q=…` sayfasının kendisini kaçırırdı.
 - `allowlist`, hiç challenge görmeyecek istemci ağlarını alır; örneğin izleme
   sisteminiz ya da bir arama motorunun yayımladığı adres aralıkları. `ratelimit`
-  rotaları bunlara da uygulanır.
+  rotaları ve kaynak sınırları bunlara da uygulanır.
+
+**Bir yol nasıl eşleşir.** Uygulamalar, hangi yazımların aynı yolu gösterdiği
+konusunda farklı davranır; bu yüzden iki tür rota farklı eşleşir:
+
+- `ratelimit` ve `challenge` rotaları **normalleştirilmiş** yolla eşleşir: kodlanmış
+  karakterler (escape) çözülür, harfler büyük/küçük ayrımı yapılmadan karşılaştırılır,
+  `\` işareti `/` olarak okunur, yol parametreleri (`;v=1`) atılır, art arda gelen
+  eğik çizgiler birleştirilir ve nokta segmentleri çözülür. Çift kodlanmış yazımlar
+  ve Windows'un adlarda yok saydığı sondaki nokta ve boşluklar da eşleşir. Yani
+  `/API/x`, `//api/x`, `/%61pi/x`, `/x/../api/x`, `/%2561pi/x` ve `/api./x`
+  yollarının hepsi `/api/` rotasına düşer: korunan bir yolun bilinen başka yazımları
+  rotasından kaçamaz. Hâlâ kaçabilen birkaç yazım
+  [Tehdit modeli](#tehdit-modeli-ve-sınırlar) bölümünde listelenmiştir.
+- `pass` rotaları **ham** yolla birebir eşleşir: yolun ilk baytları, büyük/küçük harf
+  duyarlı olarak önekle aynı olmalıdır. Şüpheli bir yolla, yani nokta segmentleri,
+  kodlanmış eğik çizgi ya da ters eğik çizgi, çift ya da alışılmadık kodlamalar
+  içeren bir yolla (`/webhooks/../admin`, `/webhooks/%2e%2e/admin`,
+  `/webhooks/%252e%252e/admin`) hiçbir zaman eşleşmezler; böylece bir `pass` öneki
+  başka yollara ulaşmak için kullanılamaz. Böyle bir istek diğer rotalarla
+  karşılaştırılır ya da `challenge` eylemini alır. ASCII dışı karakter içeren yollar
+  (`/webhooks/caf%C3%A9`) da şüpheli sayılır ve hiçbir `pass` rotasıyla eşleşmez.
+- Her iki durumda da uygulama, istek hedefini istemcinin gönderdiği haliyle alır.
+
+### Zorluk seçimi
+
+`bits` zorluğundaki bir challenge ortalamada `2^bits` SHA-256 hash'i gerektirir;
+sayfa bunu, en fazla 4 Web Worker'da paralel çözülen 4 bulmaca olarak çözer. 4 Worker
+ile beklenen süre yaklaşık `2.08 × 2^(bits−2)` bölü tek bir Worker'ın hash hızıdır:
+bir bulmaca ortalamada `2^(bits−2)` hash ister, 4 bulmacanın en yavaşı ise bunun
+2,08 katı sürer.
+
+- **Hash hızları.** Bir masaüstü bilgisayar Worker başına saniyede yaklaşık 5 milyon
+  hash hesaplar; düşük segment telefonlar yaklaşık 10 kat yavaştır. Böyle bir
+  telefonda 20 bit yaklaşık 1 saniye, 22 bit yaklaşık 4–5 saniye sürer.
+- **Ölçümler:** 4 Worker'lı bir Apple M serisi dizüstü bilgisayarda, çok dalgalanan
+  tekil örneklerle: 16 bit yaklaşık 30 ms, 20 bit yaklaşık 0,5 s, 22 bit yaklaşık
+  0,6 s.
+- **Varsayılanlar** (16 ve 20 bit, `max_bits: 22`) telefonların rahatça
+  kullanılabilmesini sağlar. Hash maliyetine güvenmeyin: native ya da GPU tabanlı bir
+  çözücü her tarayıcıdan çok daha hızlıdır. Asıl koruma, istemcinin JavaScript
+  çalıştırmak zorunda olması ve token ile IP bloğu başına konan sınırlardır. Daha
+  yüksek bir zorluk çoğunlukla eski telefonlardaki ziyaretçilerinizi yavaşlatır.
 
 ## Yönetim ve loglar
 
 ### Yönetim API'si
 
-Yönetim API'si `admin_listen` üzerinde dinler; bu bir loopback adresi olmak
-zorundadır. Kimlik doğrulaması yoktur. `Host` başlığı bir loopback adı olmayan
-istekler reddedilir; bu da web sayfalarından gelebilecek DNS rebinding saldırılarını
-önler.
+Yönetim API'si `admin_listen` ayarlanmadıkça kapalıdır; bu adres de bir loopback
+adresi olmak zorundadır. Kimlik doğrulaması yoktur: makinedeki her süreç API'yi
+kullanabilir; aynı makinede çalışan başka bir servisteki bir sunucu taraflı istek
+sahteciliği (SSRF) açığı da ona ulaşabilir. API'yi yalnızca bunun kabul edilebilir
+olduğu yerde açın; bir yönetim tokenı ya da Unix soketi yol haritasında. `Host`
+başlığı bir loopback adı (`localhost`, `127.0.0.1` ya da `[::1]`, isteğe bağlı bir
+portla) olmayan istekler `403` alır; bu da web sayfalarından gelebilecek DNS
+rebinding saldırılarını önler.
 
 ```sh
 curl http://127.0.0.1:9090/healthz                    # "ok"
-curl http://127.0.0.1:9090/status                     # mod, seviyeler, hızlar, limiter istatistikleri (JSON)
+curl http://127.0.0.1:9090/status                     # mod, seviyeler, hızlar, limiter ve bağlantı istatistikleri (JSON)
 curl -X PUT --data always http://127.0.0.1:9090/mode  # hemen challenge göster, örneğin bir olay sırasında
 curl -X PUT --data auto   http://127.0.0.1:9090/mode  # otomatiğe dön
 curl -X PUT --data off    http://127.0.0.1:9090/mode  # hiç challenge gösterme
 ```
 
-`PUT /mode` `204` döner ve hemen etkili olur, ama kaydedilmez: yeniden
+`/healthz` ve `/status`, `GET` ve `HEAD` isteklerine yanıt verir. `PUT /mode` en
+fazla 64 baytlık bir gövde alır: `off`, `auto` ya da `always`; baştaki ve sondaki
+boşluklar yok sayılır, `Content-Type` ne olursa olsun kabul edilir (`curl --data` bu
+yüzden çalışır). `204` döner ve hemen etkili olur, ama kaydedilmez: yeniden
 başlatıldığında powgate yapılandırma dosyasındaki `mode` ile açılır. `/status`
 insanların okuması içindir ve 1.0'dan önce değişebilir; içindeki hızlar son
-saniyelik adımın (tick) değerleridir.
+saniyelik adımın (tick) değerleridir. `connections` nesnesi açık bağlantıları ve
+tünelleri üst sınırlarıyla birlikte, işlenmekte olan istekleri de geldikleri IP
+bloklarının sayısıyla birlikte gösterir.
 
 ### Loglar
 
 powgate varsayılan olarak `info` seviyesinde stderr'e log yazar. Değiştirmek için
 `RUST_LOG` kullanın; örneğin `RUST_LOG=powgate=debug` ya da `RUST_LOG=warn`. Koruma
-seviyesindeki değişiklikler uyarı (warn) olarak loglanır; üretilmiş bir anahtar ve
-`limits.max_keys` sınırına ulaşan hız sınırlayıcıları da uyarı üretir.
+seviyesindeki değişiklikler ve yönetim API'siyle yapılan mod değişiklikleri uyarı
+(warn) olarak loglanır; üretilmiş bir anahtar, dolan bağlantı sınırı
+(`limits.max_connections`) ve `limits.max_keys` sınırına ulaşan hız sınırlayıcıları
+da uyarı üretir.
+
+### Kaynak sınırları
+
+Bu ayarlar powgate'in açık tuttuğu kaynaklara üst sınır koyar ve tüm trafiğe
+uygulanır: izin listesindeki istemciler ve `pass` rotaları da muaf değildir.
+
+| Anahtar                      | Varsayılan | Neyi sınırlar                                  | Sınıra ulaşınca |
+|------------------------------|------------|------------------------------------------------|-----------------|
+| `limits.max_connections`     | 4096       | açık istemci bağlantıları (yönetim API'si sayılmaz) | powgate yeni bağlantı kabul etmeyi bırakır; yeni bağlantılar biri kapanana kadar çekirdeğin kuyruğunda bekler |
+| `limits.per_block_in_flight` | 256        | bir IP bloğunun aynı anda iletilmekte olan istekleri | `Retry-After: 1` ile `429 rate_limited` |
+| `limits.max_tunnels`         | 1024       | aynı anda açık WebSocket (upgrade edilmiş) bağlantıları | `Retry-After: 30` ile `503 {"error":"too_many_tunnels"}` |
+| `limits.per_block_tunnels`   | 256        | bir IP bloğunun aynı anda açık WebSocket bağlantıları | aynı `503` |
+| `timeouts.write_stall`       | 30s        | istemciye yazmanın en fazla ne kadar tıkalı kalabileceği | bağlantı kapatılır; server-sent events gibi sessiz akışlar etkilenmez |
+| `timeouts.tunnel_idle`       | 10m        | bir tünelin iki yönde de hiç bayt taşımadan ne kadar kalabileceği | tünel kapatılır |
+
+- **Bellek:** En kötü durumda açık tutulan bir bağlantı yaklaşık 0,2 MB yer kaplar;
+  4096 bağlantı yaklaşık 0,8 GB eder. Küçük bir sunucuda `limits.max_connections`
+  değerini düşürün.
+- **Dosya tanımlayıcıları:** powgate bağlantı başına yaklaşık iki tane kullanır
+  (istemci ve upstream); bu yüzden yaklaşık 2 × `limits.max_connections` açık
+  dosyaya izin verin (`ulimit -n` ya da bir systemd biriminde `LimitNOFILE=`).
+- **Herkes tek bir IP bloğunda:** `trusted_proxies` ön proxy'nizle eşleşmiyorsa
+  bütün ziyaretçiler tek bir IP bloğu sayılır ve blok başına sınırları paylaşır.
+- **Yavaş yüklemeler:** `timeouts.upstream` (60 saniye) bir ilerleme zaman aşımıdır;
+  ilerlemeye devam eden yavaş bir yükleme başarıyla tamamlanır. İstemcinin istek
+  gövdesi bu süre boyunca durursa powgate `408 {"error":"request_timeout"}`,
+  uygulama bu süre içinde yanıt vermezse `504 {"error":"gateway_timeout"}` döner.
+
+### Kapatma
+
+powgate SIGTERM ya da SIGINT alınca dinlediği portları kapatır, boştaki bağlantıları
+ve WebSocket tünellerini hemen kapatır ve işlenmekte olan isteklere bitmeleri için en
+fazla 10 saniye tanır; ardından hâlâ açık olanları, örneğin server-sent events
+akışlarını kapatır. İkinci bir sinyal alırsa hemen çıkar.
 
 ## Tehdit modeli ve sınırlar
 
@@ -407,8 +561,9 @@ uygulamanızdan uzak tutar. Neyi yapmadığını da açıkça söylemek gerekir:
   katmanındaki saldırılar (örneğin UDP amplification ya da SYN flood), powgate daha
   hiçbir şey görmeden hattınızı doldurur ya da çekirdeği tüketir; bunlar için
   barındırma sağlayıcınızın ya da bir trafik temizleme (scrubbing) hizmetinin
-  korumasına ihtiyacınız var. powgate'in kendisi de her bağlantıyı kabul eder ve her
-  isteğin başlığını okur: koruma istek başına ucuzdur, ama bedava değildir.
+  korumasına ihtiyacınız var. powgate'in kendisi de `limits.max_connections`
+  sınırına kadar bağlantı kabul eder ve bu bağlantılardaki her isteğin başlığını
+  okur: koruma istek başına ucuzdur, ama bedava değildir.
 - **Proof-of-work bir duvar değil, bir maliyettir.** Native kod SHA-256
   bulmacalarını tarayıcıdan yaklaşık 100 kat hızlı çözer, GPU'lar ise çok daha
   hızlı. Kararlı bir saldırgan challenge'ları çözebilir. powgate'in sağladığı şudur:
@@ -418,7 +573,28 @@ uygulamanızdan uzak tutar. Neyi yapmadığını da açıkça söylemek gerekir:
   doğrulanmış trafiğe IP bloğu başına bir üst sınır da konur (saniyede 300 istek,
   600'lük burst); çözüm gönderimleri de sınırlıdır (IP bloğu başına dakikada 300).
   İsteyebileceğiniz zorluğu, hizmet vermek istediğiniz en yavaş cihazlar belirler:
-  eski bir telefon, bir masaüstü bilgisayardan kat kat yavaştır.
+  eski bir telefon, bir masaüstü bilgisayardan kat kat yavaştır (bkz.
+  [Zorluk seçimi](#zorluk-seçimi)).
+- **Tek bir istemci seviyeyi yüksek tutabilir.** Koruma seviyeleri, challenge
+  eylemli tüm trafiği birlikte sayar; powgate trafiği henüz kaynaklarına göre ayırmaz
+  (bu yol haritasında). Yeterince istek gönderen tek bir istemci seviyeyi
+  yükseltebilir ya da yüksek tutabilir; o zaman her ziyaretçi challenge çözmek
+  zorunda kalır.
+- **Yükselme bir tick bekler.** Seviyeler saniyelik adımlarla (tick) değişir. Bir
+  sonraki adımdan önce gelen kısa bir ani yük uygulamaya ulaşır; dalgalar halinde
+  gelen (pulsing) bir saldırı da seviye düştükten sonraki her dalganın başında kısa
+  bir süre geçer.
+- **Açık tüneller açık kalır.** Seviye yükselmeden önce açılmış WebSocket
+  bağlantıları, trafik taşıdıkları sürece açık kalır.
+- **Alışılmadık yol yazımları.** Yol normalleştirme ASCII ve yüzde kodlaması
+  (percent-encoding) üzerinde çalışır. Büyük/küçük harf dönüşümleri (bazı
+  framework'lerin `i` saydığı noktasız `ı` gibi) ya da NFKC normalleştirmesi gibi
+  Unicode hileleri kapsam dışıdır; aynı anda iki normalleştirme gerektiren yazımlar
+  (`/api%252e/x`) ve dörtten fazla katmanlı yüzde kodlaması da öyle. Böyle bir yazımı
+  çözen bir uygulamanın önünde bir `ratelimit` ya da `challenge` rotası
+  atlanabilir; böyle yazımlar hiçbir `pass` rotasıyla eşleşmez. Ayrıntılar
+  [docs/PROTOCOL.md](docs/PROTOCOL.md#76-route-matching-and-suspicious-paths)
+  içinde (İngilizce).
 - **IPv6 rotasyonu.** Tokenlar ve sınırlar IP bloklarına bağlıdır: varsayılan olarak
   IPv4 için /24, IPv6 için /64. Büyük IPv6 bloklarına sahip olanlar /64 blokları
   sürekli değiştirebilir (bir /48 içinde 65.536 tane vardır); bu, blok başına her
@@ -428,8 +604,9 @@ uygulamanızdan uzak tutar. Neyi yapmadığını da açıkça söylemek gerekir:
 - **CGNAT ve paylaşılan adresler.** Operatörlerin büyük ölçekli NAT'ı (CGNAT)
   arkasındaki kullanıcılar aynı IP bloğunu paylaşır. Tokenları paylaşmazlar (her
   tarayıcı kendi challenge'ını çözer), ama verify sınırını, `ratelimit` rotalarının
-  sınırlarını ve doğrulanmış trafik için blok başına üst sınırı paylaşırlar.
-  Varsayılanlar bu yüzden cömerttir; kullanıcılarınızın önünde büyük NAT'lar varsa
+  sınırlarını, doğrulanmış trafik için blok başına üst sınırı ve işlenmekte olan
+  istekler ile tüneller için blok başına sınırları paylaşırlar. Varsayılanlar bu
+  yüzden cömerttir; kullanıcılarınızın önünde büyük NAT'lar varsa
   değerleri yükseltin. Ağ değiştiren kullanıcılar (Wi-Fi'dan mobil veriye) yeni bir
   IP bloğuna düşer ve yeni bir challenge çözer.
 - **JavaScript çalıştırmayan istemciler** (curl, birçok RSS okuyucu, metin tabanlı
@@ -521,6 +698,9 @@ v0.1 sonrası için fikirler; belirli bir sırası yok ve söz değildir:
 - rustls ve ACME ile yerleşik TLS
 - upstream için eşzamanlılık sınırı (yük atma / load shedding)
 - anahtar rotasyonu
+- yönetim API'si için bir yönetim tokenı ya da Unix soketi
+- trafiği kaynaklarına göre ayırma; böylece tek bir istemci koruma seviyesini herkes
+  için yüksek tutamaz
 
 ## Katkı, güvenlik ve lisans
 

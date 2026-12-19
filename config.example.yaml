@@ -7,11 +7,15 @@ listen: "127.0.0.1:8080"
 # The application (required). Plain http:// only in v0.1.
 upstream: "http://127.0.0.1:3000"
 
-# Admin API: GET /healthz, GET /status, PUT /mode. Loopback only.
+# Admin API: GET/HEAD /healthz and /status, PUT /mode. No authentication, so it
+# must be a loopback address; every local process can use it.
 # Default: null (disabled).
 admin_listen: "127.0.0.1:9090"
 
-# Peers whose X-Forwarded-For / -Host / -Proto headers are believed.
+# Peers whose X-Forwarded-For / -Host / -Proto headers are believed. List the
+# front proxy's own addresses (/32, /128), never a whole subnet such as a Docker
+# network: anything that can connect from a trusted address can fake its client
+# address, and get past the gate if you use an allowlist.
 trusted_proxies: ["127.0.0.1/32", "::1/128"]
 
 # HMAC secret file (at least 32 bytes). POWGATE_SECRET takes precedence.
@@ -23,7 +27,7 @@ secret_file: "/etc/powgate/secret"
 mode: auto
 
 cookie:
-  name: powgate
+  name: powgate     # on HTTPS-only sites, prefer a __Host- name: "__Host-powgate"
   ttl: 30m          # counted from the challenge timestamp
   ipv4_prefix: 24   # tokens are bound to this IPv4 network size
   ipv6_prefix: 64   # and this IPv6 network size
@@ -38,6 +42,15 @@ limits:
   per_block_burst: 600
   verify_per_ip_per_min: 300
   max_keys: 100000          # per limiter; beyond it new keys share one bucket
+  # Concurrency caps. They apply to all traffic, allowlisted clients and pass
+  # routes included.
+  max_connections: 4096     # open client connections; at the cap new ones wait in
+                            # the kernel's queue. Each can take up to about 0.2 MB
+                            # (about 0.8 GB at 4096) and 2 file descriptors, so
+                            # lower this on a small server.
+  per_block_in_flight: 256  # forwarded requests of one IP block at once; then 429
+  max_tunnels: 1024         # WebSocket connections at once; then 503
+  per_block_tunnels: 256    # WebSocket connections of one IP block; then 503
 
 adaptive:
   window: 10s
@@ -48,7 +61,12 @@ adaptive:
     - { bits: 16, rps: 200, not_found_per_sec: 30 }   # level 1
     - { bits: 20, rps: 800 }                          # level 2
 
-# First matching prefix wins; unmatched requests use the challenge action.
+# First matching route wins; unmatched requests use the challenge action.
+# ratelimit and challenge prefixes match every spelling of a path (decoded,
+# case-insensitive, dot-segments resolved); pass prefixes match the raw path
+# exactly and never a suspicious one (dot-segments, encoded slashes, ...).
+# End pass and ratelimit prefixes with "/": "/webhooks" would also match
+# "/webhooks-admin". "/search" below is a challenge route, which may leave it out.
 # Default: [] (the entries below are examples).
 routes:
   - { prefix: "/api/", action: ratelimit, per_ip_rps: 20, burst: 40 }
@@ -64,6 +82,9 @@ routes:
 allowlist: []
 
 timeouts:
-  header_read: 10s
-  upstream: 60s
-  idle: 5m
+  header_read: 10s   # to receive a request head
+  upstream: 60s      # without progress: 504 if the application does not answer,
+                     # 408 if the client's request body stalls
+  idle: 5m           # between requests on a kept-alive connection
+  write_stall: 30s   # a write to the client blocked this long closes the connection
+  tunnel_idle: 10m   # a WebSocket with no bytes in either direction is closed
