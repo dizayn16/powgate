@@ -27,8 +27,9 @@
 use std::ffi::OsStr;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use hmac::{Hmac, KeyInit};
@@ -39,6 +40,7 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
 use crate::adaptive::Mode;
+use crate::policy;
 use crate::pow::{MAX_BITS, MIN_BITS};
 use crate::token::parse_canonical_decimal;
 
@@ -79,6 +81,9 @@ pub struct Config {
     pub limits: LimitsConfig,
     /// The global adaptive engine.
     pub adaptive: AdaptiveConfig,
+    /// How upstreams rewrite paths; applied to the `ratelimit` and `challenge`
+    /// routes of `routes`.
+    pub path_normalization: PathNormalizationConfig,
     /// Route table; the first matching prefix wins, unmatched requests use the
     /// `challenge` action. The index of a route in this vector is its route id
     /// everywhere else (`policy`, `adaptive`, `ratelimit`).
@@ -172,6 +177,25 @@ pub struct LimitsConfig {
     /// Most keys one limiter holds before new keys share its overflow bucket.
     /// Default 100 000, range 1..=10 000 000.
     pub max_keys: NonZeroUsize,
+    /// Most connections the proxy listener serves at once (upgraded connections
+    /// included; the admin listener is not counted). At the limit powgate stops
+    /// accepting until a connection closes. Default 4096, range 1..=1 000 000.
+    pub max_connections: NonZeroUsize,
+    /// Most forwarded requests of one IP block in flight at once, from forwarding
+    /// until the response is complete. Default 256, range 1..=1 000 000.
+    pub per_block_in_flight: NonZeroUsize,
+    /// Most upgraded (WebSocket) connections at once. Default 1024, range
+    /// 1..=1 000 000.
+    pub max_tunnels: NonZeroUsize,
+    /// Most upgraded connections of one IP block at once. Default 256, range
+    /// 1..=1 000 000.
+    pub per_block_tunnels: NonZeroUsize,
+    /// IPv6 prefix length at which clients are grouped for `per_block_in_flight`
+    /// and `per_block_tunnels` (IPv4 clients are grouped by `cookie.ipv4_prefix`).
+    /// Independent of `cookie.ipv6_prefix`: one site's /48 holds 65 536 /64s, so
+    /// counting per /64 would let a single allocation take every place. Default 48,
+    /// range 32..=64.
+    pub ipv6_concurrency_prefix: u8,
 }
 
 /// The per-IP-block cap for verified traffic (`limits.per_block_rps` /
@@ -198,6 +222,11 @@ impl Default for LimitsConfig {
             per_block: Some(DEFAULT_PER_BLOCK),
             verify_per_ip_per_min: const { nonzero(300) },
             max_keys: const { nonzero_usize(100_000) },
+            max_connections: const { nonzero_usize(4096) },
+            per_block_in_flight: const { nonzero_usize(256) },
+            max_tunnels: const { nonzero_usize(1024) },
+            per_block_tunnels: const { nonzero_usize(256) },
+            ipv6_concurrency_prefix: 48,
         }
     }
 }
@@ -277,16 +306,137 @@ pub struct Level {
     pub not_found_per_sec: Option<f64>,
 }
 
-/// One entry of the route table.
+/// One entry of the route table. [`Route::new`] builds one and computes the normal
+/// forms of its prefix that [`crate::policy::match_route`] compares request paths
+/// with, so that matching never normalizes a prefix.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Route {
-    /// Path prefix, matched byte-wise against the request path (see `policy`).
-    /// Starts with `/`, visible ASCII except `?` and `#`, 1..=1024 bytes, neither
-    /// `/.powgate` nor starting with `/.powgate/`, and not starting with the prefix
-    /// of an earlier route.
+    /// Path prefix as configured. How it is matched depends on the action
+    /// (PROTOCOL.md §7.6, [`crate::policy::match_route`]): a `pass` route matches
+    /// it as a byte-wise, case-sensitive prefix of the raw request path that ends at
+    /// a segment boundary ([`crate::policy::is_segment_prefix`]), and only when the
+    /// path is not suspicious; a `ratelimit` or `challenge` route matches
+    /// every spelling of a path whose normal forms lie under the normal forms of
+    /// the prefix ([`Route::normalized_prefix`], [`Route::decoded_prefix`]).
+    ///
+    /// In a loaded configuration: starts with `/`, visible ASCII except `?` and
+    /// `#`, 1..=1024 bytes, every `%` followed by two hex digits, neither
+    /// `/.powgate` nor starting with `/.powgate/`, not starting with the prefix of
+    /// an earlier route (at a segment boundary if that route is a `pass` route),
+    /// not under the normalized prefix of an earlier `ratelimit` or `challenge`
+    /// route, and, if the action is `pass`, not suspicious and not under the
+    /// decoded prefix of such a route either; and a `ratelimit` or `challenge`
+    /// prefix neither starts with a strip prefix nor lies under an earlier `pass`
+    /// prefix in some normal form. The normal forms are computed by [`Route::new`];
+    /// assigning a new `prefix` later does not update them.
     pub prefix: String,
     /// What to do with matching requests.
     pub action: RouteAction,
+    /// `N1(prefix)`, see [`Route::normalized_prefix`].
+    normalized_prefix: Box<[u8]>,
+    /// `N∞(prefix)`, see [`Route::decoded_prefix`].
+    decoded_prefix: Box<[u8]>,
+    /// See [`Route::strip_prefixes`]. The same list for every route of a loaded
+    /// configuration: it is a property of the upstream, kept here so that
+    /// [`crate::policy::match_route`] needs nothing but the routes.
+    strip_prefixes: Arc<[Box<[u8]>]>,
+}
+
+impl Route {
+    /// A route with `prefix` and `action`, the normal forms of `prefix`, and the
+    /// default strip prefixes ([`DEFAULT_STRIP_PREFIXES`]). Does not validate
+    /// `prefix`; [`Config`] loading does.
+    pub fn new(prefix: impl Into<String>, action: RouteAction) -> Route {
+        let prefix = prefix.into();
+        let normalized_prefix = policy::normalize_path(prefix.as_bytes()).into();
+        let decoded_prefix = policy::normalize_path_decoded(prefix.as_bytes()).into();
+        Route {
+            prefix,
+            action,
+            normalized_prefix,
+            decoded_prefix,
+            strip_prefixes: normalized_strip_prefixes(DEFAULT_STRIP_PREFIXES),
+        }
+    }
+
+    /// This route with other strip prefixes (`path_normalization.strip_prefixes`,
+    /// see [`Route::strip_prefixes`]); an empty list turns stripping off. Each entry
+    /// is stored in normal form (`N1`, without a trailing `/`); an entry that is
+    /// then empty, such as `/`, is left out. Does not validate the entries;
+    /// [`Config`] loading does.
+    pub fn with_strip_prefixes<S: AsRef<str>>(mut self, prefixes: &[S]) -> Route {
+        self.strip_prefixes = normalized_strip_prefixes(prefixes);
+        self
+    }
+
+    /// The strip prefixes (normal forms of `path_normalization.strip_prefixes`,
+    /// default `/index.php`): a `ratelimit` or `challenge` route also matches the
+    /// normal forms of a path that start with one of them at a segment boundary
+    /// with that prefix removed, as PHP front controllers route `/index.php/admin`
+    /// as `/admin`. `pass` routes ignore them.
+    pub fn strip_prefixes(&self) -> &[Box<[u8]>] {
+        &self.strip_prefixes
+    }
+
+    /// The normal form `N1(prefix)` of the prefix ([`crate::policy::normalize_path`]).
+    /// A `ratelimit` or `challenge` route matches a path when this is a byte-wise
+    /// prefix of the path's normal form `N1`, `N∞` or `Nw`.
+    pub fn normalized_prefix(&self) -> &[u8] {
+        &self.normalized_prefix
+    }
+
+    /// The fully decoded normal form `N∞(prefix)` of the prefix
+    /// ([`crate::policy::normalize_path_decoded`]). A `ratelimit` or `challenge`
+    /// route also matches a path when this is a byte-wise prefix of the path's
+    /// `N∞`, so that a prefix with escapes that `N1` keeps (`%C3%BC`, `%3A`) also
+    /// matches the spellings that decode to the same bytes (`ü`, `:`, `%25C3%25BC`).
+    /// Equal to [`Route::normalized_prefix`] for a prefix without such escapes.
+    pub fn decoded_prefix(&self) -> &[u8] {
+        &self.decoded_prefix
+    }
+}
+
+/// The normal forms of strip prefixes for [`Route::strip_prefixes`]: `N1`, without
+/// a trailing `/`, and without the entries that this leaves empty.
+fn normalized_strip_prefixes<S: AsRef<str>>(prefixes: &[S]) -> Arc<[Box<[u8]>]> {
+    prefixes
+        .iter()
+        .filter_map(|prefix| {
+            let normal = policy::normalize_path(prefix.as_ref().as_bytes());
+            let normal = normal.strip_suffix(b"/").unwrap_or(&normal);
+            (!normal.is_empty()).then(|| normal.into())
+        })
+        .collect()
+}
+
+/// The default of `path_normalization.strip_prefixes`: the PHP front controller.
+pub const DEFAULT_STRIP_PREFIXES: &[&str] = &["/index.php"];
+
+/// `path_normalization:` block: how upstreams rewrite paths before they route
+/// them, beyond the normal forms of PROTOCOL.md §7.6.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathNormalizationConfig {
+    /// Path prefixes, of one or more whole segments, that the upstream removes
+    /// before routing, as nginx `try_files ... /index.php` in front of Symfony or
+    /// Laravel routes `/index.php/admin` as `/admin`. `ratelimit` and `challenge`
+    /// routes also match a path that starts with one of them at a segment
+    /// boundary with that prefix removed ([`Route::strip_prefixes`]). Default
+    /// [`DEFAULT_STRIP_PREFIXES`]; at most 16 entries, each starting with `/`, at
+    /// most 256 bytes of visible ASCII without `%`, `\`, `;`, `?` and `#`, with no
+    /// empty, `.` or `..` segment and no trailing `/`. Compared ASCII
+    /// case-insensitively, like all normal forms.
+    pub strip_prefixes: Vec<String>,
+}
+
+impl Default for PathNormalizationConfig {
+    fn default() -> Self {
+        PathNormalizationConfig {
+            strip_prefixes: DEFAULT_STRIP_PREFIXES
+                .iter()
+                .map(|&prefix| prefix.to_owned())
+                .collect(),
+        }
+    }
 }
 
 /// The action of a route, with the settings that only make sense for that action.
@@ -338,14 +488,32 @@ pub struct TimeoutsConfig {
     /// Maximum time to receive a complete request head once a request has started
     /// (slow-header protection). Default 10 s, range 1s..=5m.
     pub header_read: Duration,
-    /// Maximum time from sending a request upstream until the upstream response
-    /// head arrives (connect included). Response bodies are streamed and not
-    /// limited. Default 60 s, range 1s..=1h.
+    /// How long powgate waits for the upstream without progress: from sending a
+    /// request (connecting included), from each piece of the request body passed on,
+    /// and from the end of the request body, until the response head arrives. So a
+    /// slow upload that keeps moving is not cut. Response bodies are streamed and
+    /// not limited. Default 60 s, range 1s..=1h.
     pub upstream: Duration,
     /// Maximum idle time of a client connection between requests. Default 5
     /// minutes (longer than the upstream keep-alive of Nginx and Caddy, so that
     /// powgate is not the side that closes a connection being reused). Range 1s..=1h.
     pub idle: Duration,
+    /// How long a write to a client may stay blocked (the client does not read)
+    /// before the connection is closed. Quiet connections are not affected.
+    /// Default 30 s, range 1s..=1h.
+    pub write_stall: Duration,
+    /// How long an upgraded (WebSocket) connection may carry no bytes in either
+    /// direction before it is closed. Default 10 minutes, range 1s..=24h.
+    pub tunnel_idle: Duration,
+    /// Slowest average rate, in bytes per second, at which a client may deliver a
+    /// request body that powgate forwards, measured over the time powgate waits for
+    /// it once that time exceeds a 10-second grace period. `None` (YAML `null`)
+    /// disables the check. Default 1024, range 1..=1 000 000 000.
+    pub upload_min_rate: Option<NonZeroU64>,
+    /// Longest time a forwarded request body may take to arrive in full, counted
+    /// from forwarding; `None` (the default, YAML `null`) for no limit. Range
+    /// 1s..=24h.
+    pub upload: Option<Duration>,
 }
 
 impl Default for TimeoutsConfig {
@@ -354,6 +522,10 @@ impl Default for TimeoutsConfig {
             header_read: Duration::from_secs(10),
             upstream: Duration::from_secs(60),
             idle: Duration::from_secs(5 * 60),
+            write_stall: Duration::from_secs(30),
+            tunnel_idle: Duration::from_secs(10 * 60),
+            upload_min_rate: NonZeroU64::new(1024),
+            upload: None,
         }
     }
 }
@@ -706,9 +878,16 @@ struct RawConfig {
     challenge: Slot<RawChallenge>,
     limits: Slot<RawLimits>,
     adaptive: Slot<RawAdaptive>,
+    path_normalization: Slot<RawPathNormalization>,
     routes: Slot<Vec<RawRoute>>,
     allowlist: Slot<Vec<String>>,
     timeouts: Slot<RawTimeouts>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawPathNormalization {
+    strip_prefixes: Slot<Vec<String>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -735,6 +914,11 @@ struct RawLimits {
     per_block_burst: Slot<i64>,
     verify_per_ip_per_min: Slot<i64>,
     max_keys: Slot<i64>,
+    max_connections: Slot<i64>,
+    per_block_in_flight: Slot<i64>,
+    max_tunnels: Slot<i64>,
+    per_block_tunnels: Slot<i64>,
+    ipv6_concurrency_prefix: Slot<i64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -783,12 +967,18 @@ struct RawTimeouts {
     header_read: Slot<String>,
     upstream: Slot<String>,
     idle: Slot<String>,
+    write_stall: Slot<String>,
+    tunnel_idle: Slot<String>,
+    upload_min_rate: Slot<i64>,
+    upload: Slot<String>,
 }
 
 /// Upper bound of every rate and burst setting.
 const MAX_RATE: u32 = 1_000_000;
 /// Upper bound of `limits.max_keys`.
 const MAX_LIMITER_KEYS: usize = 10_000_000;
+/// Upper bound of the concurrency limits (`limits.max_connections`, ...).
+const MAX_CONCURRENCY: usize = 1_000_000;
 /// Most entries of `trusted_proxies`.
 const MAX_TRUSTED_PROXIES: usize = 1024;
 /// Most entries of `allowlist`.
@@ -799,6 +989,10 @@ const MAX_ROUTES: usize = 256;
 const MAX_LEVELS: usize = 8;
 /// Longest route prefix in bytes.
 const MAX_ROUTE_PREFIX_LEN: usize = 1024;
+/// Most entries of `path_normalization.strip_prefixes`.
+const MAX_STRIP_PREFIXES: usize = 16;
+/// Longest `path_normalization.strip_prefixes` entry in bytes.
+const MAX_STRIP_PREFIX_LEN: usize = 256;
 /// Longest upstream host name in characters.
 const MAX_UPSTREAM_HOST_LEN: usize = 253;
 
@@ -819,8 +1013,12 @@ const WINDOW_RANGE: DurationRange = (secs(1), secs(300));
 const COOLDOWN_RANGE: DurationRange = (secs(1), secs(86_400));
 /// `timeouts.header_read`: 1s to 5m.
 const HEADER_READ_RANGE: DurationRange = (secs(1), secs(300));
-/// `timeouts.upstream` and `timeouts.idle`: 1s to 1h.
+/// `timeouts.upstream`, `timeouts.idle` and `timeouts.write_stall`: 1s to 1h.
 const TIMEOUT_RANGE: DurationRange = (secs(1), secs(3_600));
+/// `timeouts.tunnel_idle` and `timeouts.upload`: 1s to 24h.
+const TUNNEL_IDLE_RANGE: DurationRange = (secs(1), secs(86_400));
+/// Upper bound of `timeouts.upload_min_rate` (bytes per second).
+const MAX_UPLOAD_MIN_RATE: i64 = 1_000_000_000;
 
 fn invalid(key: impl Into<String>, message: impl Into<String>) -> ConfigError {
     ConfigError::Invalid {
@@ -858,6 +1056,13 @@ fn int_in<T: TryFrom<i64>>(key: &str, value: i64, min: i64, max: i64) -> Result<
 fn rate(key: &str, value: i64) -> Result<NonZeroU32, ConfigError> {
     let value: u32 = int_in(key, value, 1, MAX_RATE.into())?;
     NonZeroU32::new(value).ok_or_else(|| invalid(key, "must not be 0"))
+}
+
+/// A concurrency limit: `1..=MAX_CONCURRENCY`.
+fn concurrency(key: &str, value: i64) -> Result<NonZeroUsize, ConfigError> {
+    let max = i64::try_from(MAX_CONCURRENCY).unwrap_or(i64::MAX);
+    let value: usize = int_in(key, value, 1, max)?;
+    NonZeroUsize::new(value).ok_or_else(|| invalid(key, "must not be 0"))
 }
 
 /// A duration string in `min..=max`; with `whole_seconds`, sub-second parts are
@@ -1027,7 +1232,7 @@ fn is_cookie_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
-/// The route prefix rules other than the earlier-prefix rule.
+/// The route prefix rules that do not depend on the action or on other routes.
 fn route_prefix_error(prefix: &str) -> Option<&'static str> {
     if !prefix.starts_with('/') {
         Some("must start with /")
@@ -1038,11 +1243,134 @@ fn route_prefix_error(prefix: &str) -> Option<&'static str> {
         .all(|b| (0x21..=0x7E).contains(&b) && b != b'?' && b != b'#')
     {
         Some("may only contain visible ASCII characters other than ? and #")
+    } else if !has_only_complete_escapes(prefix.as_bytes()) {
+        Some("has a % that is not followed by two hex digits; write a literal % as %25")
     } else if prefix == "/.powgate" || prefix.starts_with("/.powgate/") {
         Some("is reserved for powgate's own endpoints")
     } else {
         None
     }
+}
+
+/// Whether every `%` in `prefix` is followed by two hex digits.
+fn has_only_complete_escapes(prefix: &[u8]) -> bool {
+    // Every piece after a `%` starts with what that `%` escapes.
+    prefix.split(|&b| b == b'%').skip(1).all(|escaped| {
+        matches!(escaped, [hi, lo, ..] if hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit())
+    })
+}
+
+/// Whether `earlier`, which is tried first, takes every path spelled with `prefix`
+/// under it: a `pass` route when `prefix` starts with its prefix at a segment
+/// boundary ([`policy::is_segment_prefix`]: after the `pass` prefix `/a`, the
+/// prefix `/a/b` is taken but `/ab` is not), any other route when `prefix` starts
+/// with its prefix.
+fn takes_spelling(earlier: &Route, prefix: &str) -> bool {
+    match earlier.action.kind() {
+        ActionKind::Pass => policy::is_segment_prefix(earlier.prefix.as_bytes(), prefix.as_bytes()),
+        ActionKind::RateLimit | ActionKind::Challenge => prefix.starts_with(&earlier.prefix),
+    }
+}
+
+/// The first earlier `ratelimit` or `challenge` route that takes the paths of
+/// `route`, with its index (PROTOCOL.md §7.6):
+///
+/// * for a `ratelimit` or `challenge` `route`, one whose `N1(prefix)` starts
+///   `N1(route.prefix)`: every path that `route` matches through
+///   `N1(route.prefix)` goes to it; `route` could then still match through
+///   `N∞(route.prefix)` only where the two prefixes differ in an escape that `N1`
+///   keeps, such as `%25`;
+/// * for a `pass` `route`, one that matches the prefix of `route` itself, read as
+///   a path ([`policy::lies_under`]). A `pass` route only matches paths that
+///   continue its prefix at a segment boundary and are not suspicious, and as the
+///   prefix has only complete escapes and is not suspicious either, each normal
+///   form of such a path continues the same form of the prefix at a segment
+///   boundary (also with a strip prefix removed). Whatever covers a form of the
+///   prefix, as a byte-wise prefix or as a bare directory, covers these too.
+fn shadowing_route<'a>(route: &Route, earlier: &'a [Route]) -> Option<(usize, &'a Route)> {
+    earlier.iter().enumerate().find(|(_, e)| {
+        e.action.kind() != ActionKind::Pass
+            && match route.action.kind() {
+                ActionKind::Pass => policy::lies_under(route.prefix.as_bytes(), e),
+                ActionKind::RateLimit | ActionKind::Challenge => {
+                    route.normalized_prefix().starts_with(e.normalized_prefix())
+                }
+            }
+    })
+}
+
+/// The strip prefix that the normalized or decoded prefix of `route` starts with at
+/// a segment boundary, if any, and what follows it (`/` if nothing does).
+fn leading_strip_prefix(route: &Route) -> Option<(&[u8], &[u8])> {
+    route.strip_prefixes().iter().find_map(|entry| {
+        [route.normalized_prefix(), route.decoded_prefix()]
+            .into_iter()
+            .find(|form| policy::is_segment_prefix(entry, form))
+            .map(|form| match &form[entry.len()..] {
+                [] => (&entry[..], &b"/"[..]),
+                rest => (&entry[..], rest),
+            })
+    })
+}
+
+/// The first earlier `pass` route that some spellings of the paths of `route`, a
+/// `ratelimit` or `challenge` route, reach first, with its index and such a
+/// spelling. That is a `pass` route with a normal form of its prefix (`N1`, `N∞` or
+/// `Nw`) that is a segment prefix of the normalized or decoded prefix of `route`,
+/// as it is or behind a strip prefix. The `pass` prefix followed by the rest of
+/// that protected form (after a `/` if neither has one at the join) is then a
+/// spelling that an upstream may serve as a path of `route`; it counts if the
+/// `pass` route matches it (at a segment boundary, and not suspicious) and `route`
+/// matches it too.
+fn capturing_pass_route<'a>(
+    route: &Route,
+    earlier: &'a [Route],
+) -> Option<(usize, &'a Route, Vec<u8>)> {
+    let protected: Vec<Vec<u8>> = [route.normalized_prefix(), route.decoded_prefix()]
+        .into_iter()
+        .flat_map(|form| {
+            std::iter::once(form.to_vec()).chain(
+                route
+                    .strip_prefixes()
+                    .iter()
+                    .map(move |entry| [&entry[..], form].concat()),
+            )
+        })
+        .collect();
+    earlier
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.action.kind() == ActionKind::Pass)
+        .find_map(|(j, e)| {
+            let raw = e.prefix.as_bytes();
+            [
+                policy::normalize_path(raw),
+                policy::normalize_path_decoded(raw),
+                policy::normalize_path_windows(raw),
+            ]
+            .iter()
+            .find_map(|form| {
+                protected
+                    .iter()
+                    .filter(|protected| policy::is_segment_prefix(form, protected))
+                    .map(|protected| {
+                        let rest = &protected[form.len()..];
+                        let join = !raw.ends_with(b"/") && !matches!(rest, [] | [b'/', ..]);
+                        [raw, if join { &b"/"[..] } else { b"" }, rest].concat()
+                    })
+                    .find(|spelling| {
+                        policy::is_segment_prefix(raw, spelling)
+                            && !policy::is_suspicious_path(spelling)
+                            && policy::lies_under(spelling, route)
+                    })
+            })
+            .map(|spelling| (j, e, spelling))
+        })
+}
+
+/// A normal form for an error message (always ASCII for a valid prefix).
+fn shown(normal: &[u8]) -> String {
+    format!("{:?}", String::from_utf8_lossy(normal))
 }
 
 impl RawConfig {
@@ -1096,7 +1424,8 @@ impl RawConfig {
         }
         let limits = limits(self.limits)?;
         let adaptive = global_adaptive(self.adaptive)?;
-        let routes = routes(self.routes, &adaptive)?;
+        let path_normalization = path_normalization(self.path_normalization)?;
+        let routes = routes(self.routes, &adaptive, &path_normalization)?;
         let allowlist = match self.allowlist.value("allowlist")? {
             Some(list) => networks("allowlist", list, MAX_ALLOWLIST)?,
             None => Vec::new(),
@@ -1113,6 +1442,7 @@ impl RawConfig {
             challenge,
             limits,
             adaptive,
+            path_normalization,
             routes,
             allowlist,
             timeouts,
@@ -1213,6 +1543,38 @@ fn limits(slot: Slot<RawLimits>) -> Result<LimitsConfig, ConfigError> {
         let keys: usize = int_in("limits.max_keys", v, 1, max)?;
         limits.max_keys =
             NonZeroUsize::new(keys).ok_or_else(|| invalid("limits.max_keys", "must not be 0"))?;
+    }
+    for (slot, key, target) in [
+        (
+            raw.max_connections,
+            "limits.max_connections",
+            &mut limits.max_connections,
+        ),
+        (
+            raw.per_block_in_flight,
+            "limits.per_block_in_flight",
+            &mut limits.per_block_in_flight,
+        ),
+        (
+            raw.max_tunnels,
+            "limits.max_tunnels",
+            &mut limits.max_tunnels,
+        ),
+        (
+            raw.per_block_tunnels,
+            "limits.per_block_tunnels",
+            &mut limits.per_block_tunnels,
+        ),
+    ] {
+        if let Some(v) = slot.value(key)? {
+            *target = concurrency(key, v)?;
+        }
+    }
+    if let Some(v) = raw
+        .ipv6_concurrency_prefix
+        .value("limits.ipv6_concurrency_prefix")?
+    {
+        limits.ipv6_concurrency_prefix = int_in("limits.ipv6_concurrency_prefix", v, 32, 64)?;
     }
     Ok(limits)
 }
@@ -1380,7 +1742,64 @@ fn levels(key: &str, raw: Vec<RawLevel>, max_bits: u8) -> Result<Vec<Level>, Con
     Ok(levels)
 }
 
-fn routes(slot: Slot<Vec<RawRoute>>, global: &AdaptiveConfig) -> Result<Vec<Route>, ConfigError> {
+fn path_normalization(
+    slot: Slot<RawPathNormalization>,
+) -> Result<PathNormalizationConfig, ConfigError> {
+    let mut config = PathNormalizationConfig::default();
+    let Some(raw) = slot.value("path_normalization")? else {
+        return Ok(config);
+    };
+    let key = "path_normalization.strip_prefixes";
+    if let Some(list) = raw.strip_prefixes.value(key)? {
+        if list.len() > MAX_STRIP_PREFIXES {
+            return Err(invalid(
+                key,
+                format!(
+                    "has {} entries, at most {MAX_STRIP_PREFIXES} are allowed",
+                    list.len()
+                ),
+            ));
+        }
+        for (i, entry) in list.iter().enumerate() {
+            if let Some(message) = strip_prefix_error(entry) {
+                return Err(invalid(item(key, i), format!("{entry:?} {message}")));
+            }
+        }
+        config.strip_prefixes = list;
+    }
+    Ok(config)
+}
+
+/// The rules for an entry of `path_normalization.strip_prefixes`: whole path
+/// segments, spelled so that the entry is its own normal form up to letter case.
+fn strip_prefix_error(entry: &str) -> Option<&'static str> {
+    if !entry.starts_with('/') {
+        Some("must start with /")
+    } else if entry.len() > MAX_STRIP_PREFIX_LEN {
+        Some("must be at most 256 bytes long")
+    } else if !entry
+        .bytes()
+        .all(|b| (0x21..=0x7E).contains(&b) && !b"%\\;?#".contains(&b))
+    {
+        Some("may only contain visible ASCII characters other than % \\ ; ? and #")
+    } else if entry[1..]
+        .split('/')
+        .any(|segment| matches!(segment, "" | "." | ".."))
+    {
+        Some(
+            "must be one or more path segments, without an empty, . or .. segment and \
+             without a trailing /",
+        )
+    } else {
+        None
+    }
+}
+
+fn routes(
+    slot: Slot<Vec<RawRoute>>,
+    global: &AdaptiveConfig,
+    normalization: &PathNormalizationConfig,
+) -> Result<Vec<Route>, ConfigError> {
     let Some(raw_routes) = slot.value("routes")? else {
         return Ok(Vec::new());
     };
@@ -1407,12 +1826,13 @@ fn routes(slot: Slot<Vec<RawRoute>>, global: &AdaptiveConfig) -> Result<Vec<Rout
         if let Some((j, earlier)) = routes
             .iter()
             .enumerate()
-            .find(|(_, earlier)| prefix.starts_with(&earlier.prefix))
+            .find(|(_, earlier)| takes_spelling(earlier, &prefix))
         {
             return Err(invalid(
                 &prefix_key,
                 format!(
-                    "{prefix:?} starts with the prefix {:?} of routes[{j}], so it could never match",
+                    "{prefix:?} starts with the prefix {:?} of routes[{j}], which is tried \
+                     first and takes the paths under it; list the more specific route first",
                     earlier.prefix
                 ),
             ));
@@ -1476,7 +1896,72 @@ fn routes(slot: Slot<Vec<RawRoute>>, global: &AdaptiveConfig) -> Result<Vec<Rout
                 ));
             }
         };
-        routes.push(Route { prefix, action });
+        let route = Route::new(prefix, action).with_strip_prefixes(&normalization.strip_prefixes);
+        let prefix = &route.prefix;
+        let protects = route.action.kind() != ActionKind::Pass;
+        if !protects && policy::is_suspicious_path(prefix.as_bytes()) {
+            return Err(invalid(
+                &prefix_key,
+                format!(
+                    "{prefix:?} is a suspicious path (a dot-segment, a backslash, or an escape \
+                     such as %2f, %25 or %c0 that an upstream may resolve elsewhere; \
+                     PROTOCOL.md §7.6), and a pass prefix must be a plain spelling"
+                ),
+            ));
+        }
+        if protects && let Some((entry, stripped)) = leading_strip_prefix(&route) {
+            return Err(invalid(
+                &prefix_key,
+                format!(
+                    "{prefix:?} starts with {}, an entry of path_normalization.strip_prefixes, \
+                     which ratelimit and challenge routes already look behind; write the prefix \
+                     without it, as {}",
+                    shown(entry),
+                    shown(stripped),
+                ),
+            ));
+        }
+        if let Some((j, earlier)) = shadowing_route(&route, &routes) {
+            let kind = match earlier.action.kind() {
+                ActionKind::RateLimit => "ratelimit",
+                _ => "challenge",
+            };
+            let message = if protects {
+                format!(
+                    "{prefix:?} normalizes to {}, which starts with {}, the normal form of the \
+                     prefix {:?} of routes[{j}]: that {kind} route is tried first and takes \
+                     every path whose normal form starts with {}; list the more specific route \
+                     first",
+                    shown(route.normalized_prefix()),
+                    shown(earlier.normalized_prefix()),
+                    earlier.prefix,
+                    shown(earlier.normalized_prefix()),
+                )
+            } else {
+                format!(
+                    "{prefix:?} lies under the prefix {:?} of routes[{j}]: that {kind} route is \
+                     tried first and matches this prefix and every path under it, in one of \
+                     their normal forms (PROTOCOL.md §7.6), so this pass route could never \
+                     match; list the more specific route first",
+                    earlier.prefix,
+                )
+            };
+            return Err(invalid(&prefix_key, message));
+        }
+        if protects && let Some((j, earlier, spelling)) = capturing_pass_route(&route, &routes) {
+            return Err(invalid(
+                &prefix_key,
+                format!(
+                    "{prefix:?} lies under the prefix {:?} of the pass route routes[{j}] in \
+                     another spelling: {} matches routes[{j}], which is tried first and forwards \
+                     it unchecked, although it is a path of routes[{i}]; list routes[{i}] before \
+                     routes[{j}]",
+                    earlier.prefix,
+                    shown(&spelling),
+                ),
+            ));
+        }
+        routes.push(route);
     }
     Ok(routes)
 }
@@ -1505,6 +1990,40 @@ fn timeouts(slot: Slot<RawTimeouts>) -> Result<TimeoutsConfig, ConfigError> {
             false,
             timeouts.idle,
         )?;
+        timeouts.write_stall = duration_or(
+            raw.write_stall,
+            "timeouts.write_stall",
+            TIMEOUT_RANGE,
+            false,
+            timeouts.write_stall,
+        )?;
+        timeouts.tunnel_idle = duration_or(
+            raw.tunnel_idle,
+            "timeouts.tunnel_idle",
+            TUNNEL_IDLE_RANGE,
+            false,
+            timeouts.tunnel_idle,
+        )?;
+        // `null` disables the minimum rate; absent keeps the default.
+        timeouts.upload_min_rate = match raw.upload_min_rate {
+            Slot::Absent => timeouts.upload_min_rate,
+            Slot::Null => None,
+            Slot::Value(v) => {
+                let key = "timeouts.upload_min_rate";
+                let rate: u64 = int_in(key, v, 1, MAX_UPLOAD_MIN_RATE)?;
+                Some(NonZeroU64::new(rate).ok_or_else(|| invalid(key, "must not be 0"))?)
+            }
+        };
+        // Absent or `null`: no total deadline.
+        timeouts.upload = match raw.upload {
+            Slot::Absent | Slot::Null => None,
+            Slot::Value(text) => Some(duration_in(
+                "timeouts.upload",
+                &text,
+                TUNNEL_IDLE_RANGE,
+                false,
+            )?),
+        };
     }
     Ok(timeouts)
 }
@@ -1579,6 +2098,22 @@ mod tests {
                 Duration::from_secs(300)
             )
         );
+        assert_eq!(
+            (t.write_stall, t.tunnel_idle),
+            (Duration::from_secs(30), Duration::from_secs(600))
+        );
+        assert_eq!(
+            (
+                l.max_connections.get(),
+                l.per_block_in_flight.get(),
+                l.max_tunnels.get(),
+                l.per_block_tunnels.get()
+            ),
+            (4096, 256, 1024, 256)
+        );
+        assert_eq!(l.ipv6_concurrency_prefix, 48);
+        assert_eq!(t.upload_min_rate.map(NonZeroU64::get), Some(1024));
+        assert_eq!(t.upload, None);
         assert_eq!(DEFAULT_LISTEN.to_string(), "127.0.0.1:8080");
         assert_eq!(
             default_trusted_proxies()
@@ -1701,6 +2236,10 @@ mod tests {
         assert_eq!(config.limits, LimitsConfig::default());
         assert_eq!(config.adaptive, AdaptiveConfig::default());
         assert_eq!(config.timeouts, TimeoutsConfig::default());
+        assert_eq!(
+            config.path_normalization,
+            PathNormalizationConfig::default()
+        );
         assert!(config.allowlist.is_empty());
         let search_engine = AdaptiveConfig {
             levels: vec![Level {
@@ -1713,23 +2252,20 @@ mod tests {
         assert_eq!(
             config.routes,
             vec![
-                Route {
-                    prefix: "/api/".into(),
-                    action: RouteAction::RateLimit {
+                Route::new(
+                    "/api/",
+                    RouteAction::RateLimit {
                         per_ip_rps: nz(20),
                         burst: nz(40)
                     }
-                },
-                Route {
-                    prefix: "/webhooks/".into(),
-                    action: RouteAction::Pass
-                },
-                Route {
-                    prefix: "/search".into(),
-                    action: RouteAction::Challenge {
+                ),
+                Route::new("/webhooks/", RouteAction::Pass),
+                Route::new(
+                    "/search",
+                    RouteAction::Challenge {
                         adaptive: Some(search_engine)
                     }
-                },
+                ),
             ]
         );
     }
@@ -1746,6 +2282,10 @@ mod tests {
         assert_eq!(config.challenge, ChallengeConfig::default());
         assert_eq!(config.limits, LimitsConfig::default());
         assert_eq!(config.adaptive, AdaptiveConfig::default());
+        assert_eq!(
+            config.path_normalization,
+            PathNormalizationConfig::default()
+        );
         assert!(config.routes.is_empty());
         assert!(config.allowlist.is_empty());
         assert_eq!(config.timeouts, TimeoutsConfig::default());
@@ -1839,6 +2379,17 @@ mod tests {
             ("challenge: {ttl: ~}", "challenge.ttl"),
             ("limits: {per_token_rps: ~}", "limits.per_token_rps"),
             ("limits: {max_keys: ~}", "limits.max_keys"),
+            ("limits: {max_connections: ~}", "limits.max_connections"),
+            (
+                "limits: {per_block_in_flight: ~}",
+                "limits.per_block_in_flight",
+            ),
+            ("limits: {max_tunnels: ~}", "limits.max_tunnels"),
+            ("limits: {per_block_tunnels: ~}", "limits.per_block_tunnels"),
+            (
+                "limits: {ipv6_concurrency_prefix: ~}",
+                "limits.ipv6_concurrency_prefix",
+            ),
             ("adaptive: {hysteresis: ~}", "adaptive.hysteresis"),
             ("adaptive: {levels: ~}", "adaptive.levels"),
             (
@@ -1859,6 +2410,8 @@ mod tests {
             ),
             ("routes: [{prefix: ~, action: pass}]", "routes[0].prefix"),
             ("timeouts: {idle: ~}", "timeouts.idle"),
+            ("timeouts: {write_stall: ~}", "timeouts.write_stall"),
+            ("timeouts: {tunnel_idle: ~}", "timeouts.tunnel_idle"),
         ] {
             rejects(&with(extra), key);
         }
@@ -1969,6 +2522,29 @@ mod tests {
             ("limits: {max_keys: 0}", "limits.max_keys"),
             ("limits: {max_keys: 10000001}", "limits.max_keys"),
             ("limits: {max_keys: -1}", "limits.max_keys"),
+            ("limits: {max_connections: 0}", "limits.max_connections"),
+            (
+                "limits: {max_connections: 1000001}",
+                "limits.max_connections",
+            ),
+            (
+                "limits: {per_block_in_flight: 0}",
+                "limits.per_block_in_flight",
+            ),
+            (
+                "limits: {per_block_in_flight: 1000001}",
+                "limits.per_block_in_flight",
+            ),
+            ("limits: {max_tunnels: 0}", "limits.max_tunnels"),
+            ("limits: {max_tunnels: 1000001}", "limits.max_tunnels"),
+            (
+                "limits: {per_block_tunnels: -1}",
+                "limits.per_block_tunnels",
+            ),
+            (
+                "limits: {per_block_tunnels: 1000001}",
+                "limits.per_block_tunnels",
+            ),
             ("adaptive: {window: 0s}", "adaptive.window"),
             ("adaptive: {window: 301s}", "adaptive.window"),
             ("adaptive: {cooldown: 0s}", "adaptive.cooldown"),
@@ -1986,6 +2562,26 @@ mod tests {
             ("timeouts: {upstream: 3601s}", "timeouts.upstream"),
             ("timeouts: {idle: 999ms}", "timeouts.idle"),
             ("timeouts: {idle: 61m}", "timeouts.idle"),
+            ("timeouts: {write_stall: 999ms}", "timeouts.write_stall"),
+            ("timeouts: {write_stall: 3601s}", "timeouts.write_stall"),
+            ("timeouts: {tunnel_idle: 999ms}", "timeouts.tunnel_idle"),
+            ("timeouts: {tunnel_idle: 86401s}", "timeouts.tunnel_idle"),
+            ("timeouts: {tunnel_idle: 600}", "timeouts.tunnel_idle"),
+            (
+                "limits: {ipv6_concurrency_prefix: 31}",
+                "limits.ipv6_concurrency_prefix",
+            ),
+            (
+                "limits: {ipv6_concurrency_prefix: 65}",
+                "limits.ipv6_concurrency_prefix",
+            ),
+            ("timeouts: {upload_min_rate: 0}", "timeouts.upload_min_rate"),
+            (
+                "timeouts: {upload_min_rate: 1000000001}",
+                "timeouts.upload_min_rate",
+            ),
+            ("timeouts: {upload: 999ms}", "timeouts.upload"),
+            ("timeouts: {upload: 86401s}", "timeouts.upload"),
         ] {
             rejects(&with(extra), key);
         }
@@ -2050,6 +2646,62 @@ mod tests {
             (Duration::from_secs(300), Duration::from_secs(1))
         );
         assert_eq!((a.hysteresis, a.max_bits), (0.0001, 8));
+
+        let l = parse(&with(
+            "limits: {max_connections: 1, per_block_in_flight: 1, max_tunnels: 1, \
+             per_block_tunnels: 1}",
+        ))
+        .limits;
+        assert_eq!(
+            (
+                l.max_connections.get(),
+                l.per_block_in_flight.get(),
+                l.max_tunnels.get(),
+                l.per_block_tunnels.get()
+            ),
+            (1, 1, 1, 1)
+        );
+        let l = parse(&with(
+            "limits: {max_connections: 1000000, per_block_in_flight: 1000000, \
+             max_tunnels: 1000000, per_block_tunnels: 1000000}",
+        ))
+        .limits;
+        assert_eq!(
+            (
+                l.max_connections.get(),
+                l.per_block_in_flight.get(),
+                l.max_tunnels.get(),
+                l.per_block_tunnels.get()
+            ),
+            (1_000_000, 1_000_000, 1_000_000, 1_000_000)
+        );
+        let l = parse(&with("limits: {ipv6_concurrency_prefix: 32}")).limits;
+        assert_eq!(l.ipv6_concurrency_prefix, 32);
+        let l = parse(&with("limits: {ipv6_concurrency_prefix: 64}")).limits;
+        assert_eq!(l.ipv6_concurrency_prefix, 64);
+        let t = parse(&with("timeouts: {upload_min_rate: 1, upload: 1s}")).timeouts;
+        assert_eq!(t.upload_min_rate.map(NonZeroU64::get), Some(1));
+        assert_eq!(t.upload, Some(Duration::from_secs(1)));
+        let t = parse(&with(
+            "timeouts: {upload_min_rate: 1000000000, upload: 24h}",
+        ))
+        .timeouts;
+        assert_eq!(t.upload_min_rate.map(NonZeroU64::get), Some(1_000_000_000));
+        assert_eq!(t.upload, Some(Duration::from_secs(86_400)));
+        // `null` turns both off.
+        let t = parse(&with("timeouts: {upload_min_rate: ~, upload: ~}")).timeouts;
+        assert_eq!((t.upload_min_rate, t.upload), (None, None));
+
+        let t = parse(&with("timeouts: {write_stall: 1s, tunnel_idle: 24h}")).timeouts;
+        assert_eq!(
+            (t.write_stall, t.tunnel_idle),
+            (Duration::from_secs(1), Duration::from_secs(86_400))
+        );
+        let t = parse(&with("timeouts: {write_stall: 1h, tunnel_idle: 1s}")).timeouts;
+        assert_eq!(
+            (t.write_stall, t.tunnel_idle),
+            (Duration::from_secs(3600), Duration::from_secs(1))
+        );
 
         let t = parse(&with("timeouts: {header_read: 1s, upstream: 1h, idle: 1h}")).timeouts;
         assert_eq!(
@@ -2474,7 +3126,8 @@ mod tests {
             "/.powgatex",
             "/.powgat",
             "/a;b",
-            "/%2e",
+            "/%2e%2e%2e",
+            "/a%20b/%7E",
             long_1024.as_str(),
         ] {
             assert_eq!(parse(&with(&route(prefix))).routes[0].prefix, prefix);
@@ -2495,11 +3148,16 @@ mod tests {
             rejects(&with(&route(prefix)), "routes[0].prefix");
         }
         rejects(&with("routes: [{action: pass}]"), "routes[0].prefix");
-        // A route that starts with an earlier route's prefix could never match.
+        // A route that starts with the prefix of an earlier route, which is tried
+        // first and takes the paths under it: at a segment boundary after a `pass`
+        // route, anywhere after a `ratelimit` or `challenge` route.
         for list in [
             "[{prefix: /api, action: pass}, {prefix: /api/v1, action: pass}]",
             "[{prefix: /api, action: pass}, {prefix: /api, action: challenge}]",
+            "[{prefix: /api/, action: pass}, {prefix: /api/v1-x, action: pass}]",
             "[{prefix: /, action: pass}, {prefix: /x, action: pass}]",
+            "[{prefix: /api, action: challenge}, {prefix: /apix, action: pass}]",
+            "[{prefix: /api, action: ratelimit, per_ip_rps: 1}, {prefix: /api-v2, action: challenge}]",
         ] {
             rejects(&with(&format!("routes: {list}")), "routes[1].prefix");
         }
@@ -2507,6 +3165,425 @@ mod tests {
             "routes: [{prefix: /api/v1, action: pass}, {prefix: /api, action: pass}]",
         ));
         assert_eq!(specific_first.routes.len(), 2);
+        // A `pass` route does not take a longer name, so a route for it may follow.
+        for list in [
+            "[{prefix: /oauth/callback, action: pass}, {prefix: /oauth/callback-admin, action: challenge}]",
+            "[{prefix: /oauth/callback, action: pass}, {prefix: /oauth/callbacks/, action: pass}]",
+            "[{prefix: /api, action: pass}, {prefix: /apix, action: ratelimit, per_ip_rps: 1}]",
+        ] {
+            assert_eq!(
+                parse(&with(&format!("routes: {list}"))).routes.len(),
+                2,
+                "{list}"
+            );
+        }
+    }
+
+    /// `rejects` for a route table, with a check of the message.
+    #[track_caller]
+    fn rejects_routes(routes: &str, key: &str, needle: &str) {
+        let yaml = with(&format!("routes: {routes}"));
+        match Config::from_yaml_str(&yaml) {
+            Err(ConfigError::Invalid { key: got, message }) => {
+                assert_eq!(got, key, "{yaml:?}: {message}");
+                assert!(message.contains(needle), "{yaml:?}: {message}");
+            }
+            other => panic!("{yaml:?}: expected an error at {key}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn route_prefixes_need_complete_escapes() {
+        for prefix in [
+            "/a%",
+            "/a%2",
+            "/a%2/b",
+            "/a%zz",
+            "/a%%41",
+            "/%u0061pi",
+            "/a%4G",
+        ] {
+            for action in ["pass", "challenge", "ratelimit, per_ip_rps: 1"] {
+                rejects_routes(
+                    &format!("[{{prefix: \"{prefix}\", action: {action}}}]"),
+                    "routes[0].prefix",
+                    "% that is not followed by two hex digits",
+                );
+            }
+        }
+        // A literal `%` is written `%25` (which a pass prefix cannot contain).
+        let config = parse(&with("routes: [{prefix: \"/100%25\", action: challenge}]"));
+        assert_eq!(config.routes[0].normalized_prefix(), b"/100%25");
+        assert_eq!(config.routes[0].decoded_prefix(), b"/100%");
+    }
+
+    #[test]
+    fn pass_prefixes_must_not_be_suspicious() {
+        for prefix in [
+            "/a/../b",
+            "/a/./b",
+            "/a/.",
+            "/..",
+            "/%2e",
+            "/a/%2E%2e/b",
+            "/a/..;x/b",
+            "/a%2fb",
+            "/a%5Cb",
+            "/a%00",
+            "/a%25",
+            "/a%3bb",
+            "/caf%C3%A9/",
+            "/%c0%ae",
+            "/a\\\\b",
+        ] {
+            rejects_routes(
+                &format!("[{{prefix: \"{prefix}\", action: pass}}]"),
+                "routes[0].prefix",
+                "suspicious path",
+            );
+            // The same prefixes are fine for routes that add protection.
+            let routes = format!("routes: [{{prefix: \"{prefix}\", action: challenge}}]");
+            assert_eq!(
+                parse(&with(&routes)).routes[0].prefix,
+                prefix.replace("\\\\", "\\")
+            );
+        }
+        // A plain spelling with escapes that are not suspicious is fine.
+        let config = parse(&with("routes: [{prefix: \"/%41pi/v%2E1\", action: pass}]"));
+        assert_eq!(config.routes[0].normalized_prefix(), b"/api/v.1");
+    }
+
+    /// The text of the error of loading `routes:` followed by `routes`.
+    #[track_caller]
+    fn route_error(routes: &str) -> String {
+        match Config::from_yaml_str(&with(&format!("routes: {routes}"))) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("accepted: {routes}"),
+        }
+    }
+
+    #[test]
+    fn routes_under_an_earlier_protecting_route_are_rejected() {
+        // A later ratelimit or challenge route whose normalized prefix starts with
+        // the normalized prefix of an earlier one: that route takes its paths.
+        for (routes, earlier) in [
+            (
+                "[{prefix: /api, action: challenge}, {prefix: \"/%61pi/x\", action: ratelimit, per_ip_rps: 1}]",
+                "routes[0]",
+            ),
+            (
+                "[{prefix: /Login, action: ratelimit, per_ip_rps: 1}, {prefix: /login/x, action: challenge}]",
+                "routes[0]",
+            ),
+            (
+                "[{prefix: \"/%C3%BC\", action: challenge}, {prefix: \"/%c3%bcr\", action: challenge}]",
+                "routes[0]",
+            ),
+            // Rejected by N1 alone, although this one still matches `/aa/x`
+            // through its N∞ `/aa`, which the N∞ `/a%` of `/A%25` does not cover.
+            (
+                "[{prefix: \"/A%25\", action: challenge}, {prefix: \"/a%2541\", action: challenge}]",
+                "routes[0]",
+            ),
+        ] {
+            let last = routes.matches("prefix").count() - 1;
+            let key = format!("routes[{last}].prefix");
+            rejects_routes(routes, &key, "normalizes to \"/");
+            rejects_routes(routes, &key, &format!("of {earlier}: that"));
+        }
+        assert_eq!(
+            route_error(
+                "[{prefix: /Login, action: ratelimit, per_ip_rps: 1}, \
+                 {prefix: /login/x, action: challenge}]"
+            ),
+            "routes[1].prefix: \"/login/x\" normalizes to \"/login/x\", which starts with \
+             \"/login\", the normal form of the prefix \"/Login\" of routes[0]: that ratelimit \
+             route is tried first and takes every path whose normal form starts with \
+             \"/login\"; list the more specific route first"
+        );
+        // A later pass route that such a route matches, read as a path: every path
+        // under it goes to that route, through any normal form, strip prefix or
+        // bare directory.
+        for (routes, earlier) in [
+            (
+                "[{prefix: /api/, action: ratelimit, per_ip_rps: 1}, {prefix: /API/v1, action: pass}]",
+                "routes[0]",
+            ),
+            (
+                "[{prefix: /a/../b, action: challenge}, {prefix: /b/c, action: pass}]",
+                "routes[0]",
+            ),
+            (
+                "[{prefix: /x, action: pass}, {prefix: \"/y;z\", action: challenge}, {prefix: /Y/z, action: pass}]",
+                "routes[1]",
+            ),
+            (
+                "[{prefix: \"/a%3Ab/\", action: challenge}, {prefix: /a:b/, action: pass}]",
+                "routes[0]",
+            ),
+            (
+                "[{prefix: /admin/, action: challenge}, {prefix: /admin, action: pass}]",
+                "routes[0]",
+            ),
+            (
+                "[{prefix: /admin/, action: challenge}, {prefix: /admin., action: pass}]",
+                "routes[0]",
+            ),
+            (
+                "[{prefix: /admin/, action: challenge}, {prefix: /index.php/admin/hooks, action: pass}]",
+                "routes[0]",
+            ),
+        ] {
+            let last = routes.matches("prefix").count() - 1;
+            rejects_routes(
+                routes,
+                &format!("routes[{last}].prefix"),
+                &format!("of {earlier}: that"),
+            );
+        }
+        assert_eq!(
+            route_error(
+                "[{prefix: /api/, action: ratelimit, per_ip_rps: 1}, \
+                 {prefix: /API/v1, action: pass}]"
+            ),
+            "routes[1].prefix: \"/API/v1\" lies under the prefix \"/api/\" of routes[0]: that \
+             ratelimit route is tried first and matches this prefix and every path under it, \
+             in one of their normal forms (PROTOCOL.md §7.6), so this pass route could never \
+             match; list the more specific route first"
+        );
+        // Later routes that some paths still reach.
+        for routes in [
+            "[{prefix: \"/a%3Ab/\", action: challenge}, {prefix: /a:b/, action: ratelimit, per_ip_rps: 1}]",
+            "[{prefix: /api/v1, action: ratelimit, per_ip_rps: 1}, {prefix: /api/, action: challenge}]",
+            "[{prefix: /api/, action: ratelimit, per_ip_rps: 1}, {prefix: /apix, action: pass}]",
+            "[{prefix: /api/, action: ratelimit, per_ip_rps: 1}, {prefix: /, action: pass}]",
+            "[{prefix: /admin/, action: challenge}, {prefix: /adminx, action: pass}]",
+            "[{prefix: /admin/, action: challenge}, {prefix: /index.php/adminx, action: pass}]",
+            "[{prefix: /admin/, action: challenge}, {prefix: /admin, action: ratelimit, per_ip_rps: 1}]",
+        ] {
+            assert_eq!(
+                parse(&with(&format!("routes: {routes}"))).routes.len(),
+                2,
+                "{routes}"
+            );
+        }
+    }
+
+    #[test]
+    fn protected_routes_under_an_earlier_pass_route_are_rejected() {
+        // The pass route is tried first and forwards some spelling of a path that
+        // the later route protects: the message names both and that spelling.
+        assert_eq!(
+            route_error(
+                "[{prefix: /Webhooks/, action: pass}, {prefix: /webhooks/admin, action: challenge}]"
+            ),
+            "routes[1].prefix: \"/webhooks/admin\" lies under the prefix \"/Webhooks/\" of the \
+             pass route routes[0] in another spelling: \"/Webhooks/admin\" matches routes[0], \
+             which is tried first and forwards it unchecked, although it is a path of \
+             routes[1]; list routes[1] before routes[0]"
+        );
+        for (routes, spelling) in [
+            (
+                "[{prefix: /api/, action: pass}, {prefix: /API/v1, action: ratelimit, per_ip_rps: 1}]",
+                "/api/v1",
+            ),
+            (
+                "[{prefix: /api, action: pass}, {prefix: \"/api;v=2\", action: ratelimit, per_ip_rps: 1}]",
+                "/api",
+            ),
+            (
+                "[{prefix: /Hooks/, action: pass}, {prefix: /hooks/, action: challenge}]",
+                "/Hooks/",
+            ),
+            // Behind a strip prefix, in the decoded form of the protected prefix,
+            // and in the Windows form of the pass prefix.
+            (
+                "[{prefix: /index.php, action: pass}, {prefix: /admin/, action: challenge}]",
+                "/index.php/admin/",
+            ),
+            (
+                "[{prefix: /a:b/, action: pass}, {prefix: \"/a%3Ab/x\", action: challenge}]",
+                "/a:b/x",
+            ),
+            (
+                "[{prefix: /webhooks./, action: pass}, {prefix: /webhooks/admin, action: ratelimit, per_ip_rps: 1}]",
+                "/webhooks./admin",
+            ),
+            // The last segment of these pass prefixes vanishes in a normal form, so
+            // the spelling continues them after a `/`.
+            (
+                "[{prefix: \"/a/;x\", action: pass}, {prefix: /a/admin, action: challenge}]",
+                "/a/;x/admin",
+            ),
+            (
+                "[{prefix: /a/..., action: pass}, {prefix: /a/admin, action: challenge}]",
+                "/a/.../admin",
+            ),
+        ] {
+            let message = route_error(routes);
+            assert!(
+                message.starts_with("routes[1].prefix: ")
+                    && message.contains(&format!("{spelling:?} matches routes[0]"))
+                    && message.contains("list routes[1] before routes[0]"),
+                "{routes}: {message}"
+            );
+        }
+        // Accepted: the protecting route first, a more specific pass route (a
+        // carve-out), a longer name, and a protected path that no spelling the pass
+        // route accepts can reach (non-ASCII paths are suspicious).
+        for routes in [
+            "[{prefix: /webhooks/admin, action: challenge}, {prefix: /Webhooks/, action: pass}]",
+            "[{prefix: /webhooks/github, action: pass}, {prefix: /webhooks/, action: challenge}]",
+            "[{prefix: /Webhooks/github, action: pass}, {prefix: /webhooks/, action: challenge}]",
+            "[{prefix: /oauth/callback, action: pass}, {prefix: /oauth/callback-admin, action: challenge}]",
+            "[{prefix: /Hooks/, action: pass}, {prefix: \"/hooks/%C3%BC/\", action: challenge}]",
+        ] {
+            assert_eq!(
+                parse(&with(&format!("routes: {routes}"))).routes.len(),
+                2,
+                "{routes}"
+            );
+        }
+        // Without strip prefixes, the front controller is just another path.
+        let config = parse(&with(
+            "path_normalization: {strip_prefixes: []}\nroutes: \
+             [{prefix: /index.php, action: pass}, {prefix: /admin/, action: challenge}]",
+        ));
+        assert_eq!(config.routes.len(), 2);
+    }
+
+    #[test]
+    fn path_normalization_strip_prefixes() {
+        let default = parse(&with("routes: [{prefix: /admin/, action: challenge}]"));
+        assert_eq!(
+            default.path_normalization.strip_prefixes,
+            DEFAULT_STRIP_PREFIXES
+        );
+        assert_eq!(
+            default.routes[0].strip_prefixes(),
+            [Box::from(&b"/index.php"[..])]
+        );
+        let custom = parse(&with(
+            "path_normalization:\n  strip_prefixes: [/app.php, /Index.php, /cgi-bin/run]\n\
+             routes: [{prefix: /admin/, action: challenge}, {prefix: /hooks/, action: pass}]",
+        ));
+        assert_eq!(
+            custom.path_normalization.strip_prefixes,
+            ["/app.php", "/Index.php", "/cgi-bin/run"]
+        );
+        for route in &custom.routes {
+            assert_eq!(
+                route.strip_prefixes(),
+                [&b"/app.php"[..], b"/index.php", b"/cgi-bin/run"].map(Box::from)
+            );
+        }
+        let none = parse(&with(
+            "path_normalization: {strip_prefixes: []}\nroutes: [{prefix: /admin/, action: challenge}]",
+        ));
+        assert!(none.routes[0].strip_prefixes().is_empty());
+        assert_eq!(
+            parse(&with("path_normalization: {}")).path_normalization,
+            PathNormalizationConfig::default()
+        );
+        let long_256 = format!("/{}", "a".repeat(255));
+        let long_257 = format!("/{}", "a".repeat(256));
+        assert_eq!(
+            parse(&with(&format!(
+                "path_normalization: {{strip_prefixes: [\"{long_256}\"]}}"
+            )))
+            .path_normalization
+            .strip_prefixes,
+            std::slice::from_ref(&long_256)
+        );
+        for entry in [
+            "index.php",
+            "/",
+            "/a/",
+            "/a//b",
+            "/a/./b",
+            "/a/..",
+            "/%61",
+            "/a;b",
+            "/a\\\\b",
+            "/a?b",
+            "/a#b",
+            "/a b",
+            "/\u{e9}",
+            "",
+            long_257.as_str(),
+        ] {
+            rejects(
+                &with(&format!(
+                    "path_normalization: {{strip_prefixes: [/x, \"{entry}\"]}}"
+                )),
+                "path_normalization.strip_prefixes[1]",
+            );
+        }
+        let seventeen: Vec<String> = (0..17).map(|i| format!("/p{i}")).collect();
+        rejects(
+            &with(&format!(
+                "path_normalization: {{strip_prefixes: [{}]}}",
+                seventeen.join(", ")
+            )),
+            "path_normalization.strip_prefixes",
+        );
+        rejects(&with("path_normalization: ~"), "path_normalization");
+        rejects(
+            &with("path_normalization: {strip_prefixes: ~}"),
+            "path_normalization.strip_prefixes",
+        );
+        rejects_yaml(&with("path_normalization: {strip: [/x]}"), "unknown field");
+    }
+
+    #[test]
+    fn protected_prefixes_must_not_start_with_a_strip_prefix() {
+        for (prefix, stripped) in [
+            ("/index.php/admin/", "/admin/"),
+            ("/Index.php", "/"),
+            ("/index.php;x/a", "/a"),
+            ("/index.php/", "/"),
+        ] {
+            for action in ["challenge", "ratelimit, per_ip_rps: 1"] {
+                rejects_routes(
+                    &format!("[{{prefix: \"{prefix}\", action: {action}}}]"),
+                    "routes[0].prefix",
+                    &format!("write the prefix without it, as {stripped:?}"),
+                );
+            }
+        }
+        // A longer name, a pass route, or another list of strip prefixes is fine.
+        for routes in [
+            "routes: [{prefix: /index.phpx/, action: challenge}]",
+            "routes: [{prefix: /index.php/hooks/, action: pass}]",
+            "path_normalization: {strip_prefixes: [/app.php]}\n\
+             routes: [{prefix: /index.php/admin/, action: challenge}]",
+        ] {
+            assert_eq!(parse(&with(routes)).routes.len(), 1, "{routes}");
+        }
+    }
+
+    #[test]
+    fn routes_store_the_normal_forms_of_their_prefix() {
+        let config = parse(&with(
+            "routes: [{prefix: \"/API/%7Ev1;x/../b\", action: challenge}, \
+             {prefix: \"/Caf%C3%A9\", action: ratelimit, per_ip_rps: 1}]",
+        ));
+        assert_eq!(config.routes[0].prefix, "/API/%7Ev1;x/../b");
+        assert_eq!(config.routes[0].normalized_prefix(), b"/api/b");
+        assert_eq!(config.routes[0].decoded_prefix(), b"/api/b");
+        assert_eq!(config.routes[1].normalized_prefix(), b"/caf%c3%a9");
+        assert_eq!(config.routes[1].decoded_prefix(), "/caf\u{e9}".as_bytes());
+        // `Route::new` computes the same forms.
+        assert_eq!(
+            config.routes[1],
+            Route::new(
+                "/Caf%C3%A9",
+                RouteAction::RateLimit {
+                    per_ip_rps: nz(1),
+                    burst: nz(2)
+                }
+            )
+        );
     }
 
     #[test]

@@ -44,9 +44,11 @@ const CORE_SECTIONS: &[&str] = &[
     "lang_cases",
 ];
 
-/// Sections that `policy` (route matching, navigation, admin host, decisions)
-/// checks.
+/// Sections that `policy` (path normal form, route matching, navigation, admin
+/// host, decisions) checks.
 const POLICY_SECTIONS: &[&str] = &[
+    "normalized_path_cases",
+    "path_variant_cases",
     "suspicious_path_cases",
     "route_match_cases",
     "navigation_cases",

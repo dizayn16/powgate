@@ -8,24 +8,9 @@ use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
-use crate::support::{Gate, api, request, send};
+use crate::support::{Gate, api, request, send, time_until_closed};
 
 const TIMEOUTS: &str = "timeouts:\n  header_read: 1s\n  idle: 3s\n";
-
-/// Waits until the server closes `stream`; returns how long that took.
-async fn time_until_closed(stream: &mut TcpStream) -> Duration {
-    let started = Instant::now();
-    let mut buffer = [0u8; 256];
-    loop {
-        let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buffer))
-            .await
-            .expect("the connection stayed open");
-        match read {
-            Ok(0) | Err(_) => return started.elapsed(),
-            Ok(_) => {}
-        }
-    }
-}
 
 #[tokio::test]
 async fn stalled_request_head_is_cut_after_header_read() {
@@ -158,4 +143,28 @@ async fn http_1_0_clients_are_served() {
     assert!(response.starts_with("HTTP/1.0 200 "), "{response}");
     let reply = gate.send(request("GET", "/new", &[], "")).await;
     assert_eq!(reply.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn request_heads_are_limited_to_64_kib() {
+    let gate = Gate::start("").await;
+    // A complete head of about 60 KB is served.
+    let big = "a".repeat(60_000);
+    let reply = gate
+        .send(request("GET", "/", &[("x-big", big.as_str())], ""))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK);
+
+    // 64 KiB without the end of the head: 431. Exactly 65 536 bytes, so that
+    // powgate has read everything when it answers (unread bytes would turn its
+    // close into a reset that can discard the response). Complete heads over the
+    // limit are refused the same way (`max_header_size`).
+    let start = format!(
+        "GET / HTTP/1.1\r\nHost: {}\r\nX-Big: ",
+        crate::support::HOST
+    );
+    let mut head = start.into_bytes();
+    head.resize(64 * 1024, b'a');
+    let response = crate::support::raw(gate.addr, &head).await;
+    assert!(response.starts_with("HTTP/1.1 431 "), "{response}");
 }

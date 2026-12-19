@@ -1,8 +1,9 @@
 //! Checks the `policy` module against `docs/vectors/vectors.json`, the executable
 //! form of PROTOCOL.md §7.4–§7.7 and §7.9 produced by the independent Python
 //! reference (`docs/vectors/gen_vectors.py`): `decision_cases`,
-//! `navigation_cases` (both `expected` and `wants_html`), `suspicious_path_cases`,
-//! `route_match_cases` and `admin_host_cases`.
+//! `navigation_cases` (both `expected` and `wants_html`), `normalized_path_cases`,
+//! `path_variant_cases`, `suspicious_path_cases`, `route_match_cases` and
+//! `admin_host_cases`.
 //!
 //! Every case is checked; an unknown route, action, token status or decision
 //! string fails the test instead of being skipped.
@@ -14,7 +15,7 @@ use powgate::adaptive::Requirement;
 use powgate::config::{ActionKind, Route, RouteAction};
 use powgate::policy::{
     Decision, Facts, RouteMatch, decide, is_loopback_host, is_navigation, is_suspicious_path,
-    match_route, wants_html,
+    match_route, normalize_path, normalize_path_decoded, normalize_path_windows, wants_html,
 };
 use powgate::token::{TokenStatus, VerifiedToken};
 use serde_json::Value;
@@ -198,9 +199,38 @@ fn navigation_cases() {
 }
 
 #[test]
+fn normalized_path_cases() {
+    let v = vectors();
+    for case in cases(&v, "normalized_path_cases", 47) {
+        let path = bytes(&case["path"]);
+        let expected = bytes(&case["expected"]);
+        assert_eq!(*normalize_path(&path), *expected, "{case}");
+        // The normal form is its own normal form.
+        assert_eq!(*normalize_path(&expected), *expected, "{case}");
+    }
+}
+
+#[test]
+fn path_variant_cases() {
+    let v = vectors();
+    for case in cases(&v, "path_variant_cases", 46) {
+        let path = bytes(&case["path"]);
+        let n1 = bytes(&case["n1"]);
+        let ninf = bytes(&case["ninf"]);
+        let nw = bytes(&case["nw"]);
+        assert_eq!(*normalize_path(&path), *n1, "N1: {case}");
+        assert_eq!(*normalize_path_decoded(&path), *ninf, "N∞: {case}");
+        assert_eq!(*normalize_path_windows(&path), *nw, "Nw: {case}");
+        // N1 and Nw are idempotent (N∞ is not when its rounds run out: `/%61`).
+        assert_eq!(*normalize_path(&n1), *n1, "{case}");
+        assert_eq!(*normalize_path_windows(&nw), *nw, "{case}");
+    }
+}
+
+#[test]
 fn suspicious_path_cases() {
     let v = vectors();
-    for case in cases(&v, "suspicious_path_cases", 26) {
+    for case in cases(&v, "suspicious_path_cases", 62) {
         let path = bytes(&case["path"]);
         assert_eq!(
             is_suspicious_path(&path),
@@ -213,29 +243,67 @@ fn suspicious_path_cases() {
 #[test]
 fn route_match_cases() {
     let v = vectors();
-    let table = &v["route_match_cases"];
-    let routes: Vec<Route> = cases(table, "routes", 4)
-        .iter()
-        .map(|r| Route {
-            prefix: str_of(r, "prefix").to_owned(),
-            action: match action(str_of(r, "action")) {
-                ActionKind::Pass => RouteAction::Pass,
-                ActionKind::RateLimit => RouteAction::RateLimit {
-                    per_ip_rps: NonZeroU32::new(20).expect("non-zero"),
-                    burst: NonZeroU32::new(40).expect("non-zero"),
-                },
-                ActionKind::Challenge => RouteAction::Challenge { adaptive: None },
-            },
-        })
-        .collect();
-    for case in cases(table, "cases", 13) {
-        let path = bytes(&case["path"]);
-        assert_eq!(
-            match_route(&path, &routes),
-            route_match(&case["expected"]),
-            "{case}"
-        );
+    // (number of routes, number of cases) of each route table.
+    let sizes = [
+        (4, 46),
+        (4, 19),
+        (3, 15),
+        (3, 22),
+        (3, 9),
+        (4, 19),
+        (3, 23),
+        (2, 3),
+        (2, 2),
+        (2, 7),
+    ];
+    let mut targets = 0;
+    let tables = cases(&v, "route_match_cases", sizes.len());
+    for (table, (n_routes, n_cases)) in tables.iter().zip(sizes) {
+        let routes: Vec<Route> = cases(table, "routes", n_routes)
+            .iter()
+            .map(|r| {
+                let action = match action(str_of(r, "action")) {
+                    ActionKind::Pass => RouteAction::Pass,
+                    ActionKind::RateLimit => RouteAction::RateLimit {
+                        per_ip_rps: NonZeroU32::new(20).expect("non-zero"),
+                        burst: NonZeroU32::new(40).expect("non-zero"),
+                    },
+                    ActionKind::Challenge => RouteAction::Challenge { adaptive: None },
+                };
+                let route = Route::new(str_of(r, "prefix"), action);
+                // A table without `strip_prefixes` uses the default list.
+                match table.get("strip_prefixes") {
+                    Some(list) => {
+                        let list: Vec<&str> = list
+                            .as_array()
+                            .expect("strip_prefixes is an array")
+                            .iter()
+                            .map(|entry| entry.as_str().expect("a strip prefix is a string"))
+                            .collect();
+                        route.with_strip_prefixes(&list)
+                    }
+                    None => route,
+                }
+            })
+            .collect();
+        for case in cases(table, "cases", n_cases) {
+            let path = bytes(&case["path"]);
+            // A case with a request target pins that only its path component, the
+            // part before `?`, is matched.
+            if let Some(target) = case.get("target") {
+                let target = bytes(target);
+                let before_query = target.split(|&b| b == b'?').next().unwrap_or_default();
+                assert_eq!(before_query, &path[..], "{case}");
+                targets += 1;
+            }
+            assert_eq!(
+                match_route(&path, &routes),
+                route_match(&case["expected"]),
+                "{case} with {routes:?}"
+            );
+        }
     }
+    assert_eq!(targets, 2, "cases with a request target");
 }
 
 #[test]
