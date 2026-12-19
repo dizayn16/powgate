@@ -1,0 +1,220 @@
+# powgate configuration
+
+powgate reads one YAML file, given with `powgate --config <path>`.
+[`config.example.yaml`](../config.example.yaml) shows every key with its default.
+The Rust types are in `src/config.rs`; their `Default` impls hold the defaults
+listed here.
+
+## File format
+
+* YAML 1.2, one document whose top level is a mapping. powgate parses it with
+  `serde-saphyr` (3.x).
+* **Unknown keys are errors**, at every level, so typos cannot silently fall back to
+  defaults. Duplicate keys are errors too.
+* Every key is optional except `upstream`. `null` (or `~`) means "absent" for keys
+  whose default is "none".
+* Errors name the key path, for example `adaptive.levels[1].bits` or
+  `routes[2].prefix`.
+
+## Value types
+
+| Type           | Syntax                                                                                     |
+|----------------|--------------------------------------------------------------------------------------------|
+| duration       | string `<digits><unit>`, regex `^[0-9]{1,9}(ms\|s\|m\|h\|d)$`: `ms` milliseconds, `s` seconds, `m` minutes, `h` hours, `d` days. One number and one unit: `90m`, not `1h30m`; no spaces, signs or fractions. A bare YAML number such as `1800` is rejected; always give a unit. Keys marked **whole seconds** reject values such as `1500ms`. |
+| socket address | string `IP:port`; IPv6 in brackets, e.g. `"[::1]:8080"`. Host names are not accepted.     |
+| network        | string: an IPv4 or IPv6 address (meaning /32 or /128) or a CIDR `address/prefix`. Host bits must be zero (`10.0.0.0/8`, not `10.0.0.1/8`). IPv4-mapped IPv6 forms (`::ffff:10.0.0.0/104`) are rejected; write the IPv4 form. Quote IPv6 values in YAML. |
+| integer        | YAML integer                                                                               |
+| number         | YAML integer or decimal                                                                    |
+
+## Keys
+
+### Top level
+
+| Key               | Type                     | Default                          | Validation | Meaning |
+|-------------------|--------------------------|----------------------------------|------------|---------|
+| `listen`          | socket address           | `"127.0.0.1:8080"`               | port 0 allowed (ephemeral port, for tests) | Address of the proxy listener. The front proxy (Caddy, Nginx) connects here. |
+| `upstream`        | string (URL)             | **required**                     | `http://host[:port]` with an optional trailing `/`; scheme case-insensitive; `host` is a DNS name or IPv4 address (`[A-Za-z0-9.-]`, 1 to 253 characters) or a bracketed IPv6 literal; port 1–65535, default 80; no user info, no path other than `/`, no query, no fragment. `https://` is rejected in v0.1. | The application. powgate forwards to it over plain HTTP/1.1. |
+| `admin_listen`    | socket address or null   | null (disabled)                  | must be a loopback address (`127.0.0.0/8` or `::1`); must differ from `listen` unless both use port 0 | Admin API: `GET /healthz`, `GET /status`, `PUT /mode` (no authentication, hence loopback only). |
+| `trusted_proxies` | list of networks         | `["127.0.0.1/32", "::1/128"]`    | at most 1024 entries; may be empty | Peers whose `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` are believed (see PROTOCOL.md §3). With an empty list these headers are ignored and every client is identified by its TCP address. |
+| `secret_file`     | string (path) or null    | null                             | checked when the secret is loaded (see [Secret](#secret)) | File holding the HMAC secret. Ignored when `POWGATE_SECRET` is set. |
+| `mode`            | `off` \| `auto` \| `always` | `auto`                        | exactly one of these lowercase words (unquoted `off` works) | Initial protection mode; the admin API can change it at runtime. `off`: never challenge (rate-limit routes still apply). `auto`: the adaptive levels decide. `always`: the effective level is at least 1 everywhere. |
+| `cookie`          | mapping                  | see below                        |            |         |
+| `challenge`       | mapping                  | see below                        |            |         |
+| `limits`          | mapping                  | see below                        |            |         |
+| `adaptive`        | mapping                  | see below                        |            |         |
+| `routes`          | list of mappings         | `[]`                             | at most 256 entries; see [Routes](#routes) | Route table, first match wins. |
+| `allowlist`       | list of networks         | `[]`                             | at most 10 000 entries | Client networks that are never challenged (for example a search engine's published ranges). `ratelimit` routes still apply their per-IP limits to them. Matched against the resolved client IP. |
+| `timeouts`        | mapping                  | see below                        |            |         |
+
+### `cookie`
+
+| Key           | Type     | Default     | Validation | Meaning |
+|---------------|----------|-------------|------------|---------|
+| `name`        | string   | `"powgate"` | 1–64 characters, each a letter, a digit or one of ``!#$%&'*+-.^_`\|~`` (an RFC 6265 token) | Cookie name. A `__Host-` or `__Secure-` prefix only works if every request arrives over HTTPS (`X-Forwarded-Proto: https` from a trusted proxy). |
+| `ttl`         | duration | `30m`       | whole seconds, 1m–7d, greater than `challenge.ttl` | Token lifetime, counted from the challenge's timestamp. |
+| `ipv4_prefix` | integer  | `24`        | 8–32       | IPv4 prefix length of the network a token is bound to. |
+| `ipv6_prefix` | integer  | `64`        | 16–128     | IPv6 prefix length of the network a token is bound to. |
+
+### `challenge`
+
+| Key   | Type     | Default | Validation              | Meaning |
+|-------|----------|---------|-------------------------|---------|
+| `ttl` | duration | `5m`    | whole seconds, 30s–1h   | How long a served challenge can be submitted. |
+
+### `limits`
+
+| Key                     | Type    | Default | Validation  | Meaning |
+|-------------------------|---------|---------|-------------|---------|
+| `per_token_rps`         | integer | `50`    | 1–1 000 000 | Sustained requests per second per token on `challenge` routes while the gate is closed. One page view can easily make dozens of requests, so be generous. |
+| `per_token_burst`       | integer | `200`   | 1–1 000 000 | Burst size per token. |
+| `per_block_rps`         | integer or null | `300` | 1–1 000 000, or `null` to disable the cap | Aggregate cap for verified traffic per IP block: requests per second that all tokens of one IP block together may make on `challenge` routes while the level is at least 1. Checked after the per-token limit; both must admit. |
+| `per_block_burst`       | integer or null | `600` | 1–1 000 000; must be absent or `null` when `per_block_rps` is `null`, and must not be `null` otherwise | Burst of the per-IP-block cap. |
+| `verify_per_ip_per_min` | integer | `300`   | 1–1 000 000 | Solution submissions per IP block per minute (also the burst). Verifying is cheap; a low value can lock out a carrier's CGNAT range during an attack. |
+| `max_keys`              | integer | `100000` | 1–10 000 000 | Most keys (tokens or IP blocks) one limiter holds; see below. |
+
+Where per-IP-block limits apply: `ratelimit` routes (`per_ip_rps`), the verify
+endpoint (`verify_per_ip_per_min`) and the per-block cap above. Many users can share
+one address behind CGNAT, so the cap only covers verified traffic on `challenge`
+routes while the gate is closed (level 1 or higher), where an attacker with a native
+solver could otherwise mint many tokens per IP block and add up their per-token
+limits. Raise it if large NATs sit in front of your users.
+
+**Memory bound.** Every limiter (per token, per block, verify, and each `ratelimit`
+route) holds at most `max_keys` keys. When a new key arrives at capacity, the
+limiter drops expired keys (at most once per second); if it is still full, the
+request is checked against one shared overflow bucket with the quota of a single
+key, and powgate logs a warning (at most once a minute per limiter). An attacker
+rotating IPv6 /64 blocks therefore cannot grow memory without bound, at the cost of
+sharing one bucket while the table is full.
+
+### `adaptive`
+
+The global adaptive engine. It measures challenge-action traffic over a sliding
+window and picks a protection level; level 0 means fully transparent.
+
+| Key          | Type     | Default | Validation | Meaning |
+|--------------|----------|---------|------------|---------|
+| `window`     | duration | `10s`   | whole seconds, 1s–300s | Length of the sliding window (1-second buckets) the rates are averaged over. |
+| `cooldown`   | duration | `5m`    | whole seconds, 1s–24h | How long the current level must stay calm before it drops by one. Each further step down needs another full cooldown. |
+| `hysteresis` | number   | `0.7`   | `0 < hysteresis ≤ 1` | Factor of the calm rule below: a rate counts as calm when it is below `hysteresis ×` its threshold. |
+| `max_bits`   | integer  | `22`    | 8–32 | Upper limit for every `bits` value, global and per route. |
+| `levels`     | list     | two levels, below | 1–8 entries; `bits` strictly increasing | Level 1 is the first entry, level 2 the second, and so on. |
+
+Each entry of `levels`:
+
+| Key                 | Type    | Validation | Meaning |
+|---------------------|---------|------------|---------|
+| `bits`              | integer | 8 ≤ bits ≤ `max_bits` | Total proof-of-work difficulty at this level: about `2^bits` SHA-256 hashes, split into 4 puzzles. Required. |
+| `rps`               | number  | finite, > 0 | Requests per second (window average) that trigger this level. |
+| `not_found_per_sec` | number  | finite, > 0 | Upstream `404` responses per second (window average) that trigger this level. |
+
+Every level needs at least one of `rps` and `not_found_per_sec`. Default:
+
+```yaml
+levels:
+  - { bits: 16, rps: 200, not_found_per_sec: 30 }
+  - { bits: 20, rps: 800 }
+```
+
+Behaviour (full definition in `src/adaptive.rs`):
+
+* Only **challenge-action traffic** counts: requests that match no route, requests
+  with a suspicious path, and requests on `challenge` routes. Requests on `pass` and
+  `ratelimit` routes, and their upstream responses, are not counted at all, so bulk
+  webhook or API traffic never triggers page challenges.
+* A level is **triggered** when any of its thresholds is reached. The engine jumps
+  straight to the highest triggered level at the next one-second tick.
+* A level is **calm** when both hold:
+  1. every rate is below `hysteresis ×` its own threshold on the current level:
+     requests per second below `hysteresis × rps` (if the level has `rps`), and
+     upstream 404s per second below `hysteresis × not_found_per_sec` (if it has
+     that);
+  2. the **gated rate** (requests refused for lack of a token: challenge pages and
+     `429 challenge_required`) is below `hysteresis ×` the largest threshold of the
+     current level.
+
+  Refused requests are counted as requests too, so for a level with an `rps`
+  threshold rule 2 follows from rule 1. It matters for a level that only has
+  `not_found_per_sec`: there it keeps the level up while the gate absorbs an
+  attack that no longer reaches the application and so causes no 404s. Solved
+  challenges are not counted, so replaying a solution cannot lower the level. With
+  the default level 1, calm means fewer than 140 requests and fewer than 21
+  upstream 404s per second.
+* After `cooldown` of uninterrupted calm the level drops by one.
+
+Known effects:
+
+* A 404 scanner that the gate is absorbing on a level that also has an `rps`
+  threshold causes no 404s while it is gated, so the level can drop after
+  `cooldown`. It re-triggers within about one `window`, so the scanner gets roughly
+  one window of passthrough per cooldown.
+* On a busy route, a level with only `not_found_per_sec` can be held up by the
+  gating of new visitors (each is refused once before solving). Give such a level
+  an `rps` threshold as well.
+
+### `routes`
+
+Each entry:
+
+| Key          | Type    | Default | Validation | Meaning |
+|--------------|---------|---------|------------|---------|
+| `prefix`     | string  | **required** | starts with `/`; 1–1024 bytes of visible ASCII (`0x21`–`0x7E`) except `?` and `#`; must not be `/.powgate` or start with `/.powgate/`; must not start with the prefix of an earlier route (such a route could never match) | Byte-wise, case-sensitive prefix of the request path. Use a trailing slash to match a directory: `/api` also matches `/apiary`. |
+| `action`     | `pass` \| `ratelimit` \| `challenge` | **required** | | `pass`: forward without checks. `ratelimit`: forward while the client's IP block stays within `per_ip_rps`/`burst`, else `429`. `challenge`: protect with the proof-of-work gate. |
+| `per_ip_rps` | integer | required for `ratelimit` | 1–1 000 000; only allowed with `ratelimit` | Sustained requests per second per IP block. |
+| `burst`      | integer | `2 × per_ip_rps` | 1–1 000 000; only allowed with `ratelimit` | Burst per IP block. |
+| `adaptive`   | mapping | absent | only allowed with `challenge` | The route's own adaptive engine (below). |
+
+Requests that match no route, and requests with a suspicious path (dot-segments,
+encoded slashes or backslashes; PROTOCOL.md §7.6), get the `challenge` action.
+
+A route `adaptive` block accepts `levels` (required, same rules as above, `bits` at
+most the global `max_bits`) and optionally `window`, `cooldown` and `hysteresis`,
+which default to the global values. `max_bits` cannot be set per route. The route's
+engine only counts requests matched to that route. For such a request the required
+difficulty is the larger of the global engine's and the route engine's.
+
+Callbacks that arrive without a browser (OAuth redirects handled by servers, payment
+webhooks, health checks) should be `pass` routes.
+
+### `timeouts`
+
+| Key           | Type     | Default | Validation | Meaning |
+|---------------|----------|---------|------------|---------|
+| `header_read` | duration | `10s`   | 1s–5m      | Maximum time to receive a complete request head once a request has started (slow-header protection). |
+| `upstream`    | duration | `60s`   | 1s–1h      | Maximum time from sending a request upstream until its response head arrives (connecting included). Response bodies, including server-sent events, are streamed and not limited. |
+| `idle`        | duration | `5m`    | 1s–1h      | Maximum idle time of a client connection between requests. Keep it longer than the front proxy's upstream keep-alive timeout (Nginx 60s, Caddy 2m), so powgate is never the side that closes a connection the proxy is about to reuse. |
+
+## Secret
+
+powgate signs challenges and tokens with one HMAC key. It is loaded when the server
+starts, in this order:
+
+1. The environment variable `POWGATE_SECRET`. Its bytes, trimmed of ASCII whitespace
+   at both ends, are the key. An empty (or whitespace-only) value counts as unset.
+2. Otherwise `secret_file`: the file's bytes, trimmed of ASCII whitespace at both
+   ends. A missing or unreadable file is an error.
+3. Otherwise 32 random bytes are generated and powgate logs a warning: tokens stop
+   working on every restart and differ between instances.
+
+The key is used as raw bytes; it is not hex- or base64-decoded. After trimming it
+must be at least 32 bytes long. A good way to create one:
+
+```sh
+openssl rand -base64 48 > /etc/powgate/secret
+chmod 600 /etc/powgate/secret
+```
+
+Instances that serve the same site behind one load balancer need the same secret.
+Changing the secret invalidates all tokens and outstanding challenges; visitors then
+solve one new challenge.
+
+## Cross-key rules
+
+* `cookie.ttl` > `challenge.ttl`.
+* `adaptive.levels[*].bits` and every route's `adaptive.levels[*].bits` ≤
+  `adaptive.max_bits`.
+* `admin_listen` ≠ `listen` (unless both use port 0).
+* Route prefixes: no route may start with the prefix of an earlier route.
+* `per_ip_rps` / `burst` only with `ratelimit`; `adaptive` only with `challenge`.
+* `limits.per_block_burst` is absent or `null` when `limits.per_block_rps` is
+  `null`, and is not `null` when `limits.per_block_rps` is a number.

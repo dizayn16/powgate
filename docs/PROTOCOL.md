@@ -1,0 +1,823 @@
+# powgate protocol, version 1
+
+This document is the wire contract between the powgate server (Rust) and the
+challenge page client (JavaScript), and the reference for every byte the server
+signs or parses. The two sides are implemented independently; where this text and
+an implementation disagree, this text wins, and the test vectors in
+[`vectors/vectors.json`](vectors/vectors.json) are its executable form.
+
+The key words MUST, MUST NOT, SHOULD and MAY are to be read as in RFC 2119 and
+RFC 8174.
+
+Contents:
+
+1. [Overview](#1-overview)
+2. [Encodings](#2-encodings)
+3. [Client context](#3-client-context)
+4. [Challenge](#4-challenge)
+5. [Verification](#5-verification)
+6. [Token and cookie](#6-token-and-cookie)
+7. [HTTP behaviour](#7-http-behaviour)
+8. [Security notes](#8-security-notes)
+9. [Test vectors](#9-test-vectors)
+
+## 1. Overview
+
+powgate sits between a TLS-terminating front proxy (Caddy, Nginx) and one
+application. While the protection level is 0 it forwards everything. When the
+adaptive engine raises the level, requests to protected routes need a cookie
+**token** that proves the browser solved a proof-of-work **challenge**.
+
+```text
+browser                         powgate                                  upstream
+   | GET /page (no token)          |                                        |
+   |------------------------------>|  level >= 1, navigation                |
+   |  503 challenge page           |  seed = HMAC(secret, params ‖ context) |
+   |<------------------------------|                                        |
+   |  (Web Workers solve 4 puzzles)                                         |
+   | POST /.powgate/verify         |                                        |
+   |------------------------------>|  recompute seed, check the 4 hashes    |
+   |  204 + Set-Cookie: powgate=…  |                                        |
+   |<------------------------------|                                        |
+   | GET /page (reload, token)     |                                        |
+   |------------------------------>|  token MAC valid, bits >= required     |
+   |                               |--------------------------------------->|
+   |<-------------------------------------------- 200 (streamed) -----------|
+```
+
+Responsibilities:
+
+* The **server** computes everything that involves the secret or the client's
+  identity: the client context (§3), the seed (§4.2), verification (§5) and tokens
+  (§6). It keeps no per-challenge state.
+* The **client** only parses the challenge JSON (§4.5), finds nonces (§4.3, §4.4)
+  and submits them (§5.1). It never computes hosts, IP blocks, User-Agent digests,
+  seeds or MACs; it echoes `ts`, `bits`, `rand` and `seed` unchanged.
+
+Time: `ts`, `exp` and `now` are unix seconds (UTC) from the server's wall clock.
+
+## 2. Encodings
+
+### 2.1 Notation
+
+| Notation    | Meaning                                                                  |
+|-------------|--------------------------------------------------------------------------|
+| `a ‖ b`     | concatenation of byte strings                                            |
+| `u8(n)`     | 1 byte                                                                   |
+| `u16be(n)`  | 2 bytes, unsigned, big-endian                                            |
+| `u32be(n)`  | 4 bytes, unsigned, big-endian                                            |
+| `u64be(n)`  | 8 bytes, unsigned, big-endian                                            |
+| `lp(x)`     | `u16be(len(x)) ‖ x`; `x` is at most 65 535 bytes                         |
+| `HMAC(k, m)`| HMAC-SHA256 (RFC 2104, FIPS 180-4), 32 bytes                             |
+| `SHA256(m)` | SHA-256, 32 bytes                                                        |
+| `b64u(x)`   | unpadded base64url of `x` (§2.3)                                         |
+| SP/HTAB     | the bytes `0x20` and `0x09`; "trim" removes them from both ends          |
+
+### 2.2 MAC inputs
+
+Every MAC input starts with an ASCII domain-separation label followed by one `0x00`
+byte. Integers are fixed-width big-endian. Variable-length fields are wrapped in
+`lp()`; fixed-length fields are not.
+
+| Field       | Encoding                                     | Length    |
+|-------------|----------------------------------------------|-----------|
+| label       | ASCII, then `0x00`                           | fixed     |
+| `ts`, `exp` | `u64be`                                      | 8         |
+| `bits`      | `u8`                                         | 1         |
+| `rand`      | raw bytes                                    | 16        |
+| `kid`       | `lp(ASCII)`                                  | 2 + 1..8  |
+| `host`      | `lp(bytes)` (§3.2)                           | 2 + 0..1024 |
+| `ipblock`   | `lp(canonical encoding)` (§3.3)              | 2 + 6 or 2 + 18 |
+| `ua_digest` | raw bytes (§3.3)                             | 32        |
+
+The secret (the HMAC key) is the raw byte string configured by the operator
+(`POWGATE_SECRET` or `secret_file`, see `CONFIG.md`), at least 32 bytes. The same
+key serves both MACs; the labels keep them apart.
+
+### 2.3 base64url
+
+Binary values in JSON and in cookies use the URL-safe alphabet of RFC 4648 §5
+(`A`–`Z`, `a`–`z`, `0`–`9`, `-`, `_`) **without padding**. Encoders always produce
+the canonical form. Decoders MUST reject:
+
+* any character outside the alphabet, including `=`, `+`, `/` and whitespace;
+* any length other than the expected one: 16 bytes are exactly 22 characters,
+  32 bytes are exactly 43 characters;
+* non-canonical encodings, i.e. a last character whose unused low bits are not zero
+  (for 16 bytes the last character must be one of `A`, `Q`, `g`, `w`; for 32 bytes
+  its value must be a multiple of 4).
+
+### 2.4 Decimal integers in tokens
+
+`exp` and `bits` in a token (§6.1) are written in canonical decimal: ASCII digits
+only, no sign, no leading zero unless the value is `0`, and within range
+(`exp` ≤ 2^64 − 1, `bits` ≤ 255).
+
+### 2.5 Nonces
+
+In JSON a nonce is a string of exactly 16 characters from `0`–`9`, `a`–`f`
+(lowercase), the big-endian hexadecimal form of a `u64`. Strings are used because
+JavaScript numbers cannot represent every `u64`.
+
+### 2.6 JSON
+
+JSON texts are UTF-8 (RFC 8259) without a byte-order mark. Integers are written
+without fraction or exponent. `ts` values stay within 0..2^53 − 1 so that
+JavaScript represents them exactly.
+
+### 2.7 Header values
+
+HTTP header values are handled as bytes. "The field lines" of a header are all of
+its lines in the order received. Where a header holds a comma-separated list, the
+lines are read as one list in that order (RFC 9110 §5.3) and elements are trimmed of
+SP/HTAB. "The first field line" is the first line only.
+
+## 3. Client context
+
+Challenges and tokens are bound to a **client context**: the effective host, the
+client's IP block and a digest of its User-Agent.
+
+### 3.1 Client IP
+
+Input: the TCP peer address, the `X-Forwarded-For` field lines, and the
+`trusted_proxies` networks. "Normalize" turns an IPv4-mapped IPv6 address
+(`::ffff:a.b.c.d`) into the IPv4 address `a.b.c.d`; all other addresses are kept.
+Membership tests use normalized addresses.
+
+1. Normalize the peer. If it is not trusted, the client IP is the peer. Stop.
+2. If there is no `X-Forwarded-For` field line, the client IP is the peer. Stop.
+3. Walk the list (§2.7) **from right to left**. For each element:
+   1. Trim SP/HTAB and parse it as a bare IP address: dotted-quad IPv4 without
+      leading zeros, or IPv6 text form (RFC 4291 §2.2). Ports, brackets, zone
+      identifiers (`%eth0`), empty elements and anything else are malformed.
+   2. If it is malformed, the client IP is the peer. Stop.
+   3. Normalize it. If it is not trusted, it is the client IP. Stop.
+4. If every element was trusted, the client IP is the leftmost element.
+
+Elements to the left of the client hop are never inspected, so a client cannot
+influence the result by sending its own `X-Forwarded-For`.
+Vectors: `client_ip_cases`.
+
+### 3.2 Effective host and scheme
+
+`peer_trusted` means the normalized TCP peer is in `trusted_proxies`.
+
+**Effective host** (raw):
+
+1. If `peer_trusted` and there is at least one `X-Forwarded-Host` field line: take
+   the last line, take the part after its last comma (the whole line if there is
+   none), trim SP/HTAB. If the result is not empty, it is the effective host.
+2. Otherwise the value of the first `Host` field line; if there is no `Host`
+   header, the authority of an absolute-form request target; otherwise the empty
+   string.
+
+The port, if present, is kept (`example.com:8443` and `example.com` are different
+hosts). For MAC inputs the host is **lowercased**: bytes `A`–`Z` become `a`–`z`, all
+other bytes are kept. A lowercased host longer than 1024 bytes cannot form a
+context; the server answers `400` wherever it needs one (§7.1).
+Vectors: `effective_host_cases`, `contexts`.
+
+**Effective scheme**: `https` if `peer_trusted` and the part after the last comma of
+the last `X-Forwarded-Proto` field line, trimmed, equals `https`
+ASCII-case-insensitively; otherwise `http`. It only decides the cookie's `Secure`
+attribute and the forwarded `X-Forwarded-Proto` (§7.8).
+Vectors: `effective_scheme_cases`.
+
+### 3.3 IP block, User-Agent digest, context encoding
+
+**IP block**: normalize the client IP, then keep its first `p` bits and clear the
+rest, where `p` is `cookie.ipv4_prefix` (default 24) for IPv4 and
+`cookie.ipv6_prefix` (default 64) for IPv6. Canonical encoding:
+
+```text
+ipblock = u8(tag) ‖ u8(p) ‖ masked address
+tag     = 0x04 (IPv4, 4 address bytes) or 0x06 (IPv6, 16 address bytes)
+```
+
+Examples (from `ip_blocks`):
+
+| Client IP                              | Prefixes | Encoding (hex)                          |
+|----------------------------------------|----------|-----------------------------------------|
+| `203.0.113.77`                         | /24      | `0418cb007100`                          |
+| `203.0.113.77`                         | /20      | `0414cb007000`                          |
+| `::ffff:198.51.100.200`                | /24      | `0418c6336400`                          |
+| `2001:db8:abcd:12:3456:789a:bcde:f012` | /64      | `064020010db8abcd00120000000000000000`  |
+| `2001:db8:abcd:12:3456:789a:bcde:f012` | /60      | `063c20010db8abcd00100000000000000000`  |
+
+**User-Agent digest**: `ua_digest = SHA256(value of the first User-Agent field
+line, as raw bytes)`; if the header is absent, `SHA256("")`.
+
+**Context encoding**, the common tail of every MAC input:
+
+```text
+ctx = lp(host) ‖ lp(ipblock) ‖ ua_digest
+```
+
+Vectors: `ip_blocks`, `ua_digests`, `contexts` (`encoding_hex`).
+
+## 4. Challenge
+
+### 4.1 Parameters
+
+| Name                  | Value                                                         |
+|-----------------------|---------------------------------------------------------------|
+| `K`                   | 4 puzzles per challenge                                       |
+| `bits`                | total difficulty, `MIN_BITS` ≤ `bits` ≤ `adaptive.max_bits`  |
+| `MIN_BITS`            | 8                                                             |
+| `MAX_BITS`            | 32 (upper bound for `adaptive.max_bits`)                      |
+| `d`                   | per-puzzle difficulty, `bits − 2`                             |
+| challenge TTL         | `challenge.ttl`, default 300 s                                |
+| future skew allowance | 30 s                                                          |
+
+Each puzzle needs on average `2^d` hashes, so a challenge needs on average
+`K · 2^(bits − 2) = 2^bits` hashes. Splitting the work into four puzzles keeps the
+mean and makes long solving times much rarer than one puzzle of `bits` bits would.
+
+### 4.2 Seed
+
+```text
+seed = HMAC(secret, "powgate-chal-v1" ‖ 0x00 ‖ u64be(ts) ‖ u8(bits) ‖ rand ‖ ctx)
+```
+
+* `ts`: the server's current time when it issues the challenge;
+* `bits`: the required total difficulty for the request (see `adaptive`);
+* `rand`: 16 bytes from a cryptographically secure RNG, fresh per challenge;
+* `ctx`: the context encoding of the requesting client (§3.3).
+
+Vector `challenge_seed` gives the full MAC input in hex; `other_contexts` and
+`other_parameters` show that changing any input changes the seed.
+
+### 4.3 Puzzles
+
+For `j` in 0..3 the client looks for a `nonce` (any `u64`) such that
+`leading_zero_bits(H_j) ≥ d`, where
+
+```text
+H_j = SHA256(seed ‖ u32be(j) ‖ u64be(nonce))      ; 32 + 4 + 8 = 44 bytes
+```
+
+The 44-byte message fits in a single SHA-256 block (44 + 1 + 8 ≤ 64), so an
+implementation can hash it with exactly one compression function call.
+Vectors: `puzzle_hashes` (`message_hex`, `hash_hex`).
+
+### 4.4 Leading zero bits
+
+A 32-byte digest is read as a big-endian bit string: bit 0 is the most significant
+bit (`0x80`) of byte 0, bit 255 the least significant bit of byte 31.
+`leading_zero_bits` is the number of consecutive zero bits starting at bit 0, from
+0 to 256; equivalently, `256 − bitlength(digest as a big-endian unsigned integer)`.
+A digest satisfies difficulty `d` iff `leading_zero_bits ≥ d`.
+
+Examples: `00 00 1f …` has 19; `0f …` has 4; `80 …` has 0.
+Vectors: `leading_zero_bits`.
+
+### 4.5 Challenge JSON and page templates
+
+The challenge page embeds exactly this JSON (no whitespace, keys in this order,
+integers in canonical decimal):
+
+```text
+{"v":1,"ts":<ts>,"bits":<bits>,"k":4,"rand":"<b64u(rand)>","seed":"<b64u(seed)>","lang":"<en|tr>"}
+```
+
+inside
+
+```html
+<script id="powgate-challenge" type="application/json">…</script>
+```
+
+`lang` is the page language (§7.3). Vector: `solved_challenge.challenge_json`.
+
+powgate renders two HTML pages from UTF-8 templates in `assets/`, replacing every
+occurrence of each placeholder literally. The values contain only ASCII letters,
+digits and `_`, `-`, `"`, `:`, `,`, `{`, `}`, so no escaping is needed. A future
+placeholder carrying arbitrary text would have to be HTML-escaped, and `<` inside
+the JSON written as `\u003c`. Neither template is served under its own URL.
+
+**Challenge page**, `assets/challenge.html` (body of the `503` of §7.3):
+
+| Placeholder             | Occurs                                    | Replaced with                       |
+|-------------------------|-------------------------------------------|-------------------------------------|
+| `{{POWGATE_CHALLENGE}}` | exactly once, inside the script element   | the challenge JSON above            |
+| `{{POWGATE_LANG}}`      | at least once                             | `en` or `tr` (e.g. `<html lang="…">`) |
+
+**Blocked page**, `assets/blocked.html` (HTML body of the `429` responses of §7.7):
+
+| Placeholder               | Occurs        | Replaced with                                        |
+|---------------------------|---------------|------------------------------------------------------|
+| `{{POWGATE_LANG}}`        | at least once | `en` or `tr`                                         |
+| `{{POWGATE_REASON}}`      | at least once | `challenge_required` or `rate_limited`               |
+| `{{POWGATE_RETRY_AFTER}}` | at least once | the `Retry-After` value in seconds, canonical decimal |
+
+The blocked page contains no JavaScript, loads nothing but `/.powgate/challenge.css`
+and does not refresh itself (no `<meta http-equiv="refresh">`). It carries its text
+in both languages and for both reasons and shows the right one through attributes
+and CSS, for example `<html lang="{{POWGATE_LANG}}" data-reason="{{POWGATE_REASON}}">`
+with selectors such as `html:lang(tr)` and `[data-reason="rate_limited"]`.
+
+### 4.6 Client algorithm
+
+The bundled client (`assets/`) MUST:
+
+1. Parse the text of `#powgate-challenge` as JSON. If `v` is not 1, `k` is not 4,
+   `bits` is not an integer in 8..32, or `seed` / `rand` are not valid base64url of
+   32 / 16 bytes (§2.3), show an error and stop (no automatic retry).
+2. Find, for each `j` in 0..3, a nonce meeting §4.3 with `d = bits − 2`. Any valid
+   nonce is accepted; the reference solver returns the smallest one.
+3. Use at most 4 Web Workers, created from the same-origin URL
+   `/.powgate/worker.js` (the CSP forbids `blob:` and `data:` workers). Without Web
+   Worker support, solve on the main thread in slices that yield to the event loop.
+4. Submit with `fetch("/.powgate/verify", { method: "POST", credentials:
+   "same-origin", headers: { "Content-Type": "application/json" }, body })`, where
+   `body` is the canonical JSON of §5.2.
+5. Handle the response:
+   * `204`: reload the page (`location.reload()`); the server has set the cookie.
+   * `429`: wait `Retry-After` seconds, capped at 60 (5 if the header is missing or
+     not a non-negative integer), then resubmit **the same body**; the solution
+     stays valid until the challenge TTL. At most 3 resubmissions per challenge; a
+     further `429` is handled like `403`.
+   * `400`, `403` or a network error: reload to obtain a fresh challenge.
+6. Count automatic reloads in `sessionStorage` under the key
+   `"powgate-reloads:" + location.pathname + location.search`, as JSON
+   `{"count":<n>,"last":<milliseconds since the epoch>}`. An entry whose `last` is
+   more than 10 minutes old counts as 0, so a later attack in the same tab starts
+   afresh. Before every automatic reload (including the one after `204`, which
+   catches browsers that refuse the cookie) increment `count` and set `last`; if
+   `count` would exceed 3, do not reload: explain the problem (for example blocked
+   cookies or a changing network) and offer a reload button. Without
+   `sessionStorage`, never reload automatically; offer the button instead.
+7. Load nothing from other origins, use no inline scripts or styles (the CSP of
+   §7.3 blocks them), and report progress in an `aria-live` region.
+
+## 5. Verification
+
+### 5.1 Request
+
+```text
+POST /.powgate/verify HTTP/1.1
+Content-Type: application/json
+
+{"v":1,"ts":…,"bits":…,"rand":"…","seed":"…","nonces":["…","…","…","…"]}
+```
+
+### 5.2 Body
+
+The canonical body (what the client sends; vector `solved_challenge.verify_body`):
+
+```text
+{"v":1,"ts":<ts>,"bits":<bits>,"rand":"<b64u>","seed":"<b64u>","nonces":["<hex16>","<hex16>","<hex16>","<hex16>"]}
+```
+
+`nonces[j]` is the nonce of puzzle `j`. The server parses strictly. A body is
+**bad** (→ `bad_request`) unless all of the following hold:
+
+* it is at most 2048 bytes, valid UTF-8, without a byte-order mark, and holds
+  exactly one JSON value, optionally surrounded by JSON whitespace;
+* the value is an object with exactly the six keys `v`, `ts`, `bits`, `rand`,
+  `seed`, `nonces`, each exactly once, in any order;
+* `v` is the integer `1`;
+* `ts` is an integer in 0..2^53 − 1, `bits` an integer in 0..255 (no fraction,
+  exponent, sign, quotes, `true`/`false`, `null`, `NaN`);
+* `rand` and `seed` are strings that decode to 16 and 32 bytes under §2.3;
+* `nonces` is an array of exactly four strings, each matching §2.5.
+
+Range checks on `bits` beyond 0..255 belong to §5.3, not to parsing.
+Vectors: `valid_verify_bodies`, `invalid_verify_bodies`.
+
+### 5.3 Server processing
+
+The server handles `POST /.powgate/verify` in this order and stops at the first
+failure:
+
+| Step | Check                                                                                       | Failure                     |
+|------|---------------------------------------------------------------------------------------------|-----------------------------|
+| 1    | method is `POST`                                                                            | `405`, `Allow: POST`        |
+| 2    | the verify rate limit of the client's IP block admits the request (`limits.verify_per_ip_per_min`) | `429 rate_limited`   |
+| 3    | `Content-Type` media type (before `;`, trimmed) is `application/json`, case-insensitively   | `400 bad_request`           |
+| 4    | body size ≤ 2048 bytes (a larger `Content-Length` is refused before reading)                | `400 bad_request`           |
+| 5    | strict parsing (§5.2)                                                                       | `400 bad_request`           |
+| 6    | the client context can be formed (§3.2)                                                     | `400 bad_request`           |
+| 7    | freshness: `ts ≤ now + 30` and `now − ts ≤ challenge.ttl`                                   | `403 expired`               |
+| 8    | seed: `HMAC` of §4.2 over the submitted `ts`, `bits`, `rand` and this request's context equals the submitted `seed` (constant-time comparison) | `403 context_mismatch` |
+| 9    | `MIN_BITS ≤ bits ≤ adaptive.max_bits`                                                       | `403 expired`               |
+| 10   | for every `j`: `leading_zero_bits(SHA256(seed ‖ u32be(j) ‖ u64be(nonces[j]))) ≥ bits − 2`   | `403 invalid_solution`      |
+| 11   | issue a token (§6) with `exp = ts + cookie.ttl` and this `bits`                             | –                           |
+
+Step 9 comes after step 8 because only an authentic `bits` is worth judging; an
+authentic value outside the range means the challenge was issued under a
+configuration that no longer accepts it, which the client handles like an expired
+challenge. Step 7 uses saturating arithmetic (no overflow for any `ts`).
+Vectors: `verify_cases`, `content_type_cases`.
+
+### 5.4 Responses
+
+All JSON bodies are sent with `Content-Type: application/json`,
+`Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+
+| Status | Body                              | When                                   |
+|--------|-----------------------------------|----------------------------------------|
+| `204`  | none, plus `Set-Cookie` (§6.5)    | success                                |
+| `400`  | `{"error":"bad_request"}`         | steps 3–6                              |
+| `403`  | `{"error":"expired"}`             | steps 7 and 9                          |
+| `403`  | `{"error":"context_mismatch"}`    | step 8                                 |
+| `403`  | `{"error":"invalid_solution"}`    | step 10                                |
+| `405`  | `{"error":"method_not_allowed"}`  | step 1, with `Allow: POST`             |
+| `429`  | `{"error":"rate_limited"}`        | step 2, with `Retry-After` (§7.7)      |
+
+The `204` response also carries `Cache-Control: no-store`.
+
+### 5.5 Replay
+
+The server keeps no record of solved challenges. A solution can be submitted again
+while the challenge is fresh, from the same context. This is harmless by design:
+
+* the seed binds the solution to one context, so a replay elsewhere fails step 8;
+* `exp` is derived from the challenge's `ts`, not from the time of submission, so
+  every replay of one solution yields the **same** token and therefore the same
+  rate-limit id (§6.6); replays cannot multiply the per-token rate limit;
+* replays are limited by the verify rate limit (step 2);
+* solves are not an input of the adaptive engines (`src/adaptive.rs`), so replays
+  cannot talk the protection level down.
+
+### 5.6 Context changes
+
+If the client's IP block, User-Agent or host changes between receiving the
+challenge and submitting it (for example a phone switching networks), step 8 fails
+with `context_mismatch` and the client reloads to obtain a challenge for its new
+context.
+
+## 6. Token and cookie
+
+### 6.1 Format
+
+```text
+token = "v1" "." kid "." exp "." bits "." mac
+kid   = 1*8( %x61-7A / %x30-39 )        ; [a-z0-9], v0.1 issues "k1"
+exp   = "0" / ( %x31-39 *19DIGIT )      ; unix seconds, value ≤ 2^64 − 1
+bits  = "0" / ( %x31-39 *2DIGIT )       ; value ≤ 255
+mac   = 22( ALPHA / DIGIT / "-" / "_" ) ; b64u of 16 bytes, canonical (§2.3)
+```
+
+A well-formed token is at most 59 bytes. Example (vector `solved_challenge.token`):
+`v1.k1.1767227400.12.LiUZ-gqOAYyM_7b0eKat3Q`.
+
+### 6.2 MAC
+
+```text
+mac = first 16 bytes of HMAC(secret, "powgate-tok-v1" ‖ 0x00 ‖ lp(kid) ‖ u64be(exp) ‖ u8(bits) ‖ ctx)
+```
+
+`ctx` is the context encoding (§3.3) of the request that solved the challenge. The
+host, IP block and User-Agent are covered by the MAC but not written into the token.
+Including the host keeps a token from one site from working on another site that
+shares the secret.
+
+### 6.3 Verification
+
+A cookie value is checked in this order:
+
+1. It matches the grammar of §6.1 exactly: no surrounding whitespace, no quotes,
+   no other characters, all values in range. Otherwise **malformed**.
+2. Its `kid` is a key id the server has (v0.1: only `k1`). Otherwise **unknown kid**.
+3. The MAC recomputed for this request's context equals `mac`, compared in
+   constant time. Otherwise **bad MAC**.
+4. `now < exp`. Otherwise **expired**.
+
+The MAC is checked before expiry, so "expired" always describes an authentic token.
+Vectors: `token_verification_cases`.
+
+### 6.4 Cookies on a request
+
+The cookie name is `cookie.name` (default `powgate`). The server splits every
+`Cookie` field line on `;` and trims each piece of SP/HTAB; a piece is a token
+cookie iff it starts with `<name>=` (exact bytes, case-sensitive); its value is the
+rest of the piece. There may be several (for example one set by a sibling
+subdomain for a parent domain), so the server:
+
+1. verifies the first 8 token cookies in order of appearance and ignores the rest;
+2. uses the valid one with the highest `bits` (the first one on ties);
+3. if none is valid: "expired" if at least one failed only because it expired,
+   otherwise "invalid"; with no token cookie at all, "missing".
+
+A request **satisfies** the gate iff its result is a valid token with
+`bits ≥ B`, where `B` is the currently required difficulty (§7.4).
+Vectors: `cookie_header_cases`.
+
+### 6.5 Set-Cookie
+
+```text
+Set-Cookie: <name>=<token>; Path=/; Max-Age=<exp − now>; HttpOnly; SameSite=Lax
+```
+
+followed by `; Secure` when the effective scheme (§3.2) is `https`. No `Domain`
+attribute is sent, so the cookie is host-only. Because `exp = ts + cookie.ttl` and
+the challenge was at most `challenge.ttl` old, `Max-Age` lies between
+`cookie.ttl − challenge.ttl` and `cookie.ttl + 30`.
+Vectors: `solved_challenge.token.set_cookie_http` and `set_cookie_https`.
+
+### 6.6 Token id
+
+The per-token rate limiter is keyed by the first 8 MAC bytes read as a big-endian
+`u64` (`id_hex` in the vectors).
+
+## 7. HTTP behaviour
+
+### 7.1 Reserved paths
+
+Requests whose path is `/.powgate` or starts with `/.powgate/` are handled by
+powgate and **never forwarded**. They are not subject to routes, the allowlist, the
+gate or the adaptive engines.
+
+| Path                       | Methods     | Purpose                               |
+|----------------------------|-------------|---------------------------------------|
+| `/.powgate/verify`         | `POST`      | submit a solution (§5)                |
+| `/.powgate/challenge.js`   | `GET, HEAD` | page script                           |
+| `/.powgate/worker.js`      | `GET, HEAD` | Web Worker script                     |
+| `/.powgate/sha256.js`      | `GET, HEAD` | SHA-256 used by the scripts           |
+| `/.powgate/challenge.css`  | `GET, HEAD` | page style                            |
+
+Any other reserved path: `404` with `{"error":"not_found"}`. A wrong method on an
+asset: `405` with `Allow: GET, HEAD` and `{"error":"method_not_allowed"}`. The page
+templates (`assets/challenge.html`, `assets/blocked.html`) are not served as files.
+
+Whenever the server needs a client context (the verify endpoint, and `challenge`
+routes at level ≥ 1) and cannot form one (§3.2), it answers `400` with
+`{"error":"bad_request"}`.
+
+### 7.2 Static assets
+
+The four asset files are embedded in the binary from `assets/` and served with:
+
+| Header                   | Value                                                     |
+|--------------------------|-----------------------------------------------------------|
+| `Content-Type`           | `text/javascript; charset=utf-8` (`.js`), `text/css; charset=utf-8` (`.css`) |
+| `Cache-Control`          | `no-cache`                                                |
+| `ETag`                   | `"<first 8 bytes of SHA256(content), 16 lowercase hex digits>"` |
+| `X-Content-Type-Options` | `nosniff`                                                 |
+
+A request whose `If-None-Match` contains that exact entity tag (or `*`) gets `304`
+without a body. Query strings are ignored.
+
+### 7.3 Challenge response
+
+Sent for decision `Challenge` (§7.4):
+
+```text
+HTTP/1.1 503 Service Unavailable
+Retry-After: 30
+<page headers>
+```
+
+The **page headers** below are sent with both HTML responses of powgate, this one
+and the HTML `429` of §7.7:
+
+```text
+Content-Type: text/html; charset=utf-8
+Cache-Control: no-store
+X-Robots-Tag: noindex, nofollow
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+Content-Security-Policy: default-src 'none'; script-src 'self'; worker-src 'self'; connect-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'
+```
+
+The body is the rendered challenge template (§4.5) for a fresh challenge with
+`bits = B`. A `HEAD` request gets the same status and headers without a body.
+The challenge is served at the requested URL; there is no redirect and no
+return-URL parameter.
+
+**Language**: `tr` if the first comma-separated element of the first
+`Accept-Language` field line, cut at its first `;`, trimmed, then cut at its first
+`-`, equals `tr` case-insensitively; otherwise `en`. Vectors: `lang_cases`.
+
+### 7.4 Decision table
+
+For every request on a non-reserved path the server evaluates these rules in order;
+the first matching row decides. `L` and `B` are the effective level and required
+difficulty for the request (`Requirement` in the `adaptive` module): in mode `off`
+`L = 0`; in mode `always` `L ≥ 1`; otherwise the adaptive engines decide.
+"Challenge route" includes unmatched requests and suspicious paths (§7.6).
+
+| # | Allowlisted | Route action | `L`  | Token (§6.4)                                  | Navigation (§7.5) | Decision         | Response                                  |
+|---|-------------|--------------|------|-----------------------------------------------|-------------------|------------------|-------------------------------------------|
+| 1 | any         | `pass`       | any  | any                                           | any               | `Pass`           | forwarded                                 |
+| 2 | any         | `ratelimit`  | any  | any                                           | any               | `RateLimitIp`    | forwarded, or `429 rate_limited`          |
+| 3 | yes         | `challenge`  | any  | any                                           | any               | `Pass`           | forwarded                                 |
+| 4 | no          | `challenge`  | 0    | any                                           | any               | `Pass`           | forwarded                                 |
+| 5 | no          | `challenge`  | ≥ 1  | valid with `bits ≥ B`                         | any               | `RateLimitToken` | forwarded, or `429 rate_limited`          |
+| 6 | no          | `challenge`  | ≥ 1  | missing, invalid, expired, or `bits < B`      | yes               | `Challenge{B}`   | `503` challenge page (§7.3)               |
+| 7 | no          | `challenge`  | ≥ 1  | missing, invalid, expired, or `bits < B`      | no                | `TooManyRequests`| `429 challenge_required` (§7.7)           |
+
+`RateLimitIp` consults the route's per-IP-block limiter (`per_ip_rps`, `burst`).
+`RateLimitToken` consults the per-token limiter (`limits.per_token_rps`,
+`limits.per_token_burst`) and, only if that admits, the per-IP-block cap for
+verified traffic (`limits.per_block_rps`, `limits.per_block_burst`, unless
+disabled); both must admit. The cap exists because a native solver can mint many
+tokens per IP block (up to the verify limit every minute, each valid for
+`cookie.ttl`), and per-token limits add up. Users behind one CGNAT address share
+the cap, which is why it applies only in row 5: on `challenge` routes, at `L ≥ 1`,
+to verified traffic. No other row consumes rate-limit quota. No request header ever
+grants access: `Accept`, `Sec-Fetch-*` and `User-Agent` only choose between rows 6
+and 7 and between HTML and JSON bodies (§7.7), or enter the context.
+
+Only requests with the `challenge` action (rows 3–7, including allowlisted ones) are
+reported to the adaptive engines; traffic on `pass` and `ratelimit` routes (rows
+1–2) never influences the level.
+Vectors: `decision_cases` (the complete table, 192 rows).
+
+### 7.5 Navigation
+
+A request is **navigation-like** iff
+
+* if a `Sec-Fetch-Mode` header is present: its first field line, trimmed, equals
+  `navigate` case-insensitively;
+* otherwise: some `Accept` field line contains `text/html` case-insensitively.
+
+It is a **navigation** iff it is navigation-like and its method is exactly `GET` or
+`HEAD`. Navigations get the challenge page (row 6 of §7.4); navigation-like
+requests with other methods, such as form submissions, get HTML `429` bodies
+(§7.7). Vectors: `navigation_cases` (`expected` is "navigation", `wants_html` is
+"navigation-like").
+
+### 7.6 Route matching and suspicious paths
+
+The request path is the path component of the request target (before `?`), as raw
+bytes, without percent-decoding or normalization.
+
+A path is **suspicious** iff
+
+1. it contains a backslash (`\`), or
+2. it contains `%2f`, `%5c` (any letter case) or `%00`, or
+3. one of its segments (the pieces between `/` characters), after cutting it at its
+   first `;` and replacing every `%2e` / `%2E` with `.`, equals `.` or `..`.
+
+Suspicious paths match no route and therefore get the `challenge` action; this keeps
+`pass` and `ratelimit` prefixes from being reached with paths such as
+`/webhooks/../admin` that an upstream may resolve to somewhere else. Otherwise the
+first route (in configuration order) whose `prefix` is a byte-wise prefix of the
+path matches (case-sensitive). No match means the `challenge` action.
+Vectors: `suspicious_path_cases`, `route_match_cases`.
+
+### 7.7 `429` responses
+
+| Reason               | Cause                                                                 | `Retry-After`                                   |
+|----------------------|-----------------------------------------------------------------------|-------------------------------------------------|
+| `challenge_required` | decision `TooManyRequests`                                            | `30`                                            |
+| `rate_limited`       | a limiter refused: `RateLimitIp`, `RateLimitToken` (per-token limiter or per-IP-block cap), or the verify limiter | seconds until the refusing limiter would admit the next request, rounded up, at least 1 |
+
+The verify endpoint always answers with the JSON form. Every other `429` uses the
+**HTML form** when the request is navigation-like (§7.5), whatever its method, and
+the **JSON form** otherwise. A `HEAD` request gets the status and headers without a
+body.
+
+JSON form, with the body `{"error":"<reason>"}`:
+
+```text
+HTTP/1.1 429 Too Many Requests
+Content-Type: application/json
+Cache-Control: no-store
+X-Content-Type-Options: nosniff
+Retry-After: <seconds>
+```
+
+HTML form, with the rendered blocked page (§4.5) as body, `{{POWGATE_REASON}}` set
+to the reason and `{{POWGATE_RETRY_AFTER}}` to the `Retry-After` value:
+
+```text
+HTTP/1.1 429 Too Many Requests
+Retry-After: <seconds>
+<page headers of §7.3>
+```
+
+### 7.8 Forwarding
+
+For decision `Pass`, and for `RateLimitIp` / `RateLimitToken` when the limiter
+admits the request:
+
+* Method, request target (path and query) and body are forwarded unchanged; powgate
+  speaks HTTP/1.1 to the upstream given by `upstream`.
+* `Host` is forwarded as received.
+* Hop-by-hop headers are removed from requests and responses: `Connection`,
+  `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`,
+  `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`, and every header named in
+  `Connection`. Exception: for an upgrade request (`Connection` contains the token
+  `upgrade`, and `Upgrade` is present) `Connection: upgrade` and `Upgrade` are
+  forwarded; if the upstream answers `101`, powgate returns the `101` and then
+  copies bytes in both directions until either side closes (WebSocket).
+* `X-Forwarded-For`: if the peer is trusted and the request has `X-Forwarded-For`
+  field lines, those lines joined with `, ` and followed by `, <peer>`; otherwise
+  exactly `<peer>` (an untrusted peer's `X-Forwarded-For` is dropped). `<peer>` is
+  the normalized TCP peer address. The `Forwarded` header (RFC 7239) is passed
+  through untouched; applications behind powgate should rely on `X-Forwarded-*`.
+* `X-Real-IP`: the client IP (§3.1), replacing every received `X-Real-IP` line.
+* `X-Forwarded-Proto`: the effective scheme (§3.2).
+* `X-Forwarded-Host`: the effective host (§3.2) as received, not lowercased;
+  omitted when empty.
+* `Cookie`: every token cookie (§6.4) is removed; the remaining pieces are joined
+  with `"; "` into one `Cookie` header, which is omitted when nothing remains.
+  Vectors: `strip_cookie_cases`.
+* Responses, including `text/event-stream`, are streamed without buffering.
+  powgate adds no headers to proxied responses.
+* If the upstream cannot be reached or fails before sending a response head:
+  `502` with `{"error":"bad_gateway"}`. If no response head arrives within
+  `timeouts.upstream`: `504` with `{"error":"gateway_timeout"}`. Both with
+  `Cache-Control: no-store`.
+
+### 7.9 Admin API
+
+Served only on `admin_listen` (a loopback address), without authentication.
+
+Every request is first checked for a loopback `Host`: the first `Host` field line
+must be, case-insensitively, `localhost`, `127.0.0.1` or `[::1]`, optionally
+followed by `:` and 1 to 5 digits, with nothing else (no whitespace, no trailing
+dot). Otherwise, including when `Host` is absent, the answer is `403` with
+`{"error":"forbidden"}` (`Content-Type: application/json`, `Cache-Control:
+no-store`). This keeps a web page whose DNS name was rebound to `127.0.0.1` from
+switching protection off. Vectors: `admin_host_cases`.
+
+| Request        | Response                                                                           |
+|----------------|------------------------------------------------------------------------------------|
+| `GET /healthz` | `200`, `text/plain; charset=utf-8`, body `ok\n`                                    |
+| `GET /status`  | `200`, `application/json`: mode, levels and metrics of every engine, limiter statistics (informational; the shape may change before 1.0) |
+| `PUT /mode`    | body `off`, `auto` or `always` (surrounding ASCII whitespace ignored): `204`, effective immediately; anything else `400 {"error":"bad_request"}` |
+
+Other paths: `404`; other methods on these paths: `405` with `Allow`.
+
+## 8. Security notes
+
+* **What the MACs bind.** A seed binds `ts`, `bits`, `rand`, host, IP block and
+  User-Agent; a token binds `kid`, `exp`, `bits` and the same context. Changing any
+  of them invalidates the MAC. Domain-separation labels keep a seed from ever being
+  valid as a token MAC and vice versa.
+* **Constant time.** Seed (32 bytes) and token MAC (16 bytes) comparisons MUST be
+  constant-time. Parsing happens before any MAC computation and never panics.
+* **Proof-of-work is a cost, not a wall.** Native code solves SHA-256 puzzles about
+  100 times faster than a browser and GPUs much faster still. The gate makes an
+  attacker pay for every IP block and every token lifetime, and lets the
+  rate limits act per token.
+* **Replay** is harmless (§5.5): it yields the same token and does not affect the
+  adaptive engines, which do not count solves. Two challenges issued in the same
+  second with the same `bits` to the same context yield the same token, because
+  `rand` is not part of the token; this is intended.
+* **Clocks.** Several instances behind one load balancer need the same secret and
+  synchronised clocks (the 30 s future allowance absorbs small skew).
+* **Secret rotation** invalidates every token and every outstanding challenge;
+  clients simply solve a new challenge. `kid` exists so that a later version can
+  accept an old and a new key at the same time.
+* **IP blocks.** Binding to a /24 or /64 (not to one address) tolerates address
+  changes within a network but re-challenges users who switch networks. Users
+  behind one CGNAT address share an IP block but not tokens; they do share the
+  verify limit, `ratelimit` route limits and the per-block cap for verified traffic
+  (§7.4), which is why the defaults for these are generous.
+* **IPv6 rotation (known limitation).** Holders of large IPv6 allocations can rotate
+  /64 blocks (a /48 contains 65 536 of them, a /32 over four billion), which
+  multiplies every per-block budget and makes each block a fresh context.
+  Operators who see this can bind more coarsely with `cookie.ipv6_prefix: 56` or
+  `48`, at the price of grouping more legitimate users. Limiter memory stays
+  bounded either way: each limiter holds at most `limits.max_keys` keys, and new
+  keys beyond that share one overflow bucket.
+* **No exemption by headers.** Allowlisting is by client network only and exempts
+  from the challenge, not from `ratelimit` routes (§7.4); the client IP comes only
+  from the peer and trusted proxies (§3.1).
+* **Paths.** The suspicious-path rule (§7.6) prevents `pass` and `ratelimit` routes
+  from being used to reach other paths through dot-segments, encoded slashes or
+  backslashes.
+* **Cookie.** `HttpOnly`, `SameSite=Lax`, host-only, `Secure` over HTTPS. The
+  token cookie is never forwarded upstream.
+
+## 9. Test vectors
+
+`docs/vectors/vectors.json` is generated by `docs/vectors/gen_vectors.py` (Python 3
+standard library only, independent of the Rust and JavaScript code). The generator
+contains a reference implementation of every rule above and asserts its hand-written
+expectations. CI checks that the committed file is current
+(`python3 docs/vectors/gen_vectors.py --check`).
+
+Conventions: `*_hex` is lowercase hex, `*_b64` is unpadded base64url, strings that
+may not be ASCII appear as `{"hex": …}`, `u64` values that may exceed 2^53 appear as
+16 hex digits (`id_hex`, `nonce_hex`). A `context` field names an entry of
+`contexts`. The secret, labels and the configuration the vectors assume (defaults)
+are in `parameters`.
+
+| Key                         | Pins                                                              |
+|-----------------------------|-------------------------------------------------------------------|
+| `ip_blocks`                 | §3.3 IP block encoding, IPv4-mapped normalization, masking         |
+| `ua_digests`                | §3.3 User-Agent digest                                            |
+| `contexts`                  | §3.2–3.3 host lowercasing and the context encoding                |
+| `challenge_seed`            | §4.2 seed MAC input and output; the challenge JSON (§4.5)         |
+| `leading_zero_bits`         | §4.4                                                              |
+| `puzzle_hashes`             | §4.3 puzzle messages and hashes                                   |
+| `solved_challenge`          | §4–§6 end to end: seed, smallest nonces, verify body, token, `Set-Cookie` |
+| `token`                     | §6.2 token MAC input, MAC per context                             |
+| `token_verification_cases`  | §6.1 grammar and §6.3 order of checks                             |
+| `verify_cases`              | §5.3 steps 7–10 and their order                                   |
+| `valid_verify_bodies`, `invalid_verify_bodies` | §5.2 strict parsing                            |
+| `content_type_cases`        | §5.3 step 3                                                       |
+| `cookie_header_cases`       | §6.4 cookie selection                                             |
+| `strip_cookie_cases`        | §7.8 cookie removal before forwarding                             |
+| `client_ip_cases`           | §3.1                                                              |
+| `effective_host_cases`, `effective_scheme_cases` | §3.2                                         |
+| `suspicious_path_cases`, `route_match_cases`     | §7.6                                         |
+| `navigation_cases`          | §7.5 navigation (`expected`) and navigation-like (`wants_html`)   |
+| `admin_host_cases`          | §7.9 loopback `Host` check                                        |
+| `lang_cases`                | §7.3 language choice                                              |
+| `decision_cases`            | §7.4, every combination                                           |

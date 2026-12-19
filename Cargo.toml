@@ -1,0 +1,45 @@
+[package]
+name = "powgate"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Self-hosted reverse proxy that turns on a browser proof-of-work gate automatically when traffic looks like an attack"
+readme = "README.md"
+keywords = ["reverse-proxy", "proof-of-work", "ddos", "bot-protection", "captcha"]
+categories = ["network-programming", "web-programming::http-server", "command-line-utilities"]
+publish = false
+
+[lints.rust]
+# No `unsafe` anywhere: library, binary, tests. `src/lib.rs` also says so itself.
+unsafe_code = "forbid"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+base64 = "0.23.1"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+dashmap = "6.2.1"
+getrandom = "0.4.4"
+governor = { version = "0.10.4", default-features = false, features = ["std", "dashmap", "quanta"] }
+hmac = "0.13.0"
+http = "1.6.0"
+http-body-util = { version = "0.1.5", features = ["channel"] }
+hyper = { version = "1.13.1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "client-legacy", "http1", "server", "server-graceful", "service"] }
+ipnet = { version = "2.12.3", features = ["serde"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde-saphyr = { version = "3.1.0", default-features = false, features = ["deserialize"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["full"] }
+tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.7.1", features = ["limit", "timeout", "trace"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+
+[dev-dependencies]
+proptest = "1.12.0"
