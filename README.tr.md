@@ -322,16 +322,37 @@ büyük ya da 100'den fazla başlık satırı içeren istek başlıkları `431` 
 
 ### Docker
 
-Henüz yayımlanmış bir imaj yok; [Dockerfile](Dockerfile) ile kendiniz derleyin:
+Her sürüm, GitHub Container Registry'de `linux/amd64` ve `linux/arm64` için bir
+konteyner imajı olarak da yayımlanır:
+
+```sh
+docker pull ghcr.io/dizayn16/powgate:0.1.0
+```
+
+İmajda [GitHub sürümündeki](https://github.com/dizayn16/powgate/releases) statik
+binary'lerin aynısı vardır: Sürümün `SHA256SUMS` dosyasıyla doğrulanıp imaja
+kopyalanırlar, yeniden derlenmezler. Taban distroless'tır (shell yok); `LICENSE` ve
+`config.example.yaml` dosyaları `/usr/share/doc/powgate/` altındadır. İmaj root
+olmayan 65532 kullanıcısıyla çalışır, 8080 portunu açar ve yapılandırmayı
+`/etc/powgate/config.yaml` dosyasından okur. Her sürüm kendi sürüm numarasıyla
+(`0.1.0`) ve minör sürümüyle (`0.1`) etiketlenir, en yeni sürüm ayrıca `latest`
+etiketini alır; ön sürümler (pre-release) yalnızca kendi sürüm numarasını alır. Her
+imajın, onu oluşturan bu depodaki iş akışı çalıştırmasını (workflow run) belirten
+imzalı bir köken kaydı (provenance attestation) vardır; bunu
+[GitHub CLI](https://cli.github.com/) ile doğrulayabilirsiniz:
+
+```sh
+gh attestation verify oci://ghcr.io/dizayn16/powgate:0.1.0 --repo dizayn16/powgate
+```
+
+İmajı kaynaktan kendiniz derlemek isterseniz [Dockerfile](Dockerfile) dosyasını
+kullanın ve aşağıda `ghcr.io/dizayn16/powgate:0.1.0` yerine `powgate` yazın:
 
 ```sh
 docker build -t powgate .
 ```
 
-İmajda distroless bir tabanın üzerinde yalnızca statik binary vardır (shell yok).
-İmaj root olmayan 65532 kullanıcısıyla çalışır, 8080 portunu açar ve yapılandırmayı
-`/etc/powgate/config.yaml` dosyasından okur. Konteyner için yapılandırma
-yukarıdakinden farklıdır:
+Konteyner için yapılandırma yukarıdakinden farklıdır:
 
 ```yaml
 listen: "0.0.0.0:8080"              # konteynerde zorunlu
@@ -349,7 +370,7 @@ docker run -d --name powgate --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
   -v "$PWD/config.yaml:/etc/powgate/config.yaml:ro" \
   --env-file powgate.env \
-  powgate
+  ghcr.io/dizayn16/powgate:0.1.0
 ```
 
 - **`listen` değeri `0.0.0.0:8080` olmalı.** Varsayılan `127.0.0.1:8080` yalnızca

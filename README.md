@@ -309,16 +309,36 @@ heads larger than 64 KiB or with more than 100 header lines `431`.
 
 ### Docker
 
-No image is published yet; build one from the [Dockerfile](Dockerfile):
+Every release is also published as a container image for `linux/amd64` and
+`linux/arm64` on the GitHub Container Registry:
+
+```sh
+docker pull ghcr.io/dizayn16/powgate:0.1.0
+```
+
+The image contains the same static binaries as the
+[GitHub Release](https://github.com/dizayn16/powgate/releases): they are checked
+against its `SHA256SUMS` and copied in, not recompiled. The base is distroless (no
+shell), and `LICENSE` and `config.example.yaml` are in `/usr/share/doc/powgate/`.
+The image runs as the non-root user 65532, exposes port 8080 and reads its
+configuration from `/etc/powgate/config.yaml`. Each release is tagged with its
+version (`0.1.0`) and its minor version (`0.1`), and the newest one also with
+`latest`; pre-releases only get their version. Each image has a signed provenance
+attestation that names the workflow run of this repository that created it; check
+it with the [GitHub CLI](https://cli.github.com/):
+
+```sh
+gh attestation verify oci://ghcr.io/dizayn16/powgate:0.1.0 --repo dizayn16/powgate
+```
+
+To build an image from source instead, use the [Dockerfile](Dockerfile), and write
+`powgate` instead of `ghcr.io/dizayn16/powgate:0.1.0` below:
 
 ```sh
 docker build -t powgate .
 ```
 
-The image contains only the static binary on a distroless base (no shell), runs as
-the non-root user 65532, exposes port 8080 and reads its configuration from
-`/etc/powgate/config.yaml`. A configuration for a container differs from the one
-above:
+A configuration for a container differs from the one above:
 
 ```yaml
 listen: "0.0.0.0:8080"              # required in a container
@@ -336,7 +356,7 @@ docker run -d --name powgate --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
   -v "$PWD/config.yaml:/etc/powgate/config.yaml:ro" \
   --env-file powgate.env \
-  powgate
+  ghcr.io/dizayn16/powgate:0.1.0
 ```
 
 - **`listen` must be `0.0.0.0:8080`.** The default `127.0.0.1:8080` only accepts

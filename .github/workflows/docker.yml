@@ -1,0 +1,275 @@
+name: Container image
+
+# Publishes the container image ghcr.io/dizayn16/powgate (linux/amd64 and
+# linux/arm64) for an existing GitHub Release. The image contains the release's own
+# static Linux binaries, byte for byte: they are downloaded, checked against the
+# release's SHA256SUMS and copied onto a distroless base by
+# packaging/release.Dockerfile. Nothing is compiled, and nothing runs under
+# emulation.
+#
+# release.yml calls this workflow once it has published a release (a release
+# created with GITHUB_TOKEN triggers no `release` event). It can also be started by
+# hand for a release that already exists, for example one made before this workflow:
+#
+#   gh workflow run docker.yml --repo dizayn16/powgate --ref main -f tag=v0.1.0
+#
+# Tags: the version (0.1.0), <major>.<minor> (0.1) and `latest`; a pre-release such
+# as v0.2.0-rc.1 only gets its version. Running this for a release that is not the
+# newest one moves its <major>.<minor> tag and `latest` back to it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, for example v0.1.0
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag, for example v0.1.0
+        required: true
+        type: string
+
+run-name: Container image ${{ inputs.tag }}
+
+# Read-only by default; only the `publish` job may push and attest.
+permissions:
+  contents: read
+
+# One run per tag, and a publish in progress is never cancelled. The group has a
+# fixed prefix: in a called workflow, github.workflow is the caller's name.
+concurrency:
+  group: container-image-${{ inputs.tag }}
+  cancel-in-progress: false
+
+# An explicit `bash` runs every step with `-e -o pipefail`.
+defaults:
+  run:
+    shell: bash
+
+env:
+  IMAGE: ghcr.io/dizayn16/powgate
+
+jobs:
+  publish:
+    name: Build and push the image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read       # the checkout and the release assets
+      packages: write      # push to ghcr.io
+      id-token: write      # sign the provenance attestation (Sigstore)
+      attestations: write  # store the attestation
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      version: ${{ steps.release.outputs.version }}
+      sha256-amd64: ${{ steps.files.outputs.sha256-amd64 }}
+      sha256-arm64: ${{ steps.files.outputs.sha256-arm64 }}
+    env:
+      DESCRIPTION: >-
+        Self-hosted reverse proxy that turns on a browser proof-of-work gate
+        automatically when traffic looks like an attack
+      SOURCE: ${{ github.server_url }}/${{ github.repository }}
+    steps:
+      - name: Check the tag and the release
+        id: release
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # v<semver> without build metadata (a Docker tag cannot contain "+").
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if ! [[ "$TAG" =~ $semver ]]; then
+            echo "::error::the tag must have the form v<semver>, for example v0.1.0"
+            exit 1
+          fi
+          if ! draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"; then
+            echo "::error::there is no GitHub Release for $TAG"
+            exit 1
+          fi
+          if [ "$draft" != false ]; then
+            echo "::error::the GitHub Release for $TAG is a draft"
+            exit 1
+          fi
+          # The commit the binaries were built from. On a manual run, github.sha is
+          # the head of the branch the workflow runs on, not the tag.
+          commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)"
+          if ! [[ "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::cannot resolve $TAG to a commit"
+            exit 1
+          fi
+          {
+            echo "tag=$TAG"
+            echo "version=${TAG#v}"
+            echo "commit=$commit"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download and verify the release binaries
+        id: files
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dl="$RUNNER_TEMP/release"
+          ctx="$RUNNER_TEMP/context"
+          mkdir "$dl" "$ctx"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$dl" \
+            --pattern SHA256SUMS \
+            --pattern "powgate-$TAG-x86_64-unknown-linux-musl.tar.gz" \
+            --pattern "powgate-$TAG-aarch64-unknown-linux-musl.tar.gz"
+          cd "$dl"
+          # <TARGETARCH in the Dockerfile>:<Rust target of the release archive>
+          for pair in amd64:x86_64-unknown-linux-musl arm64:aarch64-unknown-linux-musl; do
+            arch="${pair%%:*}"
+            name="powgate-$TAG-${pair#*:}"
+            # SHA256SUMS must list the archive exactly once, and the archive must
+            # match that line. A missing line or a missing archive fails the job.
+            awk -v file="$name.tar.gz" '$2 == file' SHA256SUMS > "$name.sum"
+            if [ "$(wc -l < "$name.sum")" -ne 1 ]; then
+              echo "::error::SHA256SUMS does not list $name.tar.gz exactly once"
+              exit 1
+            fi
+            sha256sum --check --strict "$name.sum"
+            # Only these three files go into the build context.
+            mkdir "$ctx/$arch"
+            tar -xzf "$name.tar.gz" -C "$ctx/$arch" --strip-components=1 \
+              "$name/powgate" "$name/LICENSE" "$name/config.example.yaml"
+            # For the smoke test: the binary in the image must be this one.
+            sum="$(sha256sum < "$ctx/$arch/powgate")"
+            echo "sha256-$arch=${sum%% *}" >> "$GITHUB_OUTPUT"
+          done
+          ls -lR "$ctx"
+
+      # Only packaging/release.Dockerfile is used from the repository, from the
+      # commit this workflow runs on (older tags do not contain it).
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Tags, labels and annotations
+        id: meta
+        uses: docker/metadata-action@v6
+        env:
+          # ghcr.io shows the description of a multi-platform image from the
+          # annotations of its index.
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
+        with:
+          images: ${{ env.IMAGE }}
+          # 0.1.0 and 0.1, and `latest` (latest=auto); a pre-release such as
+          # v0.2.0-rc.1 only gets its version.
+          tags: |
+            type=semver,pattern={{version}},value=${{ steps.release.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.release.outputs.tag }}
+          flavor: latest=auto
+          # Set explicitly: by default the revision would be the commit this
+          # workflow runs on, and the rest would come from the repository settings.
+          labels: |
+            org.opencontainers.image.description=${{ env.DESCRIPTION }}
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.revision=${{ steps.release.outputs.commit }}
+            org.opencontainers.image.source=${{ env.SOURCE }}
+            org.opencontainers.image.version=${{ steps.release.outputs.version }}
+          annotations: |
+            org.opencontainers.image.description=${{ env.DESCRIPTION }}
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.revision=${{ steps.release.outputs.commit }}
+            org.opencontainers.image.source=${{ env.SOURCE }}
+            org.opencontainers.image.version=${{ steps.release.outputs.version }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ runner.temp }}/context
+          file: ${{ github.workspace }}/packaging/release.Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          # Unsigned BuildKit attestations in the image index: the build provenance
+          # and an SBOM of the image's files.
+          provenance: mode=max
+          sbom: true
+
+      # A signed (Sigstore) provenance attestation, stored by GitHub, for
+      # `gh attestation verify`. It names the workflow run that assembled the
+      # image; the binaries themselves come from the release workflow.
+      - name: Attest the image
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+
+      # The check that README.md tells users to run.
+      - name: Verify the attestation
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+        run: gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY"
+
+  smoke-test:
+    name: Smoke test (${{ matrix.platform }})
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    # Each platform on a native runner: no emulation.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    permissions:
+      packages: read
+    env:
+      DIGEST: ${{ needs.publish.outputs.digest }}
+      VERSION: ${{ needs.publish.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+      SHA256_AMD64: ${{ needs.publish.outputs.sha256-amd64 }}
+      SHA256_ARM64: ${{ needs.publish.outputs.sha256-arm64 }}
+    steps:
+      # Logged in, so that the test also works while the package is still private.
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Pull the pushed image by digest
+        run: docker pull --platform "$PLATFORM" "$IMAGE@$DIGEST"
+
+      - name: Platform and user
+        run: |
+          got="$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Config.User}}' "$IMAGE@$DIGEST")"
+          echo "$got"
+          test "$got" = "$PLATFORM 65532:65532"
+
+      - name: The binary is the release binary
+        run: |
+          case "$PLATFORM" in
+            linux/amd64) expected="$SHA256_AMD64" ;;
+            linux/arm64) expected="$SHA256_ARM64" ;;
+            *) exit 1 ;;
+          esac
+          id="$(docker create --platform "$PLATFORM" "$IMAGE@$DIGEST")"
+          docker cp "$id:/usr/local/bin/powgate" "$RUNNER_TEMP/powgate"
+          docker rm "$id"
+          echo "$expected  $RUNNER_TEMP/powgate" | sha256sum --check --strict
+
+      - name: powgate --version
+        run: |
+          got="$(docker run --rm --platform "$PLATFORM" "$IMAGE@$DIGEST" --version)"
+          echo "$got"
+          test "$got" = "powgate $VERSION"
