@@ -2,7 +2,8 @@
 //! form of PROTOCOL.md §7.4–§7.7 and §7.9 produced by the independent Python
 //! reference (`docs/vectors/gen_vectors.py`): `decision_cases`,
 //! `navigation_cases` (both `expected` and `wants_html`), `normalized_path_cases`,
-//! `suspicious_path_cases`, `route_match_cases` and `admin_host_cases`.
+//! `path_variant_cases`, `suspicious_path_cases`, `route_match_cases` and
+//! `admin_host_cases`.
 //!
 //! Every case is checked; an unknown route, action, token status or decision
 //! string fails the test instead of being skipped.
@@ -14,7 +15,7 @@ use powgate::adaptive::Requirement;
 use powgate::config::{ActionKind, Route, RouteAction};
 use powgate::policy::{
     Decision, Facts, RouteMatch, decide, is_loopback_host, is_navigation, is_suspicious_path,
-    match_route, normalize_path, wants_html,
+    match_route, normalize_path, normalize_path_decoded, normalize_path_windows, wants_html,
 };
 use powgate::token::{TokenStatus, VerifiedToken};
 use serde_json::Value;
@@ -210,9 +211,26 @@ fn normalized_path_cases() {
 }
 
 #[test]
+fn path_variant_cases() {
+    let v = vectors();
+    for case in cases(&v, "path_variant_cases", 40) {
+        let path = bytes(&case["path"]);
+        let n1 = bytes(&case["n1"]);
+        let ninf = bytes(&case["ninf"]);
+        let nw = bytes(&case["nw"]);
+        assert_eq!(*normalize_path(&path), *n1, "N1: {case}");
+        assert_eq!(*normalize_path_decoded(&path), *ninf, "N∞: {case}");
+        assert_eq!(*normalize_path_windows(&path), *nw, "Nw: {case}");
+        // N1 and Nw are idempotent (N∞ is not when its rounds run out: `/%61`).
+        assert_eq!(*normalize_path(&n1), *n1, "{case}");
+        assert_eq!(*normalize_path_windows(&nw), *nw, "{case}");
+    }
+}
+
+#[test]
 fn suspicious_path_cases() {
     let v = vectors();
-    for case in cases(&v, "suspicious_path_cases", 44) {
+    for case in cases(&v, "suspicious_path_cases", 62) {
         let path = bytes(&case["path"]);
         assert_eq!(
             is_suspicious_path(&path),
@@ -226,21 +244,21 @@ fn suspicious_path_cases() {
 fn route_match_cases() {
     let v = vectors();
     // (number of routes, number of cases) of each route table.
-    let sizes = [(4, 35), (4, 17), (3, 13)];
+    let sizes = [(4, 46), (4, 19), (3, 15), (3, 22), (3, 9), (2, 7)];
     let tables = cases(&v, "route_match_cases", sizes.len());
     for (table, (n_routes, n_cases)) in tables.iter().zip(sizes) {
         let routes: Vec<Route> = cases(table, "routes", n_routes)
             .iter()
-            .map(|r| Route {
-                prefix: str_of(r, "prefix").to_owned(),
-                action: match action(str_of(r, "action")) {
+            .map(|r| {
+                let action = match action(str_of(r, "action")) {
                     ActionKind::Pass => RouteAction::Pass,
                     ActionKind::RateLimit => RouteAction::RateLimit {
                         per_ip_rps: NonZeroU32::new(20).expect("non-zero"),
                         burst: NonZeroU32::new(40).expect("non-zero"),
                     },
                     ActionKind::Challenge => RouteAction::Challenge { adaptive: None },
-                },
+                };
+                Route::new(str_of(r, "prefix"), action)
             })
             .collect();
         for case in cases(table, "cases", n_cases) {

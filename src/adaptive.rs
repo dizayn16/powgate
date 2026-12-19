@@ -1102,10 +1102,7 @@ mod tests {
     }
 
     fn route(prefix: &str, action: RouteAction) -> Route {
-        Route {
-            prefix: prefix.to_owned(),
-            action,
-        }
+        Route::new(prefix, action)
     }
 
     /// Window 10 s; level 1 = { bits 18, rps 10 }, level 2 = { bits 21, rps 1000 }.

@@ -48,6 +48,7 @@ const CORE_SECTIONS: &[&str] = &[
 /// host, decisions) checks.
 const POLICY_SECTIONS: &[&str] = &[
     "normalized_path_cases",
+    "path_variant_cases",
     "suspicious_path_cases",
     "route_match_cases",
     "navigation_cases",
