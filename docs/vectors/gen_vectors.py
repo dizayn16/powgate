@@ -552,11 +552,14 @@ def effective_scheme(peer_trusted, xfp_lines):
 # ---------------------------------------------------------------------------
 
 
+SUSPICIOUS_ESCAPES = (b"%2f", b"%5c", b"%00", b"%25", b"%3b", b"%c0", b"%c1", b"%u")
+
+
 def is_suspicious_path(path):
     if b"\\" in path:
         return True
     low = path.lower()
-    if b"%2f" in low or b"%5c" in low or b"%00" in low:
+    if any(escape in low for escape in SUSPICIOUS_ESCAPES):
         return True
     for segment in path.split(b"/"):
         segment = segment.split(b";", 1)[0]
@@ -566,11 +569,92 @@ def is_suspicious_path(path):
     return False
 
 
+HEX_DIGITS = b"0123456789abcdefABCDEF"
+# Step 1 of normalize_path decodes escapes of these bytes, and of no others.
+DECODED_BYTES = frozenset(
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~" + b"/\\;"
+)
+
+
+def decode_selected(path):
+    """Step 1 of normalize_path, one left-to-right pass: every escape %XX of a byte
+    in DECODED_BYTES becomes that byte, unless the byte is a hex digit and the
+    output so far ends with '%' or '%' and a hex digit (decoding would form a new
+    escape, as in %%34%31). Other escapes and lone '%' characters are copied."""
+    out = bytearray()
+    i = 0
+    while i < len(path):
+        escape = path[i:i + 3]
+        if (len(escape) == 3 and escape[0] == 0x25 and escape[1] in HEX_DIGITS
+                and escape[2] in HEX_DIGITS and int(escape[1:], 16) in DECODED_BYTES):
+            byte = int(escape[1:], 16)
+            partial = out.endswith(b"%") or (
+                len(out) >= 2 and out[-2] == 0x25 and out[-1] in HEX_DIGITS)
+            if not (byte in HEX_DIGITS and partial):
+                out.append(byte)
+                i += 3
+                continue
+        out.append(path[i])
+        i += 1
+    return bytes(out)
+
+
+def remove_dot_segments(path):
+    """RFC 3986 section 5.2.4, literally."""
+    inp, out = path, b""
+    while inp:
+        if inp.startswith(b"../"):
+            inp = inp[3:]
+        elif inp.startswith(b"./"):
+            inp = inp[2:]
+        elif inp.startswith(b"/./"):
+            inp = b"/" + inp[3:]
+        elif inp == b"/.":
+            inp = b"/"
+        elif inp.startswith(b"/../") or inp == b"/..":
+            inp = b"/" + inp[4:]
+            last = out.rfind(b"/")
+            out = out[:last] if last >= 0 else b""
+        elif inp in (b".", b".."):
+            inp = b""
+        else:
+            end = inp.find(b"/", 1 if inp.startswith(b"/") else 0)
+            if end < 0:
+                end = len(inp)
+            out += inp[:end]
+            inp = inp[end:]
+    return out
+
+
+def normalize_path(path):
+    """N(path), PROTOCOL.md section 7.6, one step at a time."""
+    # 1. Decode the selected escapes in one pass, never forming a new escape.
+    path = decode_selected(path)
+    # 2. Backslashes are slashes.
+    path = path.replace(b"\\", b"/")
+    # 3. Cut every segment at its first ';'.
+    path = b"/".join(segment.split(b";", 1)[0] for segment in path.split(b"/"))
+    # 4. Merge runs of '/', and start with '/'.
+    path = re.sub(rb"/+", b"/", path)
+    if not path.startswith(b"/"):
+        path = b"/" + path
+    # 5. Remove dot-segments.
+    path = remove_dot_segments(path)
+    # 6. ASCII-lowercase.
+    return lower_ascii(path)
+
+
 def match_route(path, routes):
-    if is_suspicious_path(path):
-        return "default"
+    """The first route that matches under its own rule: a `pass` route matches the
+    raw path (byte-wise prefix, path not suspicious), any other route matches
+    N(path) against N(prefix)."""
     for i, (prefix, action) in enumerate(routes):
-        if path.startswith(prefix.encode("ascii")):
+        prefix = prefix.encode("ascii")
+        if action == "pass":
+            matched = path.startswith(prefix) and not is_suspicious_path(path)
+        else:
+            matched = normalize_path(path).startswith(normalize_path(prefix))
+        if matched:
             return {"index": i, "action": action}
     return "default"
 
@@ -1247,8 +1331,8 @@ def section_effective_scheme():
     return out
 
 
-def section_paths():
-    suspicious = [
+def section_suspicious_paths():
+    cases = [
         (b"/", False),
         (b"/webhooks/github", False),
         (b"/a/b/c.html", False),
@@ -1275,39 +1359,217 @@ def section_paths():
         (b"/webhooks\\..\\admin", True),
         (b"/webhooks/%5c../admin", True),
         (b"/webhooks/a%00b", True),
+        # Escapes that an upstream decoding twice (%25), one decoding before it drops
+        # path parameters (%3b), IIS (%u) or a lenient UTF-8 decoder (overlong %c0 /
+        # %c1 forms) may turn into dot-segments.
+        (b"/webhooks/%252e%252e/admin", True),
+        (b"/webhooks/100%25", True),
+        (b"/webhooks/..%3b/admin", True),
+        (b"/webhooks/x%3By", True),
+        (b"/webhooks/%u002e%u002e/admin", True),
+        (b"/webhooks/%U002F", True),
+        (b"/webhooks/%c0%ae%c0%ae/admin", True),
+        (b"/webhooks/%C0%AE", True),
+        (b"/webhooks/%c1%9c", True),
+        (b"/webhooks/%C1", True),
+        # Lookalikes that are not on the list.
+        (b"/webhooks/%c2%a0", False),
+        (b"/webhooks/%C3%A9", False),
+        (b"/webhooks/%3a", False),
+        (b"/webhooks/%3", False),
+        (b"/webhooks/%2", False),
+        (b"/webhooks/%c", False),
+        (b"/webhooks/%5u", False),
+        (b"/webhooks/u002e", False),
     ]
-    out_s = []
-    for path, expected in suspicious:
+    out = []
+    for path, expected in cases:
         assert is_suspicious_path(path) == expected, path
-        out_s.append({"path": path.decode("ascii"), "expected": expected})
-    routes = [
-        ("/api/", "ratelimit"),
-        ("/webhooks/", "pass"),
-        ("/search", "challenge"),
-        ("/static", "pass"),
+        out.append({"path": text_or_hex(path), "expected": expected})
+    return out
+
+
+def section_normalized_paths():
+    cases = [
+        # Already in normal form.
+        (b"/", b"/"),
+        (b"/api/v1/items", b"/api/v1/items"),
+        (b"/.well-known/acme-challenge/x", b"/.well-known/acme-challenge/x"),
+        # Step 1: escapes of unreserved bytes, '/', '\' and ';', in either hex case.
+        (b"/%61pi/x", b"/api/x"),
+        (b"/%73earch", b"/search"),
+        (b"/%41%5a%7e%2D%2e%5F%30", b"/az~-._0"),
+        (b"/api%2Fx", b"/api/x"),
+        (b"/api%2fx", b"/api/x"),
+        (b"/api%5Cx", b"/api/x"),
+        (b"/api%3Bv=1/x", b"/api/x"),
+        # Every other escape and every lone '%' stays (its hex digits lowercased).
+        (b"/a%20b%3A%3f%23", b"/a%20b%3a%3f%23"),
+        (b"/caf%C3%A9", b"/caf%c3%a9"),
+        (b"/%00/%2541", b"/%00/%2541"),
+        (b"/%u0061pi/%c0%ae", b"/%u0061pi/%c0%ae"),
+        (b"/%/%4/%zz/%4g", b"/%/%4/%zz/%4g"),
+        # One pass, and an escape of a hex digit that would complete an escape with
+        # the output so far stays encoded: %25 and lone '%' never form escapes.
+        (b"/%%34%31pi", b"/%%341pi"),
+        (b"/%4%31pi/x", b"/%4%31pi/x"),
+        (b"/%%32e%%32e/x", b"/%%32e%%32e/x"),
+        (b"/%2%30", b"/%2%30"),
+        (b"/%25%34%31", b"/%2541"),
+        # Step 2: backslashes.
+        (b"/api\\x", b"/api/x"),
+        (b"\\api\\\\x", b"/api/x"),
+        # Step 3: path parameters.
+        (b"/api;jsessionid=1/x;y=2", b"/api/x"),
+        (b"/;x/api", b"/api"),
+        (b"/api/x;", b"/api/x"),
+        (b"/..;x/api", b"/api"),
+        # Step 4: runs of '/', and a leading '/'.
+        (b"//api///x//", b"/api/x/"),
+        (b"", b"/"),
+        (b"api/x", b"/api/x"),
+        (b"*", b"/*"),
+        # Step 5: dot-segments (RFC 3986 section 5.2.4).
+        (b"/a/b/c/./../../g", b"/a/g"),
+        (b"/x/../api/y", b"/api/y"),
+        (b"/a/./b", b"/a/b"),
+        (b"/a/.", b"/a/"),
+        (b"/a/b/..", b"/a/"),
+        (b"/a/..", b"/"),
+        (b"/..", b"/"),
+        (b"/../../a", b"/a"),
+        (b"/a/%2e%2E/b", b"/b"),
+        (b"/a/.%2e/b", b"/b"),
+        (b"/a/..b/.../c.", b"/a/..b/.../c."),
+        # Step 6: ASCII letters only.
+        (b"/API/X", b"/api/x"),
+        (b"/\xc3\x89T\xc3\xa9", b"/\xc3\x89t\xc3\xa9"),
+        # Steps combined.
+        (b"/WEBHOOKS/%2E%2E/Admin", b"/admin"),
+        (b"/api;v=1/../search", b"/search"),
+        (b"/static/%2e%2e%5capi%2Fx", b"/api/x"),
+        (b"/a/b%2F..%2F..%2Fc", b"/c"),
     ]
-    matches = [
-        (b"/api/v1/items", {"index": 0, "action": "ratelimit"}),
-        (b"/api", "default"),
-        (b"/API/v1", "default"),
-        (b"/webhooks/github", {"index": 1, "action": "pass"}),
-        (b"/webhooks/../admin", "default"),
-        (b"/webhooks/%2e%2e/admin", "default"),
-        (b"/search", {"index": 2, "action": "challenge"}),
-        (b"/searchable", {"index": 2, "action": "challenge"}),
-        (b"/static/app.js", {"index": 3, "action": "pass"}),
-        (b"/staticfiles/x", {"index": 3, "action": "pass"}),
-        (b"/%61pi/v1", "default"),
-        (b"/", "default"),
-        (b"//api/v1", "default"),
-    ]
-    out_m = []
-    for path, expected in matches:
-        got = match_route(path, routes)
+    out = []
+    for path, expected in cases:
+        got = normalize_path(path)
         assert got == expected, (path, got, expected)
-        out_m.append({"path": path.decode("ascii"), "expected": expected})
-    route_table = [{"prefix": p, "action": a} for p, a in routes]
-    return out_s, {"routes": route_table, "cases": out_m}
+        # N is idempotent, and its result is absolute and free of '//' and
+        # dot-segments.
+        assert normalize_path(got) == got, path
+        assert got.startswith(b"/") and b"//" not in got, path
+        assert not set(got.split(b"/")) & {b".", b".."}, path
+        out.append({"path": text_or_hex(path), "expected": text_or_hex(expected)})
+    return out
+
+
+def section_route_matches():
+    """Several route tables: `pass`, `ratelimit` and `challenge` routes in
+    different orders, each with the paths it is checked against."""
+
+    def hit(index, action):
+        return {"index": index, "action": action}
+
+    tables = [
+        (
+            [("/api/", "ratelimit"), ("/webhooks/", "pass"), ("/search", "challenge"),
+             ("/static", "pass")],
+            [
+                (b"/api/v1/items", hit(0, "ratelimit")),
+                (b"/api", "default"),
+                (b"/API/v1", hit(0, "ratelimit")),
+                (b"/webhooks/github", hit(1, "pass")),
+                (b"/webhooks//github", hit(1, "pass")),
+                (b"/webhooks/../admin", "default"),
+                (b"/webhooks/%2e%2e/admin", "default"),
+                (b"/search", hit(2, "challenge")),
+                (b"/searchable", hit(2, "challenge")),
+                (b"/static/app.js", hit(3, "pass")),
+                (b"/staticfiles/x", hit(3, "pass")),
+                (b"/%61pi/v1", hit(0, "ratelimit")),
+                (b"/", "default"),
+                (b"//api/v1", hit(0, "ratelimit")),
+                # Other spellings of /api/ and /search reach those routes ...
+                (b"/%61pi/x", hit(0, "ratelimit")),
+                (b"//api/x", hit(0, "ratelimit")),
+                (b"/API/x", hit(0, "ratelimit")),
+                (b"/x/../api/y", hit(0, "ratelimit")),
+                (b"/api;v=1/x", hit(0, "ratelimit")),
+                (b"/api%2Fx", hit(0, "ratelimit")),
+                (b"/api\\x", hit(0, "ratelimit")),
+                (b"/webhooks/../api/x", hit(0, "ratelimit")),
+                (b"/%73earch", hit(2, "challenge")),
+                (b"/SEARCH", hit(2, "challenge")),
+                (b"/Sea%52ch", hit(2, "challenge")),
+                (b"/static/../search", hit(2, "challenge")),
+                # A '%' that one decode leaves alone never forms a dot-segment ...
+                (b"/api/%%32e%%32e/admin", hit(0, "ratelimit")),
+                # ... and spellings that only a second decode resolves fall through.
+                (b"/%4%31pi/x", "default"),
+                (b"/%2561pi/x", "default"),
+                # Another spelling never reaches a pass route.
+                (b"/WEBHOOKS/github", "default"),
+                (b"/Static/app.js", "default"),
+                (b"/webhooks/%252e%252e/admin", "default"),
+                (b"/webhooks/..%3b/admin", "default"),
+                (b"/webhooks/%u002e%u002e/admin", "default"),
+                (b"/webhooks/%c0%ae%c0%ae/admin", "default"),
+            ],
+        ),
+        (
+            [("/api/public/", "pass"), ("/search", "challenge"), ("/api/", "ratelimit"),
+             ("/assets/", "pass")],
+            [
+                (b"/api/public/status", hit(0, "pass")),
+                (b"/api/public//status", hit(0, "pass")),
+                (b"/API/public/status", hit(2, "ratelimit")),
+                (b"/api/%70ublic/status", hit(2, "ratelimit")),
+                (b"/api/public/../private", hit(2, "ratelimit")),
+                (b"/api/public/%2e%2e/private", hit(2, "ratelimit")),
+                (b"/api/publicity", hit(2, "ratelimit")),
+                (b"/api/x", hit(2, "ratelimit")),
+                (b"//api/x", hit(2, "ratelimit")),
+                (b"/%61pi/x", hit(2, "ratelimit")),
+                (b"/%73earch", hit(1, "challenge")),
+                (b"/api/../search", hit(1, "challenge")),
+                (b"/assets/app.js", hit(3, "pass")),
+                (b"/assets/../api/x", hit(2, "ratelimit")),
+                (b"/assets/%2e%2e/search", hit(1, "challenge")),
+                (b"/assets/%2e%2e/admin", "default"),
+                (b"/ASSETS/app.js", "default"),
+            ],
+        ),
+        (
+            [("/webhooks/", "pass"), ("/Login", "ratelimit"), ("/", "challenge")],
+            [
+                (b"/webhooks/github", hit(0, "pass")),
+                (b"/webhooks/../admin", hit(2, "challenge")),
+                (b"/webhooks/%2e%2e/admin", hit(2, "challenge")),
+                (b"/WEBHOOKS/github", hit(2, "challenge")),
+                (b"/webhooks", hit(2, "challenge")),
+                (b"/login", hit(1, "ratelimit")),
+                (b"/Login", hit(1, "ratelimit")),
+                (b"/LOGIN/x", hit(1, "ratelimit")),
+                (b"/%4cogin", hit(1, "ratelimit")),
+                (b"/x/../login", hit(1, "ratelimit")),
+                (b"/login/../webhooks/github", hit(2, "challenge")),
+                (b"/", hit(2, "challenge")),
+                (b"", hit(2, "challenge")),
+            ],
+        ),
+    ]
+    out = []
+    for routes, cases in tables:
+        out_cases = []
+        for path, expected in cases:
+            got = match_route(path, routes)
+            assert got == expected, (path, got, expected)
+            out_cases.append({"path": text_or_hex(path), "expected": expected})
+        out.append({
+            "routes": [{"prefix": p, "action": a} for p, a in routes],
+            "cases": out_cases,
+        })
+    return out
 
 
 def section_navigation():
@@ -1463,7 +1725,6 @@ def section_decisions():
 def build():
     ctx, seed, nonces = solved_challenge_data()
     valid_bodies, invalid_bodies = section_verify_bodies(seed, nonces)
-    suspicious, route_matches = section_paths()
     return {
         "_comment": [
             "powgate protocol test vectors, generated by docs/vectors/gen_vectors.py.",
@@ -1492,8 +1753,9 @@ def build():
         "client_ip_cases": section_client_ip(),
         "effective_host_cases": section_effective_host(),
         "effective_scheme_cases": section_effective_scheme(),
-        "suspicious_path_cases": suspicious,
-        "route_match_cases": route_matches,
+        "normalized_path_cases": section_normalized_paths(),
+        "suspicious_path_cases": section_suspicious_paths(),
+        "route_match_cases": section_route_matches(),
         "navigation_cases": section_navigation(),
         "admin_host_cases": section_admin_host(),
         "lang_cases": section_lang(),
