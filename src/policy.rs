@@ -5,11 +5,12 @@
 //! (including the limiter check the decision names, because checking a limiter
 //! consumes quota and must only happen when the decision needs it).
 //!
-//! The rules are pinned by the `normalized_path_cases`, `suspicious_path_cases`,
-//! `route_match_cases`, `navigation_cases`, `admin_host_cases` and
-//! `decision_cases` entries of `docs/vectors/vectors.json`.
+//! The rules are pinned by the `normalized_path_cases`, `path_variant_cases`,
+//! `suspicious_path_cases`, `route_match_cases`, `navigation_cases`,
+//! `admin_host_cases` and `decision_cases` entries of `docs/vectors/vectors.json`.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::net::IpAddr;
 
 use crate::adaptive::Requirement;
@@ -30,43 +31,45 @@ pub fn is_reserved(path: &[u8]) -> bool {
 /// the prefix it appears to be under (PROTOCOL.md §7.6). `path` is the raw path
 /// component (no query), exactly as received. Suspicious iff any of:
 ///
-/// 1. it contains a backslash (`\`);
-/// 2. it contains one of the escapes `%2f`, `%5c`, `%00`, `%25`, `%3b`, `%c0`,
-///    `%c1` or `%u`, in any letter case;
-/// 3. one of its segments (the pieces between `/` characters), after cutting it at
+/// 1. it contains a backslash (`\`) or a byte above `0x7F`;
+/// 2. it contains a `%` that is not followed by two hex digits (`%u0061`, `%%32e`,
+///    `%2%65`, a `%` at the end);
+/// 3. it contains an escape `%XX` (two hex digits, any letter case) of `/`, `\`,
+///    NUL, `%` or `;` (`%2f`, `%5c`, `%00`, `%25`, `%3b`), or of a byte above
+///    `0x7F` (`%80` to `%ff`);
+/// 4. one of its segments (the pieces between `/` characters), after cutting it at
 ///    its first `;` and replacing every `%2e` / `%2E` with `.`, is `.` or `..`.
 ///
 /// Only `pass` routes use this rule: a suspicious path never matches one
-/// ([`match_route`]).
+/// ([`match_route`]). Rules 2 and 3 leave a path that matches a `pass` route with
+/// nothing that a second decoding pass could turn into an escape, and rules 1 and
+/// 3 leave it pure ASCII after one decoding pass, so neither double decoding nor
+/// lenient UTF-8 decoding nor Unicode normalization can give it a dot-segment.
 pub fn is_suspicious_path(path: &[u8]) -> bool {
-    path.contains(&b'\\')
-        || has_forbidden_escape(path)
+    !path.is_ascii()
+        || path.contains(&b'\\')
+        || has_suspicious_escape(path)
         || path.split(|&b| b == b'/').any(is_dot_segment)
 }
 
-/// Rule 2 of [`is_suspicious_path`], in any letter case: an encoded separator
-/// (`%2f`, `%5c`), NUL (`%00`), double encoding (`%25`), an encoded path-parameter
-/// delimiter (`%3b`), an overlong UTF-8 lead byte (`%c0`, `%c1`) or an IIS-style
-/// escape (`%u`).
-fn has_forbidden_escape(path: &[u8]) -> bool {
+/// Rules 2 and 3 of [`is_suspicious_path`]: a `%` that does not start an escape, or
+/// an escape of an encoded separator (`%2f`, `%5c`), NUL (`%00`), `%` itself
+/// (`%25`, double encoding), the path-parameter delimiter (`%3b`) or a byte above
+/// `0x7F` (overlong UTF-8 such as `%c0%ae` or `%e0%80%ae`, fullwidth forms such as
+/// `%ef%bc%8e`).
+fn has_suspicious_escape(path: &[u8]) -> bool {
     // Every piece after a `%` starts with what that `%` escapes.
     path.split(|&b| b == b'%')
         .skip(1)
         .any(|escaped| match escaped {
-            [u, ..] if u.eq_ignore_ascii_case(&b'u') => true,
-            [hi, lo, ..] => matches!(
-                [hi.to_ascii_lowercase(), lo.to_ascii_lowercase()],
-                [b'2', b'f' | b'5']
-                    | [b'5', b'c']
-                    | [b'0', b'0']
-                    | [b'3', b'b']
-                    | [b'c', b'0' | b'1']
-            ),
-            _ => false,
+            [hi, lo, ..] => escaped_byte(*hi, *lo).is_none_or(|byte| {
+                matches!(byte, b'/' | b'\\' | b'\0' | b'%' | b';' | 0x80..=0xFF)
+            }),
+            _ => true,
         })
 }
 
-/// Rule 3 of [`is_suspicious_path`] for one segment.
+/// Rule 4 of [`is_suspicious_path`] for one segment.
 ///
 /// Cut at the first `;`, the segment becomes `.` or `..` after replacing `%2e` /
 /// `%2E` with `.` exactly when it consists of one or two "dot tokens" (`.`, `%2e`,
@@ -87,8 +90,10 @@ fn strip_dot_token(s: &[u8]) -> Option<&[u8]> {
         .or_else(|| s.strip_prefix(b"%2E"))
 }
 
-/// The normal form `N(path)` of a request path (PROTOCOL.md §7.6), which
-/// `ratelimit` and `challenge` routes match against:
+/// The normal form `N1(path)` of a request path (PROTOCOL.md §7.6), also written
+/// `N(path)`. `ratelimit` and `challenge` routes match it, and the variants
+/// [`normalize_path_decoded`] and [`normalize_path_windows`], against the normal
+/// forms of their prefix:
 ///
 /// 1. decode, in one pass, every escape `%XX` (two hex digits, any case) of an
 ///    unreserved byte (`A-Z a-z 0-9 - . _ ~`), `/`, `\` or `;`; every other escape
@@ -170,10 +175,15 @@ fn ends_with_partial_escape(out: &[u8]) -> bool {
 /// [`normalize_path`] decodes it: an unreserved byte (`A-Z a-z 0-9 - . _ ~`), `/`,
 /// `\` or `;`.
 fn decoded_byte(hi: u8, lo: u8) -> Option<u8> {
-    let byte = (hex_value(hi)? << 4) | hex_value(lo)?;
+    let byte = escaped_byte(hi, lo)?;
     let decoded = byte.is_ascii_alphanumeric()
         || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b'\\' | b';');
     decoded.then_some(byte)
+}
+
+/// The byte that the escape `%{hi}{lo}` stands for, if `hi` and `lo` are hex digits.
+fn escaped_byte(hi: u8, lo: u8) -> Option<u8> {
+    Some((hex_value(hi)? << 4) | hex_value(lo)?)
 }
 
 /// The value of an ASCII hex digit (either case).
@@ -244,6 +254,203 @@ fn end_segment(buf: &[u8], segment: usize, len: usize) -> usize {
     }
 }
 
+/// Most decoding rounds of [`normalize_path_decoded`]: four levels of percent
+/// encoding are resolved (`%25252561` becomes `a`), a fifth is not
+/// (`%2525252561` becomes `%61`).
+pub const DECODE_ROUNDS: usize = 4;
+
+/// The fully decoded normal form `N∞(path)` (PROTOCOL.md §7.6): `path` as an
+/// upstream sees it that decodes it repeatedly, leniently and completely.
+///
+/// 1. Decode in rounds, at most [`DECODE_ROUNDS`], until a round changes nothing.
+///    A round is one left-to-right pass that replaces every escape `%XX` (two hex
+///    digits, any case; `%25` included) with its byte and every IIS escape `%uXXXX`
+///    (`u` or `U`, four hex digits) with the UTF-8 encoding of U+XXXX (a surrogate
+///    on its own, in three bytes), followed by one pass that replaces every overlong
+///    UTF-8 form of an ASCII byte with that byte: `C0` or `C1` followed by a
+///    continuation byte, or `E0`, `F0 80`, `F8 80 80` or `FC 80 80 80` followed by
+///    `80` or `81` and a continuation byte. Bytes that a round produces are only
+///    decoded by the next round.
+/// 2. Steps 2 to 6 of [`normalize_path`].
+///
+/// So `/%2561pi/x`, `/%4%31pi/x`, `/%u0061pi/x` and `/%c1%a1pi/x` all become
+/// `/api/x`. The result has the shape of a [`normalize_path`] result; normalizing it
+/// again changes nothing unless the last round still decoded something. The work is
+/// linear in `path.len()` (no round makes the path longer), and a path without `%`
+/// and without bytes above `0x7F` gets `normalize_path(path)`, which does not
+/// allocate if `path` is plainly in normal form.
+pub fn normalize_path_decoded(path: &[u8]) -> Cow<'_, [u8]> {
+    match decode_fully(path) {
+        None => normalize_path(path),
+        Some(mut decoded) => {
+            normalize_segments(&mut decoded);
+            Cow::Owned(decoded)
+        }
+    }
+}
+
+/// Step 1 of [`normalize_path_decoded`], or `None` if `path` has neither a `%` nor
+/// a byte above `0x7F`: then no round changes it, step 1 of [`normalize_path`] does
+/// not either, and `N∞(path) = N1(path)`.
+fn decode_fully(path: &[u8]) -> Option<Vec<u8>> {
+    if !path.iter().any(|&b| b == b'%' || b > 0x7F) {
+        return None;
+    }
+    // One spare byte for the `/` that step 4 may prepend.
+    let mut current = Vec::with_capacity(path.len().saturating_add(1));
+    current.extend_from_slice(path);
+    let mut next = Vec::with_capacity(current.capacity());
+    for _ in 0..DECODE_ROUNDS {
+        next.clear();
+        let decoded = decode_escapes(&current, &mut next);
+        let folded = fold_overlong(&mut next);
+        if !decoded && !folded {
+            break;
+        }
+        std::mem::swap(&mut current, &mut next);
+    }
+    Some(current)
+}
+
+/// The escape pass of one round of [`decode_fully`]: appends `input` to `out` with
+/// every `%XX` and every `%uXXXX` decoded, and returns whether there was one.
+fn decode_escapes(input: &[u8], out: &mut Vec<u8>) -> bool {
+    let mut decoded = false;
+    let mut rest = input;
+    while let [first, tail @ ..] = rest {
+        if let [b'%', hi, lo, after @ ..] = rest
+            && let Some(byte) = escaped_byte(*hi, *lo)
+        {
+            out.push(byte);
+            rest = after;
+            decoded = true;
+        } else if let [b'%', b'u' | b'U', a, b, c, d, after @ ..] = rest
+            && let (Some(high), Some(low)) = (escaped_byte(*a, *b), escaped_byte(*c, *d))
+        {
+            push_utf8(out, high, low);
+            rest = after;
+            decoded = true;
+        } else {
+            out.push(*first);
+            rest = tail;
+        }
+    }
+    decoded
+}
+
+/// Appends the UTF-8 encoding of the code point `0x{high}{low}` (U+0000 to U+FFFF;
+/// a surrogate is encoded on its own, in three bytes, like any other code point).
+fn push_utf8(out: &mut Vec<u8>, high: u8, low: u8) {
+    match (high, low) {
+        (0, 0..=0x7F) => out.push(low),
+        (0..=0x07, _) => out.extend([0xC0 | (high << 2) | (low >> 6), 0x80 | (low & 0x3F)]),
+        _ => out.extend([
+            0xE0 | (high >> 4),
+            0x80 | ((high & 0x0F) << 2) | (low >> 6),
+            0x80 | (low & 0x3F),
+        ]),
+    }
+}
+
+/// The overlong pass of one round of [`decode_fully`]: replaces, left to right,
+/// every overlong UTF-8 form of an ASCII byte in `buf` with that byte, and returns
+/// whether there was one.
+fn fold_overlong(buf: &mut Vec<u8>) -> bool {
+    // A form is longer than its byte, so writing never overtakes reading.
+    let mut len = 0;
+    let mut read = 0;
+    while let Some(&first) = buf.get(read) {
+        let (byte, width) = overlong_ascii(&buf[read..]).unwrap_or((first, 1));
+        buf[len] = byte;
+        len += 1;
+        read += width;
+    }
+    let folded = len < buf.len();
+    buf.truncate(len);
+    folded
+}
+
+/// The ASCII byte that `s` starts with an overlong UTF-8 form of, and the length of
+/// that form: `C0` or `C1` followed by a continuation byte (`80` to `BF`), or `E0`,
+/// `F0 80`, `F8 80 80` or `FC 80 80 80` followed by `80` or `81` and a continuation
+/// byte. These are the 2- to 6-byte encodings of U+0000 to U+007F that a lenient
+/// decoder accepts (`C0 AE`, `E0 80 AE` and `F0 80 80 AE` all mean `.`).
+fn overlong_ascii(s: &[u8]) -> Option<(u8, usize)> {
+    let (high, low, width) = match *s {
+        [lead @ (0xC0 | 0xC1), low, ..] => (lead, low, 2),
+        [0xE0, high @ (0x80 | 0x81), low, ..] => (high, low, 3),
+        [0xF0, 0x80, high @ (0x80 | 0x81), low, ..] => (high, low, 4),
+        [0xF8, 0x80, 0x80, high @ (0x80 | 0x81), low, ..] => (high, low, 5),
+        [0xFC, 0x80, 0x80, 0x80, high @ (0x80 | 0x81), low, ..] => (high, low, 6),
+        _ => return None,
+    };
+    (low & 0xC0 == 0x80).then_some((((high & 1) << 6) | (low & 0x3F), width))
+}
+
+/// The Windows normal form `Nw(path)` (PROTOCOL.md §7.6): [`normalize_path`], then
+/// every segment loses its trailing run of `.`, space and `%20` (which Windows and
+/// IIS ignore in names), and runs of `/` that this leaves are merged. So `/api./x`,
+/// `/api%20/x` and `/api.%20./x` become `/api/x`.
+///
+/// Dot-segments are removed before the trimming, as Windows path normalization
+/// evaluates `.` and `..` segments before it trims trailing periods and spaces: a
+/// segment such as `..%20` or `...` is trimmed to an empty segment, which the
+/// merging drops, and never resolved as `..`. The result has the
+/// shape of a [`normalize_path`] result and no segment that ends in `.`, space or
+/// `%20`; normalizing it again changes nothing. When no segment of `N1(path)` ends
+/// in one of them, the result is `normalize_path(path)` itself, which does not
+/// allocate if `path` is plainly in normal form.
+pub fn normalize_path_windows(path: &[u8]) -> Cow<'_, [u8]> {
+    let normal = normalize_path(path);
+    match trim_segments(&normal) {
+        None => normal,
+        Some(trimmed) => Cow::Owned(trimmed),
+    }
+}
+
+/// The trimming of [`normalize_path_windows`] applied to `normal`, a result of
+/// [`normalize_path`], or `None` if no segment of it ends in `.`, space or `%20`.
+fn trim_segments(normal: &[u8]) -> Option<Vec<u8>> {
+    let mut segments = normal.split(|&b| b == b'/');
+    if segments
+        .clone()
+        .all(|segment| trim_dots_and_spaces(segment).len() == segment.len())
+    {
+        return None;
+    }
+    // `normal` starts with `/`, so the first piece is empty. Every kept segment is
+    // written followed by `/`; that `/` goes again if the last segment is kept.
+    segments.next();
+    let mut out = Vec::with_capacity(normal.len());
+    out.push(b'/');
+    let mut last_kept = false;
+    for segment in segments {
+        let segment = trim_dots_and_spaces(segment);
+        last_kept = !segment.is_empty();
+        if last_kept {
+            out.extend_from_slice(segment);
+            out.push(b'/');
+        }
+    }
+    if last_kept {
+        out.pop();
+    }
+    Some(out)
+}
+
+/// `segment` without its trailing run of `.`, space and `%20`.
+fn trim_dots_and_spaces(mut segment: &[u8]) -> &[u8] {
+    loop {
+        if let [rest @ .., b'.' | b' '] = segment {
+            segment = rest;
+        } else if let Some(rest) = segment.strip_suffix(b"%20") {
+            segment = rest;
+        } else {
+            return segment;
+        }
+    }
+}
+
 /// Which route a request matched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RouteMatch {
@@ -282,33 +489,102 @@ impl RouteMatch {
 ///
 /// * A `pass` route matches iff its `prefix` is a byte-wise prefix of `path`
 ///   (case-sensitive, no decoding) and `path` is not [suspicious](is_suspicious_path).
-/// * A `ratelimit` or `challenge` route matches iff the [normal form](normalize_path)
-///   of its `prefix` is a byte-wise prefix of the normal form of `path`.
+/// * A `ratelimit` or `challenge` route matches iff its
+///   [normalized prefix](Route::normalized_prefix) `N1(prefix)` is a byte-wise prefix
+///   of `N1(path)`, `N∞(path)` or `Nw(path)` ([`normalize_path`],
+///   [`normalize_path_decoded`], [`normalize_path_windows`]), or its
+///   [decoded prefix](Route::decoded_prefix) `N∞(prefix)` is a byte-wise prefix of
+///   `N∞(path)`.
 ///
-/// Other spellings of a path (`/%61pi/x`, `//api/x`, `/API/x`, `/x/../api/x`) thus
-/// reach the `ratelimit` and `challenge` routes that the upstream may resolve them
-/// to, but never a `pass` route. The suspicious check and the normal form of `path`
-/// are each computed at most once, and only when a route needs them.
+/// Other spellings of a path (`/%61pi/x`, `//api/x`, `/API/x`, `/x/../api/x`,
+/// `/%2561pi/x`, `/%u0061pi/x`, `/api./x`) thus reach the `ratelimit` and `challenge`
+/// routes that an upstream may resolve them to, but never a `pass` route. The
+/// variants only add matches to `ratelimit` and `challenge` routes, and routes are
+/// still tried in order: the first route that matches under any variant wins, even
+/// if a later one matches the variant that the actual upstream implements.
+///
+/// The suspicious check and each normal form of `path` are computed at most once,
+/// and only when a route needs them. None of them allocates for the common path that
+/// is already in normal form: ASCII without uppercase letters, starting with `/`,
+/// with no `%`, `\`, `;`, `//` or `/.`, and with no segment that ends in `.` or a
+/// space.
 pub fn match_route(path: &[u8], routes: &[Route]) -> RouteMatch {
     let mut suspicious = None;
-    let mut normalized = None;
+    let forms = NormalForms::new(path);
     for (index, route) in routes.iter().enumerate() {
-        let prefix = route.prefix.as_bytes();
         let action = route.action.kind();
         let matched = match action {
             ActionKind::Pass => {
-                path.starts_with(prefix)
+                path.starts_with(route.prefix.as_bytes())
                     && !*suspicious.get_or_insert_with(|| is_suspicious_path(path))
             }
-            ActionKind::RateLimit | ActionKind::Challenge => normalized
-                .get_or_insert_with(|| normalize_path(path))
-                .starts_with(&normalize_path(prefix)),
+            ActionKind::RateLimit | ActionKind::Challenge => forms.are_under(route),
         };
         if matched {
             return RouteMatch::Route { index, action };
         }
     }
     RouteMatch::Default
+}
+
+/// The normal forms `N1`, `N∞` and `Nw` of one request path for [`match_route`],
+/// each computed on first use.
+struct NormalForms<'a> {
+    path: &'a [u8],
+    once: OnceCell<Cow<'a, [u8]>>,
+    /// `N∞(path)`, or `None` where it is `N1(path)` ([`decode_fully`]).
+    decoded: OnceCell<Option<Vec<u8>>>,
+    /// `Nw(path)`, or `None` where it is `N1(path)` ([`trim_segments`]).
+    windows: OnceCell<Option<Vec<u8>>>,
+}
+
+impl<'a> NormalForms<'a> {
+    fn new(path: &'a [u8]) -> Self {
+        NormalForms {
+            path,
+            once: OnceCell::new(),
+            decoded: OnceCell::new(),
+            windows: OnceCell::new(),
+        }
+    }
+
+    fn once(&self) -> &[u8] {
+        self.once.get_or_init(|| normalize_path(self.path))
+    }
+
+    fn decoded(&self) -> &[u8] {
+        let decoded = self.decoded.get_or_init(|| {
+            decode_fully(self.path).map(|mut decoded| {
+                normalize_segments(&mut decoded);
+                decoded
+            })
+        });
+        match decoded {
+            Some(decoded) => decoded,
+            None => self.once(),
+        }
+    }
+
+    fn windows(&self) -> Option<&[u8]> {
+        self.windows
+            .get_or_init(|| trim_segments(self.once()))
+            .as_deref()
+    }
+
+    /// Whether the path lies under the prefix of `route`, a `ratelimit` or
+    /// `challenge` route, in one of its normal forms. The forms are tried in the
+    /// order `N1`, `N∞`, `Nw`, so the later ones are only computed when needed.
+    fn are_under(&self, route: &Route) -> bool {
+        let normalized = route.normalized_prefix();
+        self.once().starts_with(normalized) || {
+            let decoded = self.decoded();
+            decoded.starts_with(normalized)
+                || decoded.starts_with(route.decoded_prefix())
+                || self
+                    .windows()
+                    .is_some_and(|windows| windows.starts_with(normalized))
+        }
+    }
 }
 
 /// Whether the client is allowlisted: `allowlist.contains(client_ip)` (which
@@ -550,6 +826,33 @@ mod tests {
             "/%C0",
             "/%c1",
             "/%C1%9C",
+            // A `%` that does not start an escape: a second decoding pass may
+            // complete it (`%%32e` and `%2%65` are `%2e`, then `.`).
+            "/a/%%32e%%32e/b",
+            "/a/%2%65%2%65/b",
+            "/%",
+            "/a%",
+            "/%2",
+            "/%0",
+            "/%5",
+            "/%2g",
+            "/%g2",
+            "/%2%5",
+            "/%3%b",
+            "/%c",
+            "/%5u",
+            "/%%",
+            "/a/.%2",
+            "/a/%2e%2",
+            // Any escape of a byte above 0x7F: overlong UTF-8 of any length,
+            // fullwidth forms, and every other non-ASCII byte.
+            "/a/%e0%80%ae%e0%80%ae/b",
+            "/a/%f0%80%80%ae/b",
+            "/a/%ef%bc%8e%ef%bc%8e/b",
+            "/%c2%a0",
+            "/%C3%A9",
+            "/%80",
+            "/%fF",
         ] {
             assert!(is_suspicious_path(path.as_bytes()), "{path}");
         }
@@ -559,37 +862,34 @@ mod tests {
             "//",
             "/a/;/b",
             "/a/;../b",
-            "/a/.%2",
             "/a/%2E%2E%2E",
-            "/a/%2e%2",
-            "/%2",
-            "/%0",
             "/%01",
-            "/%5",
-            "/%2g",
+            "/%7f",
+            "/%7E",
             "/a/.x",
             "/a/x.",
-            "/%2%5",
-            "/%3",
-            "/%3%b",
+            "/a/..%20/b",
             "/%3a",
-            "/%c",
-            "/%c2%a0",
-            "/%5u",
+            "/%20",
             "/u",
-            "/%",
+            "/%41%2e%2E",
         ] {
             assert!(!is_suspicious_path(path.as_bytes()), "{path}");
         }
-        // Arbitrary non-UTF-8 bytes are not suspicious by themselves.
-        assert!(!is_suspicious_path(b"/\xff\xfe/\x80"));
+        // Raw bytes above 0x7F are suspicious too (a raw fullwidth dot is `.` after
+        // Unicode normalization), whether they are valid UTF-8 or not.
+        for path in [
+            &b"/a/\xef\xbc\x8e\xef\xbc\x8e/b"[..],
+            "/caf\u{e9}".as_bytes(),
+            b"/\xff\xfe/\x80",
+            b"\x80",
+        ] {
+            assert!(is_suspicious_path(path), "{path:?}");
+        }
     }
 
     fn route(prefix: &str, action: RouteAction) -> Route {
-        Route {
-            prefix: prefix.to_owned(),
-            action,
-        }
+        Route::new(prefix, action)
     }
 
     fn ratelimit() -> RouteAction {
@@ -627,7 +927,7 @@ mod tests {
         assert_eq!(match_route(b"/ap", &routes), RouteMatch::Default);
         assert_eq!(match_route(b"", &routes), RouteMatch::Default);
         assert_eq!(match_route(b"/api/x", &[]), RouteMatch::Default);
-        // `ratelimit` and `challenge` routes match the normal form ...
+        // `ratelimit` and `challenge` routes match the normal forms: N1 ...
         for path in [
             &b"/API/x"[..],
             b"/%61pi/x",
@@ -636,6 +936,20 @@ mod tests {
             b"/api/a%2Fb",
             b"/api;v=1/x",
             b"/api\\x",
+            // ... N∞ (double encoding, `%` completed by a second pass, IIS `%u`,
+            // overlong UTF-8) ...
+            b"/%2561pi/x",
+            b"/%4%31pi/x",
+            b"/%u0061pi/x",
+            b"/%c1%a1pi/x",
+            b"/%e0%81%a1pi/x",
+            b"/x/%252e%252e/api/y",
+            b"/x/%%32e%%32e/api/y",
+            b"/x/%c0%ae%c0%ae/api/y",
+            // ... and Nw (trailing dots and spaces).
+            b"/api./x",
+            b"/api%20/x",
+            b"/API.%20./x",
         ] {
             assert_eq!(
                 match_route(path, &routes),
@@ -685,16 +999,91 @@ mod tests {
             b"/webhooks/%u002e%u002e/admin",
             b"/webhooks/%c0%ae%c0%ae/admin",
             b"/webhooks\\..\\admin",
+            // Spellings that only an upstream decoding twice, a lenient UTF-8
+            // decoder or Unicode normalization resolves to `/webhooks/../admin`.
+            b"/webhooks/%%32e%%32e/admin",
+            b"/webhooks/%2%65%2%65/admin",
+            b"/webhooks/%e0%80%ae%e0%80%ae/admin",
+            b"/webhooks/%ef%bc%8e%ef%bc%8e/admin",
+            b"/webhooks/\xef\xbc\x8e\xef\xbc\x8e/admin",
+            b"/webhooks/caf%C3%A9",
         ] {
             assert_eq!(match_route(path, &routes), RouteMatch::Default, "{path:?}");
         }
+        let login = RouteMatch::Route {
+            index: 1,
+            action: ActionKind::RateLimit,
+        };
+        for path in [
+            &b"/webhooks/../login"[..],
+            b"/webhooks/%%32e%%32e/login",
+            b"/webhooks/%e0%80%ae%e0%80%ae/login",
+            b"/webhooks/%u002e%u002e/login",
+        ] {
+            assert_eq!(match_route(path, &routes), login, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn decoded_prefixes_match_the_bytes_their_escapes_stand_for() {
+        // Prefixes with escapes that N1 keeps: a non-ASCII name and an escaped `:`.
+        let routes = [
+            route("/%C3%BCr%C3%BCn/", ratelimit()),
+            route("/a%3Ab/", challenge()),
+            route("/", RouteAction::Pass),
+        ];
+        assert_eq!(routes[0].normalized_prefix(), b"/%c3%bcr%c3%bcn/");
+        assert_eq!(routes[0].decoded_prefix(), "/\u{fc}r\u{fc}n/".as_bytes());
+        assert_eq!(routes[1].decoded_prefix(), b"/a:b/");
+        let at = |index, action| RouteMatch::Route { index, action };
+        for path in [
+            &b"/%c3%bcr%c3%bcn/x"[..],
+            "/\u{fc}r\u{fc}n/x".as_bytes(),
+            b"/%25C3%25BCr%25C3%25BCn/x",
+            b"/%u00fcr%u00FCn/x",
+        ] {
+            assert_eq!(
+                match_route(path, &routes),
+                at(0, ActionKind::RateLimit),
+                "{path:?}"
+            );
+        }
+        for path in [&b"/a:b/x"[..], b"/A%3ab/x", b"/a%253Ab/x"] {
+            assert_eq!(
+                match_route(path, &routes),
+                at(1, ActionKind::Challenge),
+                "{path:?}"
+            );
+        }
+        // Unicode case folding is out of scope (`Ü` is `%C3%9C`); being non-ASCII,
+        // the path does not reach the `pass` route either.
         assert_eq!(
-            match_route(b"/webhooks/../login", &routes),
-            RouteMatch::Route {
-                index: 1,
-                action: ActionKind::RateLimit
-            }
+            match_route(b"/%C3%9Cr%C3%BCn/x", &routes),
+            RouteMatch::Default
         );
+        assert_eq!(match_route(b"/x", &routes), at(2, ActionKind::Pass));
+    }
+
+    #[test]
+    fn the_first_route_matching_under_any_variant_wins() {
+        let routes = [route("/v1.", challenge()), route("/v1/", ratelimit())];
+        let at = |index, action| RouteMatch::Route { index, action };
+        // N1 puts `/v1./x` under `/v1.`, which is tried first, although an upstream
+        // that ignores trailing dots serves it as `/v1/x`.
+        for path in [&b"/v1./x"[..], b"/v1%2e/x", b"/v1.0/x"] {
+            assert_eq!(
+                match_route(path, &routes),
+                at(0, ActionKind::Challenge),
+                "{path:?}"
+            );
+        }
+        for path in [&b"/v1/x"[..], b"/V1/x", b"/v1%20/x"] {
+            assert_eq!(
+                match_route(path, &routes),
+                at(1, ActionKind::RateLimit),
+                "{path:?}"
+            );
+        }
     }
 
     #[test]
@@ -912,11 +1301,113 @@ mod tests {
         }
         assert_eq!(normalize("/.a"), "/.a");
         assert_eq!(normalize("/%20"), "/%20");
+        // The variants borrow too when nothing in them changes the path.
+        for path in ["/", "/api/v1", "/a-b_c~d.e/x.y/", "/a..b/c"] {
+            let path = path.as_bytes();
+            assert!(matches!(normalize_path_decoded(path), Cow::Borrowed(_)));
+            assert!(matches!(normalize_path_windows(path), Cow::Borrowed(_)));
+        }
+        // N∞ decodes whenever there is a `%` or a byte above 0x7F; Nw trims a
+        // segment that ends in `.`.
+        assert!(matches!(normalize_path_decoded(b"/%zz"), Cow::Owned(_)));
+        assert!(matches!(
+            normalize_path_decoded(b"/\xc3\xa9"),
+            Cow::Owned(_)
+        ));
+        assert!(matches!(normalize_path_windows(b"/a./b"), Cow::Owned(_)));
+        assert!(matches!(normalize_path_windows(b"/a%20%41"), Cow::Owned(_)));
     }
 
     /// `normalize_path` as a string, for readable assertions.
     fn normalize(path: &str) -> String {
         String::from_utf8(normalize_path(path.as_bytes()).into_owned()).unwrap()
+    }
+
+    #[test]
+    fn decoded_form_decodes_every_escape_repeatedly() {
+        for (path, expected) in [
+            // Every `%XX`, `%25` and escapes of reserved bytes included.
+            (&b"/%61pi/x"[..], &b"/api/x"[..]),
+            (b"/a%20b%3A%3f%23", b"/a b:?#"),
+            (b"/caf%C3%A9", b"/caf\xc3\xa9"),
+            (b"/%00", b"/\x00"),
+            (b"/a%2Fb%5cc%3Bd/e", b"/a/b/c/e"),
+            // Bytes that a round produces are decoded by the next one.
+            (b"/%2561pi/x", b"/api/x"),
+            (b"/%4%31pi/x", b"/api/x"),
+            (b"/%%34%31pi/x", b"/api/x"),
+            (b"/api/%%32e%%32e/x", b"/x"),
+            (b"/api/%2%65%2%65/x", b"/x"),
+            (b"/api/%252e%252e/x", b"/x"),
+            (b"/api/%25252e/x", b"/api/x"),
+            // At most four rounds: four levels of encoding, but not five.
+            (b"/%25252561", b"/a"),
+            (b"/%2525252561", b"/%61"),
+            // IIS escapes, `u` in either case, as UTF-8.
+            (b"/%u0061pi/x", b"/api/x"),
+            (b"/%U0041PI/%u002E%u002e/x", b"/x"),
+            (b"/%u00e9", b"/\xc3\xa9"),
+            (b"/%u07FF%u0800", b"/\xdf\xbf\xe0\xa0\x80"),
+            (b"/%uff0e", b"/\xef\xbc\x8e"),
+            (b"/%ud800", b"/\xed\xa0\x80"),
+            (b"/%u006/%u/%u00g1", b"/%u006/%u/%u00g1"),
+            (b"/%u0025%u0034%u0031", b"/a"),
+            // Overlong UTF-8 forms of ASCII bytes, escaped or raw, of every length.
+            (b"/%c1%a1pi/x", b"/api/x"),
+            (b"/%C0%AE%c0%ae/x", b"/x"),
+            (b"/%e0%81%a1pi", b"/api"),
+            (b"/%f0%80%81%a1pi", b"/api"),
+            (b"/%f8%80%80%81%a1pi", b"/api"),
+            (b"/%fc%80%80%80%81%a1pi", b"/api"),
+            (b"/\xc1\xa1pi/\xe0\x80\xaf", b"/api/"),
+            (b"/%c0%a561pi", b"/api"),
+            // Not overlong forms of ASCII bytes: kept.
+            (
+                b"/%c2%a1%e0%82%80%c1%2f%c1",
+                b"/\xc2\xa1\xe0\x82\x80\xc1/\xc1",
+            ),
+            (b"/%f0%81%81%a1", b"/\xf0\x81\x81\xa1"),
+            // A `%` that never forms an escape stays.
+            (b"/100%/%zz/%4g", b"/100%/%zz/%4g"),
+        ] {
+            assert_eq!(
+                *normalize_path_decoded(path),
+                *expected,
+                "{:?}",
+                path.escape_ascii().to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn windows_form_trims_dots_and_spaces_from_segments() {
+        for (path, expected) in [
+            ("/api./x", "/api/x"),
+            ("/api%20/x", "/api/x"),
+            ("/API.%20./x", "/api/x"),
+            ("/api%2e/x", "/api/x"),
+            ("/api. /x.", "/api/x"),
+            ("/a%20%20", "/a"),
+            ("/a./", "/a/"),
+            ("/a/...", "/a/"),
+            ("/a/.../b", "/a/b"),
+            ("/...", "/"),
+            ("/.%20./b", "/b"),
+            // Dot-segments are resolved first: `..%20` is trimmed away, not `..`.
+            ("/x/..%20/api", "/x/api"),
+            ("/x/y./../api", "/x/api"),
+            // Only trailing dots and spaces go.
+            ("/a.b/.c/%20d", "/a.b/.c/%20d"),
+            ("/a%2", "/a%2"),
+            ("/a%202", "/a%202"),
+            ("/a%%20", "/a%"),
+        ] {
+            assert_eq!(
+                *normalize_path_windows(path.as_bytes()),
+                *expected.as_bytes(),
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -1066,16 +1557,23 @@ mod tests {
     // --- Literal ports of the reference implementation (gen_vectors.py) ---
 
     fn reference_is_suspicious(path: &[u8]) -> bool {
-        if path.contains(&b'\\') {
+        if path.contains(&b'\\') || path.iter().any(|&b| b >= 0x80) {
             return true;
         }
-        let low = path.to_ascii_lowercase();
-        let contains = |needle: &[u8]| low.windows(needle.len()).any(|w| w == needle);
-        let escapes: [&[u8]; 8] = [
-            b"%2f", b"%5c", b"%00", b"%25", b"%3b", b"%c0", b"%c1", b"%u",
-        ];
-        if escapes.into_iter().any(contains) {
-            return true;
+        for (i, &b) in path.iter().enumerate() {
+            if b != b'%' {
+                continue;
+            }
+            let Some(digits) = path
+                .get(i + 1..i + 3)
+                .filter(|d| d.iter().all(u8::is_ascii_hexdigit))
+            else {
+                return true;
+            };
+            let byte = u8::from_str_radix(std::str::from_utf8(digits).unwrap(), 16).unwrap();
+            if [0x2F, 0x5C, 0x00, 0x25, 0x3B].contains(&byte) || byte >= 0x80 {
+                return true;
+            }
         }
         path.split(|&b| b == b'/').any(|segment| {
             let segment = segment.split(|&b| b == b';').next().unwrap();
@@ -1145,7 +1643,23 @@ mod tests {
 
     /// `normalize_path`, one step at a time.
     fn reference_normalize(path: &[u8]) -> Vec<u8> {
-        let path: Vec<u8> = reference_decode(path)
+        reference_later_steps(&reference_decode(path))
+    }
+
+    /// `merge_slashes`: runs of `/` become one `/`.
+    fn reference_merge_slashes(path: &[u8]) -> Vec<u8> {
+        let mut merged = Vec::new();
+        for &b in path {
+            if !(b == b'/' && merged.last() == Some(&b'/')) {
+                merged.push(b);
+            }
+        }
+        merged
+    }
+
+    /// `later_steps`: steps 2 to 6 of `normalize_path`.
+    fn reference_later_steps(path: &[u8]) -> Vec<u8> {
+        let path: Vec<u8> = path
             .iter()
             .map(|&b| if b == b'\\' { b'/' } else { b })
             .collect();
@@ -1153,17 +1667,121 @@ mod tests {
             .split(|&b| b == b'/')
             .map(|s| s.split(|&b| b == b';').next().unwrap())
             .collect();
-        let path = segments.join(&b'/');
-        let mut merged = Vec::new();
-        for b in path {
-            if !(b == b'/' && merged.last() == Some(&b'/')) {
-                merged.push(b);
-            }
-        }
+        let mut merged = reference_merge_slashes(&segments.join(&b'/'));
         if !merged.starts_with(b"/") {
             merged.insert(0, b'/');
         }
         reference_remove_dot_segments(&merged).to_ascii_lowercase()
+    }
+
+    /// `chr(unit).encode("utf-8", "surrogatepass")`.
+    fn reference_utf8(unit: u32) -> Vec<u8> {
+        match char::from_u32(unit) {
+            Some(c) => c.to_string().into_bytes(),
+            // A surrogate: the three-byte pattern 1110xxxx 10xxxxxx 10xxxxxx.
+            None => vec![
+                0xE0 | (unit >> 12) as u8,
+                0x80 | ((unit >> 6) & 0x3F) as u8,
+                0x80 | (unit & 0x3F) as u8,
+            ],
+        }
+    }
+
+    /// `fold_overlong`: the regular expression `OVERLONG_ASCII`, replaced left to
+    /// right.
+    fn reference_fold_overlong(path: &[u8]) -> Vec<u8> {
+        let continuation = |b: u8| (0x80..=0xBF).contains(&b);
+        let mut out = Vec::new();
+        let mut i = 0;
+        'bytes: while i < path.len() {
+            let rest = &path[i..];
+            if let [lead @ (0xC0 | 0xC1), low, ..] = rest
+                && continuation(*low)
+            {
+                out.push(((lead & 1) << 6) | (low & 0x3F));
+                i += 2;
+                continue;
+            }
+            let leads: [&[u8]; 4] = [b"\xe0", b"\xf0\x80", b"\xf8\x80\x80", b"\xfc\x80\x80\x80"];
+            for lead in leads {
+                if let Some([high @ (0x80 | 0x81), low, ..]) = rest.strip_prefix(lead)
+                    && continuation(*low)
+                {
+                    out.push(((high & 1) << 6) | (low & 0x3F));
+                    i += lead.len() + 2;
+                    continue 'bytes;
+                }
+            }
+            out.push(path[i]);
+            i += 1;
+        }
+        out
+    }
+
+    /// `decode_round`: one pass over `%XX` and `%uXXXX`, then `fold_overlong`.
+    fn reference_decode_round(path: &[u8]) -> Vec<u8> {
+        let hex = |s: &[u8]| s.iter().all(u8::is_ascii_hexdigit);
+        let value = |s: &[u8]| u32::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < path.len() {
+            if path[i] == b'%' {
+                if let Some(two) = path.get(i + 1..i + 3).filter(|s| hex(s)) {
+                    out.push(value(two) as u8);
+                    i += 3;
+                    continue;
+                }
+                if matches!(path.get(i + 1), Some(b'u' | b'U'))
+                    && let Some(four) = path.get(i + 2..i + 6).filter(|s| hex(s))
+                {
+                    out.extend(reference_utf8(value(four)));
+                    i += 6;
+                    continue;
+                }
+            }
+            out.push(path[i]);
+            i += 1;
+        }
+        reference_fold_overlong(&out)
+    }
+
+    /// `decode_fully`: rounds until one changes nothing, at most four.
+    fn reference_decode_fully(path: &[u8]) -> Vec<u8> {
+        let mut path = path.to_vec();
+        for _ in 0..4 {
+            let decoded = reference_decode_round(&path);
+            if decoded == path {
+                break;
+            }
+            path = decoded;
+        }
+        path
+    }
+
+    /// `normalize_decoded`: N∞.
+    fn reference_normalize_decoded(path: &[u8]) -> Vec<u8> {
+        reference_later_steps(&reference_decode_fully(path))
+    }
+
+    /// `normalize_windows`: Nw.
+    fn reference_normalize_windows(path: &[u8]) -> Vec<u8> {
+        let normal = reference_normalize(path);
+        let segments: Vec<Vec<u8>> = normal
+            .split(|&b| b == b'/')
+            .map(|segment| {
+                let mut segment = segment.to_vec();
+                loop {
+                    if segment.ends_with(b".") || segment.ends_with(b" ") {
+                        segment.pop();
+                    } else if segment.ends_with(b"%20") {
+                        segment.truncate(segment.len() - 3);
+                    } else {
+                        return segment;
+                    }
+                }
+            })
+            .collect();
+        reference_merge_slashes(&segments.join(&b'/'))
     }
 
     /// `match_route`.
@@ -1174,7 +1792,34 @@ mod tests {
             let matched = if action == ActionKind::Pass {
                 path.starts_with(prefix) && !reference_is_suspicious(path)
             } else {
-                reference_normalize(path).starts_with(&reference_normalize(prefix))
+                let normalized = reference_normalize(prefix);
+                let decoded = reference_normalize_decoded(prefix);
+                [
+                    reference_normalize(path),
+                    reference_normalize_decoded(path),
+                    reference_normalize_windows(path),
+                ]
+                .iter()
+                .any(|form| form.starts_with(&normalized))
+                    || reference_normalize_decoded(path).starts_with(&decoded)
+            };
+            if matched {
+                return RouteMatch::Route { index, action };
+            }
+        }
+        RouteMatch::Default
+    }
+
+    /// `match_route` with `N1` as the only normal form, to show that the variants
+    /// only add matches to `ratelimit` and `challenge` routes.
+    fn match_route_n1(path: &[u8], routes: &[Route]) -> RouteMatch {
+        for (index, route) in routes.iter().enumerate() {
+            let action = route.action.kind();
+            let matched = match action {
+                ActionKind::Pass => {
+                    path.starts_with(route.prefix.as_bytes()) && !is_suspicious_path(path)
+                }
+                _ => normalize_path(path).starts_with(route.normalized_prefix()),
             };
             if matched {
                 return RouteMatch::Route { index, action };
@@ -1279,16 +1924,61 @@ mod tests {
         )
     }
 
+    /// Paths made of the pieces that the normal forms act on: lone `%` signs and
+    /// hex digits, escapes of `%`, `.`, `/`, a space and letters, IIS escapes,
+    /// escaped and raw overlong UTF-8 bytes, `;`, `\`, dots and spaces.
+    fn path_tokens() -> impl Strategy<Value = Vec<u8>> {
+        let tokens: Vec<&'static [u8]> = vec![
+            b"/", b"/", b".", b"a", b"A", b"p", b";", b"\\", b" ", b"%", b"2", b"5", b"e", b"0",
+            b"1", b"6", b"c", b"%25", b"%2e", b"%2E", b"%2f", b"%20", b"%61", b"%41", b"%u00",
+            b"%U", b"%c0", b"%c1", b"%e0", b"%80", b"%81", b"%ae", b"%a1", b"\xc0", b"\xc1",
+            b"\xe0", b"\x80", b"\xae", b"\xa1",
+        ];
+        prop::collection::vec(prop::sample::select(tokens), 0..12).prop_map(|t| t.concat())
+    }
+
+    /// Paths from [`path_bytes`], [`path_tokens`] or any bytes.
+    fn any_path() -> impl Strategy<Value = Vec<u8>> {
+        prop_oneof![
+            path_bytes(),
+            path_tokens(),
+            prop::collection::vec(any::<u8>(), 0..64)
+        ]
+    }
+
     /// Up to five routes with short prefixes over the same kind of alphabet (not
     /// necessarily valid in a configuration) and any actions.
     fn route_table() -> impl Strategy<Value = Vec<Route>> {
-        let prefix = prop::collection::vec(prop::sample::select(b"/.%2eE;\\aA4".to_vec()), 0..6)
-            .prop_map(|tail| format!("/{}", String::from_utf8(tail).unwrap()));
+        let tokens = vec![
+            "/", "a", "A", "p", ".", ";", "\\", " ", "%", "4", "%2e", "%25", "%61", "%20", "%c1",
+        ];
+        let prefix = prop::collection::vec(prop::sample::select(tokens), 0..6)
+            .prop_map(|tail| format!("/{}", tail.concat()));
         let action = prop::sample::select(vec![RouteAction::Pass, ratelimit(), challenge()]);
         prop::collection::vec(
-            (prefix, action).prop_map(|(prefix, action)| Route { prefix, action }),
+            (prefix, action).prop_map(|(prefix, action)| Route::new(prefix, action)),
             0..5,
         )
+    }
+
+    /// Prefixes that configuration loading accepts for a `pass` route, once
+    /// [`is_suspicious_path`] is checked: visible ASCII, every `%` followed by two
+    /// hex digits.
+    fn pass_prefix() -> impl Strategy<Value = Vec<u8>> {
+        let tokens: Vec<&'static [u8]> = vec![
+            b"/", b"a", b"B", b".", b";", b"~", b"%2e", b"%2E", b"%41", b"%61", b"%20", b"%3a",
+            b"%7E", b"%2d",
+        ];
+        prop::collection::vec(prop::sample::select(tokens), 0..8)
+            .prop_map(|t| [&b"/"[..], &t.concat()].concat())
+    }
+
+    /// Whether one more decoding round of `normalize_path_decoded` would leave
+    /// `decoded`, the result of its rounds, unchanged.
+    fn is_fully_decoded(decoded: &[u8]) -> bool {
+        let mut next = Vec::new();
+        let decoded_again = decode_escapes(decoded, &mut next);
+        !decoded_again && !fold_overlong(&mut next)
     }
 
     /// Whether `normal` has the shape that `normalize_path` promises.
@@ -1351,6 +2041,8 @@ mod tests {
             let _ = is_reserved(&a);
             let _ = is_suspicious_path(&a);
             let _ = normalize_path(&a);
+            let _ = normalize_path_decoded(&a);
+            let _ = normalize_path_windows(&a);
             let _ = match_route(&a, &routes);
             let _ = is_loopback_host(Some(&a));
             let _ = wants_html(Some(&a), &lines);
@@ -1360,12 +2052,12 @@ mod tests {
         }
 
         #[test]
-        fn suspicious_path_matches_reference(path in path_bytes()) {
+        fn suspicious_path_matches_reference(path in any_path()) {
             prop_assert_eq!(is_suspicious_path(&path), reference_is_suspicious(&path));
         }
 
         #[test]
-        fn suspicious_paths_match_no_route(path in path_bytes()) {
+        fn suspicious_paths_match_no_route(path in any_path()) {
             let routes = [route("", RouteAction::Pass)];
             let m = match_route(&path, &routes);
             prop_assert_eq!(m == RouteMatch::Default, is_suspicious_path(&path));
@@ -1395,6 +2087,50 @@ mod tests {
         }
 
         #[test]
+        fn decoded_form_matches_reference(path in any_path()) {
+            let decoded = normalize_path_decoded(&path);
+            prop_assert_eq!(&*decoded, &reference_normalize_decoded(&path)[..]);
+            prop_assert!(is_normal_shape(&decoded), "{:?} -> {:?}", path, decoded);
+            // A borrowed result is the path itself.
+            if let Cow::Borrowed(decoded) = decoded {
+                prop_assert_eq!(decoded, &path[..]);
+            }
+        }
+
+        #[test]
+        fn windows_form_matches_reference(path in any_path()) {
+            let windows = normalize_path_windows(&path);
+            prop_assert_eq!(&*windows, &reference_normalize_windows(&path)[..]);
+            prop_assert!(is_normal_shape(&windows), "{:?} -> {:?}", path, windows);
+            // No segment ends in a dot or a space, and Nw only depends on N1.
+            prop_assert!(windows
+                .split(|&b| b == b'/')
+                .all(|segment| trim_dots_and_spaces(segment) == segment));
+            let normal = normalize_path(&path);
+            prop_assert_eq!(&*normalize_path_windows(&normal), &*windows);
+            if let Cow::Borrowed(windows) = windows {
+                prop_assert_eq!(windows, &path[..]);
+            }
+        }
+
+        /// The variants never panic, have the shape of `N1` results, and are
+        /// idempotent: `Nw` always, `N∞` whenever its rounds decoded everything
+        /// (a path with more than four levels of encoding may need more).
+        #[test]
+        fn variants_never_panic_and_are_idempotent(
+            path in prop_oneof![any_path(), prop::collection::vec(any::<u8>(), 0..300)],
+        ) {
+            let decoded = normalize_path_decoded(&path);
+            prop_assert!(is_normal_shape(&decoded), "{:?} -> {:?}", path, decoded);
+            if is_fully_decoded(&decode_fully(&path).unwrap_or_else(|| path.clone())) {
+                prop_assert_eq!(&*normalize_path_decoded(&decoded), &*decoded);
+            }
+            let windows = normalize_path_windows(&path);
+            prop_assert!(is_normal_shape(&windows), "{:?} -> {:?}", path, windows);
+            prop_assert_eq!(&*normalize_path_windows(&windows), &*windows);
+        }
+
+        #[test]
         fn match_route_never_panics(
             path in prop::collection::vec(any::<u8>(), 0..300),
             routes in route_table(),
@@ -1403,8 +2139,29 @@ mod tests {
         }
 
         #[test]
-        fn match_route_matches_reference(path in path_bytes(), routes in route_table()) {
+        fn match_route_matches_reference(path in any_path(), routes in route_table()) {
             prop_assert_eq!(match_route(&path, &routes), reference_match_route(&path, &routes));
+        }
+
+        /// The variants only add matches to `ratelimit` and `challenge` routes:
+        /// compared with matching on `N1` alone, a path matches the same route, or
+        /// an earlier `ratelimit` or `challenge` route; it never matches a `pass`
+        /// route that `N1` alone would not give it.
+        #[test]
+        fn variants_only_widen_protect_routes(path in any_path(), routes in route_table()) {
+            let all = match_route(&path, &routes);
+            let n1 = match_route_n1(&path, &routes);
+            let rank = |m: RouteMatch| m.index().unwrap_or(usize::MAX);
+            prop_assert!(
+                all == n1
+                    || (all.index().is_some()
+                        && all.action() != ActionKind::Pass
+                        && rank(all) < rank(n1)),
+                "{:?}: {:?} with the variants, {:?} with N1 alone",
+                path,
+                all,
+                n1
+            );
         }
 
         /// The safety argument of PROTOCOL.md §7.6: whatever the route table, a
@@ -1412,7 +2169,7 @@ mod tests {
         /// and not suspicious, and a suspicious path never matches one.
         #[test]
         fn pass_matches_are_exact_and_never_suspicious(
-            path in prop_oneof![path_bytes(), prop::collection::vec(any::<u8>(), 0..64)],
+            path in any_path(),
             routes in route_table(),
         ) {
             if let RouteMatch::Route { index, action: ActionKind::Pass } = match_route(&path, &routes) {
@@ -1446,6 +2203,29 @@ mod tests {
                 prop_assert_eq!(
                     match_route(&path, &routes),
                     RouteMatch::Route { index: 0, action: ActionKind::RateLimit }
+                );
+            }
+        }
+
+        /// What makes the configuration rule against `pass` routes under an
+        /// earlier `ratelimit` or `challenge` route sound: a path that starts with a
+        /// valid `pass` prefix and is not suspicious has an `N1` that starts with
+        /// the prefix's `N1`, so a route matching `N1(prefix)` matches it too.
+        #[test]
+        fn paths_under_a_pass_prefix_normalize_under_it(
+            prefix in pass_prefix(),
+            tail in any_path(),
+        ) {
+            // A suspicious prefix is not a valid `pass` prefix (about one in fifteen
+            // here, too many to reject with `prop_assume!` at high case counts).
+            let path = [&prefix[..], &tail].concat();
+            if !is_suspicious_path(&prefix) && !is_suspicious_path(&path) {
+                let normal = normalize_path(&path);
+                prop_assert!(
+                    normal.starts_with(&normalize_path(&prefix)),
+                    "{:?} -> {:?}",
+                    path,
+                    normal
                 );
             }
         }

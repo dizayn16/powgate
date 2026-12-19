@@ -552,24 +552,33 @@ def effective_scheme(peer_trusted, xfp_lines):
 # ---------------------------------------------------------------------------
 
 
-SUSPICIOUS_ESCAPES = (b"%2f", b"%5c", b"%00", b"%25", b"%3b", b"%c0", b"%c1", b"%u")
+HEX_DIGITS = b"0123456789abcdefABCDEF"
+# Escapes of these bytes, and of every byte above 0x7F, make a path suspicious.
+SUSPICIOUS_ESCAPED_BYTES = frozenset(b"/\\\x00%;")
 
 
 def is_suspicious_path(path):
-    if b"\\" in path:
+    # 1. A backslash, or any byte above 0x7F.
+    if b"\\" in path or any(c > 0x7F for c in path):
         return True
-    low = path.lower()
-    if any(escape in low for escape in SUSPICIOUS_ESCAPES):
-        return True
+    for i, c in enumerate(path):
+        if c != 0x25:
+            continue
+        digits = path[i + 1:i + 3]
+        # 2. A '%' that is not followed by two hex digits.
+        if len(digits) < 2 or not all(d in HEX_DIGITS for d in digits):
+            return True
+        # 3. An escape of '/', '\', NUL, '%', ';' or of a byte above 0x7F.
+        byte = int(digits, 16)
+        if byte in SUSPICIOUS_ESCAPED_BYTES or byte > 0x7F:
+            return True
+    # 4. A segment that is '.' or '..' once cut at ';' and with %2e as '.'.
     for segment in path.split(b"/"):
         segment = segment.split(b";", 1)[0]
         segment = segment.replace(b"%2e", b".").replace(b"%2E", b".")
         if segment in (b".", b".."):
             return True
     return False
-
-
-HEX_DIGITS = b"0123456789abcdefABCDEF"
 # Step 1 of normalize_path decodes escapes of these bytes, and of no others.
 DECODED_BYTES = frozenset(
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~" + b"/\\;"
@@ -626,16 +635,18 @@ def remove_dot_segments(path):
     return out
 
 
-def normalize_path(path):
-    """N(path), PROTOCOL.md section 7.6, one step at a time."""
-    # 1. Decode the selected escapes in one pass, never forming a new escape.
-    path = decode_selected(path)
+def merge_slashes(path):
+    return re.sub(rb"/+", b"/", path)
+
+
+def later_steps(path):
+    """Steps 2 to 6 of N1, shared by N-infinity."""
     # 2. Backslashes are slashes.
     path = path.replace(b"\\", b"/")
     # 3. Cut every segment at its first ';'.
     path = b"/".join(segment.split(b";", 1)[0] for segment in path.split(b"/"))
     # 4. Merge runs of '/', and start with '/'.
-    path = re.sub(rb"/+", b"/", path)
+    path = merge_slashes(path)
     if not path.startswith(b"/"):
         path = b"/" + path
     # 5. Remove dot-segments.
@@ -644,16 +655,90 @@ def normalize_path(path):
     return lower_ascii(path)
 
 
+def normalize_path(path):
+    """N1(path), PROTOCOL.md section 7.6, one step at a time."""
+    # 1. Decode the selected escapes in one pass, never forming a new escape.
+    return later_steps(decode_selected(path))
+
+
+DECODE_ROUNDS = 4
+# Overlong UTF-8 forms of the bytes 00 to 7F: C0 or C1 and a continuation byte, or
+# E0, F0 80, F8 80 80 or FC 80 80 80, then 80 or 81 and a continuation byte.
+OVERLONG_ASCII = re.compile(
+    rb"[\xc0\xc1][\x80-\xbf]|(?:\xe0|\xf0\x80|\xf8\x80\x80|\xfc\x80\x80\x80)[\x80\x81][\x80-\xbf]"
+)
+
+
+def fold_overlong(path):
+    def ascii_byte(match):
+        form = match.group()
+        return bytes([(form[-2] & 1) << 6 | (form[-1] & 0x3F)])
+    return OVERLONG_ASCII.sub(ascii_byte, path)
+
+
+def decode_round(path):
+    """One round of N-infinity's decoding: every %XX and every IIS %uXXXX in one
+    left-to-right pass, then every overlong form of an ASCII byte."""
+    out = bytearray()
+    i = 0
+    while i < len(path):
+        if path[i] == 0x25:
+            two = path[i + 1:i + 3]
+            if len(two) == 2 and all(c in HEX_DIGITS for c in two):
+                out.append(int(two, 16))
+                i += 3
+                continue
+            four = path[i + 2:i + 6]
+            if (path[i + 1:i + 2] in (b"u", b"U") and len(four) == 4
+                    and all(c in HEX_DIGITS for c in four)):
+                out += chr(int(four, 16)).encode("utf-8", "surrogatepass")
+                i += 6
+                continue
+        out.append(path[i])
+        i += 1
+    return fold_overlong(bytes(out))
+
+
+def normalize_decoded(path):
+    """N-infinity(path): decoding rounds until one changes nothing (at most
+    DECODE_ROUNDS), then steps 2 to 6 of N1."""
+    for _ in range(DECODE_ROUNDS):
+        decoded = decode_round(path)
+        if decoded == path:
+            break
+        path = decoded
+    return later_steps(path)
+
+
+def trim_dots_and_spaces(segment):
+    while True:
+        if segment.endswith(b".") or segment.endswith(b" "):
+            segment = segment[:-1]
+        elif segment.endswith(b"%20"):
+            segment = segment[:-3]
+        else:
+            return segment
+
+
+def normalize_windows(path):
+    """Nw(path): N1(path) without the trailing dots and spaces of its segments."""
+    segments = normalize_path(path).split(b"/")
+    return merge_slashes(b"/".join(trim_dots_and_spaces(s) for s in segments))
+
+
 def match_route(path, routes):
     """The first route that matches under its own rule: a `pass` route matches the
-    raw path (byte-wise prefix, path not suspicious), any other route matches
-    N(path) against N(prefix)."""
+    raw path (byte-wise prefix, path not suspicious); any other route matches when
+    N1(path), N-infinity(path) or Nw(path) starts with N1(prefix), or
+    N-infinity(path) starts with N-infinity(prefix)."""
+    forms = (normalize_path(path), normalize_decoded(path), normalize_windows(path))
     for i, (prefix, action) in enumerate(routes):
         prefix = prefix.encode("ascii")
         if action == "pass":
             matched = path.startswith(prefix) and not is_suspicious_path(path)
         else:
-            matched = normalize_path(path).startswith(normalize_path(prefix))
+            matched = (any(form.startswith(normalize_path(prefix)) for form in forms)
+                       or forms[1].startswith(normalize_decoded(prefix)))
         if matched:
             return {"index": i, "action": action}
     return "default"
@@ -1372,15 +1457,38 @@ def section_suspicious_paths():
         (b"/webhooks/%C0%AE", True),
         (b"/webhooks/%c1%9c", True),
         (b"/webhooks/%C1", True),
-        # Lookalikes that are not on the list.
-        (b"/webhooks/%c2%a0", False),
-        (b"/webhooks/%C3%A9", False),
+        # A '%' that does not start an escape, which an upstream decoding twice may
+        # complete: %%32e and %2%65 are %2e after one pass, then '.'.
+        (b"/webhooks/%%32e%%32e/admin", True),
+        (b"/webhooks/%2%65%2%65/admin", True),
+        (b"/webhooks/%%", True),
+        (b"/webhooks/100%", True),
+        (b"/webhooks/%3", True),
+        (b"/webhooks/%2", True),
+        (b"/webhooks/%c", True),
+        (b"/webhooks/%5u", True),
+        (b"/webhooks/%zz", True),
+        (b"/webhooks/%4G", True),
+        # Any escape of a byte above 0x7F: longer overlong forms, fullwidth dots
+        # (U+FF0E, '.' after Unicode normalization), and any other non-ASCII byte.
+        (b"/webhooks/%e0%80%ae%e0%80%ae/admin", True),
+        (b"/webhooks/%f0%80%80%ae/admin", True),
+        (b"/webhooks/%ef%bc%8e%ef%bc%8e/admin", True),
+        (b"/webhooks/%c2%a0", True),
+        (b"/webhooks/%C3%A9", True),
+        (b"/webhooks/%80", True),
+        (b"/webhooks/%Ff", True),
+        # Any raw byte above 0x7F.
+        (b"/webhooks/\xef\xbc\x8e\xef\xbc\x8e/admin", True),
+        (b"/webhooks/caf\xc3\xa9", True),
+        (b"/webhooks/\x80", True),
+        # Lookalikes that are not suspicious.
         (b"/webhooks/%3a", False),
-        (b"/webhooks/%3", False),
-        (b"/webhooks/%2", False),
-        (b"/webhooks/%c", False),
-        (b"/webhooks/%5u", False),
+        (b"/webhooks/%7f", False),
+        (b"/webhooks/%7E%41", False),
         (b"/webhooks/u002e", False),
+        (b"/webhooks/..%20/admin", False),
+        (b"/webhooks/x./y", False),
     ]
     out = []
     for path, expected in cases:
@@ -1463,6 +1571,85 @@ def section_normalized_paths():
     return out
 
 
+def is_normal_shape(path):
+    return (path.startswith(b"/") and b"//" not in path
+            and not set(path.split(b"/")) & {b".", b".."}
+            and b"\\" not in path and b";" not in path and lower_ascii(path) == path)
+
+
+def section_path_variants():
+    """N1, N-infinity and Nw of each path (PROTOCOL.md section 7.6)."""
+    same = None  # the expected form equals N1
+    cases = [
+        # Already normal: every form is the path itself.
+        (b"/", b"/", same, same),
+        (b"/api/v1/items", b"/api/v1/items", same, same),
+        (b"/a..b/.c/x.y", b"/a..b/.c/x.y", same, same),
+        # The spellings of the security review.
+        (b"/webhooks/%%32e%%32e/admin", b"/webhooks/%%32e%%32e/admin", b"/admin", same),
+        (b"/webhooks/%2%65%2%65/admin", b"/webhooks/%2%65%2%65/admin", b"/admin", same),
+        (b"/webhooks/%e0%80%ae%e0%80%ae/admin", b"/webhooks/%e0%80%ae%e0%80%ae/admin",
+         b"/admin", same),
+        (b"/webhooks/%ef%bc%8e%ef%bc%8e/admin", b"/webhooks/%ef%bc%8e%ef%bc%8e/admin",
+         b"/webhooks/\xef\xbc\x8e\xef\xbc\x8e/admin", same),
+        (b"/%2561pi/x", b"/%2561pi/x", b"/api/x", same),
+        (b"/%4%31pi/x", b"/%4%31pi/x", b"/api/x", same),
+        (b"/%u0061pi/x", b"/%u0061pi/x", b"/api/x", same),
+        (b"/%c1%a1pi/x", b"/%c1%a1pi/x", b"/api/x", same),
+        (b"/api./x", b"/api./x", same, b"/api/x"),
+        (b"/api%20/x", b"/api%20/x", b"/api /x", b"/api/x"),
+        # N-infinity: every %XX, %25 included, in rounds until nothing changes ...
+        (b"/a%20b%3A%3f%23", b"/a%20b%3a%3f%23", b"/a b:?#", same),
+        (b"/a%2Fb%5cc%3Bd/e", b"/a/b/c/e", same, same),
+        (b"/a%253Ab/x", b"/a%253ab/x", b"/a:b/x", same),
+        (b"/%%34%31pi", b"/%%341pi", b"/api", same),
+        (b"/x/%252e%252e/api", b"/x/%252e%252e/api", b"/api", same),
+        # ... at most four of them.
+        (b"/%25252561", b"/%25252561", b"/a", same),
+        (b"/%2525252561", b"/%2525252561", b"/%61", same),
+        # IIS escapes, as UTF-8; a surrogate on its own.
+        (b"/%U0041PI/%u002E%u002e/x", b"/%u0041pi/%u002e%u002e/x", b"/x", same),
+        (b"/%u00e9/%uFF0E/%ud800", b"/%u00e9/%uff0e/%ud800",
+         b"/\xc3\xa9/\xef\xbc\x8e/\xed\xa0\x80", same),
+        (b"/%u0025%u0034%u0031", b"/%u0025%u0034%u0031", b"/a", same),
+        (b"/%u006/%u/%u00g1", b"/%u006/%u/%u00g1", same, same),
+        # Overlong UTF-8 forms of ASCII bytes, of every length, escaped or raw.
+        (b"/%C0%AE%c0%ae/x", b"/%c0%ae%c0%ae/x", b"/x", same),
+        (b"/%e0%81%a1pi", b"/%e0%81%a1pi", b"/api", same),
+        (b"/%f0%80%81%a1pi", b"/%f0%80%81%a1pi", b"/api", same),
+        (b"/%f8%80%80%81%a1pi", b"/%f8%80%80%81%a1pi", b"/api", same),
+        (b"/%fc%80%80%80%81%a1pi", b"/%fc%80%80%80%81%a1pi", b"/api", same),
+        (b"/\xc1\xa1pi/\xe0\x80\xaf", b"/\xc1\xa1pi/\xe0\x80\xaf", b"/api/", same),
+        (b"/%c0%a561pi", b"/%c0%a561pi", b"/api", same),
+        (b"/%c2%a1%e0%82%80%f0%81%81%a1", b"/%c2%a1%e0%82%80%f0%81%81%a1",
+         b"/\xc2\xa1\xe0\x82\x80\xf0\x81\x81\xa1", same),
+        # Nw: trailing dots, spaces and %20 go from every segment, after the
+        # dot-segments are resolved.
+        (b"/API.%20./x", b"/api.%20./x", b"/api. ./x", b"/api/x"),
+        (b"/api%2e/x", b"/api./x", same, b"/api/x"),
+        (b"/a/.../b", b"/a/.../b", same, b"/a/b"),
+        (b"/a/...", b"/a/...", same, b"/a/"),
+        (b"/...", b"/...", same, b"/"),
+        (b"/x/..%20/api", b"/x/..%20/api", b"/x/.. /api", b"/x/api"),
+        (b"/a%%20", b"/a%%20", b"/a% ", b"/a%"),
+        (b"/a.b/.c/%20d", b"/a.b/.c/%20d", b"/a.b/.c/ d", same),
+    ]
+    out = []
+    for path, n1, ninf, nw in cases:
+        ninf = n1 if ninf is same else ninf
+        nw = n1 if nw is same else nw
+        got = (normalize_path(path), normalize_decoded(path), normalize_windows(path))
+        assert got == (n1, ninf, nw), (path, got)
+        for form in got:
+            assert is_normal_shape(form), (path, form)
+        # Nw is idempotent; so is N-infinity unless its rounds ran out.
+        assert normalize_windows(nw) == nw, path
+        assert normalize_decoded(ninf) == ninf or path == b"/%2525252561", path
+        out.append({"path": text_or_hex(path), "n1": text_or_hex(n1), "ninf": text_or_hex(ninf),
+                    "nw": text_or_hex(nw)})
+    return out
+
+
 def section_route_matches():
     """Several route tables: `pass`, `ratelimit` and `challenge` routes in
     different orders, each with the paths it is checked against."""
@@ -1502,11 +1689,18 @@ def section_route_matches():
                 (b"/SEARCH", hit(2, "challenge")),
                 (b"/Sea%52ch", hit(2, "challenge")),
                 (b"/static/../search", hit(2, "challenge")),
-                # A '%' that one decode leaves alone never forms a dot-segment ...
+                # A '%' that one decode leaves alone forms no dot-segment in N1 ...
                 (b"/api/%%32e%%32e/admin", hit(0, "ratelimit")),
-                # ... and spellings that only a second decode resolves fall through.
-                (b"/%4%31pi/x", "default"),
-                (b"/%2561pi/x", "default"),
+                # ... and the spellings that only a second decode, an IIS or lenient
+                # UTF-8 decoder (N-infinity) or Windows (Nw) resolve match too.
+                (b"/%4%31pi/x", hit(0, "ratelimit")),
+                (b"/%2561pi/x", hit(0, "ratelimit")),
+                (b"/%u0061pi/x", hit(0, "ratelimit")),
+                (b"/%c1%a1pi/x", hit(0, "ratelimit")),
+                (b"/api./x", hit(0, "ratelimit")),
+                (b"/api%20/x", hit(0, "ratelimit")),
+                (b"/webhooks/%%32e%%32e/api/x", hit(0, "ratelimit")),
+                (b"/static/%c0%ae%c0%ae/search", hit(2, "challenge")),
                 # Another spelling never reaches a pass route.
                 (b"/WEBHOOKS/github", "default"),
                 (b"/Static/app.js", "default"),
@@ -1514,6 +1708,11 @@ def section_route_matches():
                 (b"/webhooks/..%3b/admin", "default"),
                 (b"/webhooks/%u002e%u002e/admin", "default"),
                 (b"/webhooks/%c0%ae%c0%ae/admin", "default"),
+                (b"/webhooks/%%32e%%32e/admin", "default"),
+                (b"/webhooks/%2%65%2%65/admin", "default"),
+                (b"/webhooks/%e0%80%ae%e0%80%ae/admin", "default"),
+                (b"/webhooks/%ef%bc%8e%ef%bc%8e/admin", "default"),
+                (b"/webhooks/\xef\xbc\x8e\xef\xbc\x8e/admin", "default"),
             ],
         ),
         (
@@ -1537,6 +1736,8 @@ def section_route_matches():
                 (b"/assets/%2e%2e/search", hit(1, "challenge")),
                 (b"/assets/%2e%2e/admin", "default"),
                 (b"/ASSETS/app.js", "default"),
+                (b"/api/public/%%32e%%32e/private", hit(2, "ratelimit")),
+                (b"/assets/%u002e%u002e/%73earch", hit(1, "challenge")),
             ],
         ),
         (
@@ -1555,6 +1756,66 @@ def section_route_matches():
                 (b"/login/../webhooks/github", hit(2, "challenge")),
                 (b"/", hit(2, "challenge")),
                 (b"", hit(2, "challenge")),
+                (b"/webhooks/%e0%80%ae%e0%80%ae/login", hit(1, "ratelimit")),
+                (b"/webhooks/%%32e%%32e/admin", hit(2, "challenge")),
+            ],
+        ),
+        (
+            # A catch-all pass route: what reaches no protecting route is forwarded
+            # unless it is suspicious.
+            [("/api/", "ratelimit"), ("/search", "challenge"), ("/", "pass")],
+            [
+                (b"/api/x", hit(0, "ratelimit")),
+                (b"/API/x", hit(0, "ratelimit")),
+                (b"/%2561pi/x", hit(0, "ratelimit")),
+                (b"/%4%31pi/x", hit(0, "ratelimit")),
+                (b"/%u0061pi/x", hit(0, "ratelimit")),
+                (b"/%c1%a1pi/x", hit(0, "ratelimit")),
+                (b"/api./x", hit(0, "ratelimit")),
+                (b"/api%20/x", hit(0, "ratelimit")),
+                (b"/x/%252e%252e/api/y", hit(0, "ratelimit")),
+                (b"/x/%%32e%%32e/search", hit(1, "challenge")),
+                (b"/%73earch.", hit(1, "challenge")),
+                (b"/x", hit(2, "pass")),
+                (b"/x.", hit(2, "pass")),
+                (b"/webhooks/github", hit(2, "pass")),
+                (b"/webhooks/../admin", "default"),
+                (b"/webhooks/%2e%2e/admin", "default"),
+                (b"/webhooks/%%32e%%32e/admin", "default"),
+                (b"/webhooks/%2%65%2%65/admin", "default"),
+                (b"/webhooks/%e0%80%ae%e0%80%ae/admin", "default"),
+                (b"/webhooks/%ef%bc%8e%ef%bc%8e/admin", "default"),
+                (b"/webhooks/\xef\xbc\x8e\xef\xbc\x8e/admin", "default"),
+                (b"/caf%C3%A9", "default"),
+            ],
+        ),
+        (
+            # Prefixes with escapes that N1 keeps also match, through
+            # N-infinity(prefix), the spellings that decode to the same bytes.
+            [("/%C3%BCr%C3%BCn/", "ratelimit"), ("/a%3Ab/", "challenge"), ("/", "pass")],
+            [
+                (b"/%c3%bcr%c3%bcn/x", hit(0, "ratelimit")),
+                (b"/\xc3\xbcr\xc3\xbcn/x", hit(0, "ratelimit")),
+                (b"/%25C3%25BCr%25C3%25BCn/x", hit(0, "ratelimit")),
+                (b"/%u00fcr%u00FCn/x", hit(0, "ratelimit")),
+                (b"/%C3%9Cr%C3%BCn/x", "default"),
+                (b"/a:b/x", hit(1, "challenge")),
+                (b"/A%3ab/x", hit(1, "challenge")),
+                (b"/a%253Ab/x", hit(1, "challenge")),
+                (b"/a/b", hit(2, "pass")),
+            ],
+        ),
+        (
+            # The first route that matches under any normal form wins.
+            [("/v1.", "challenge"), ("/v1/", "ratelimit")],
+            [
+                (b"/v1./x", hit(0, "challenge")),
+                (b"/v1%2e/x", hit(0, "challenge")),
+                (b"/v1.0/x", hit(0, "challenge")),
+                (b"/v1/x", hit(1, "ratelimit")),
+                (b"/V1/x", hit(1, "ratelimit")),
+                (b"/v1%20/x", hit(1, "ratelimit")),
+                (b"/v2/x", "default"),
             ],
         ),
     ]
@@ -1754,6 +2015,7 @@ def build():
         "effective_host_cases": section_effective_host(),
         "effective_scheme_cases": section_effective_scheme(),
         "normalized_path_cases": section_normalized_paths(),
+        "path_variant_cases": section_path_variants(),
         "suspicious_path_cases": section_suspicious_paths(),
         "route_match_cases": section_route_matches(),
         "navigation_cases": section_navigation(),

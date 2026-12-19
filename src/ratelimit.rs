@@ -623,10 +623,7 @@ mod tests {
     }
 
     fn route(prefix: &str, action: RouteAction) -> Route {
-        Route {
-            prefix: prefix.to_owned(),
-            action,
-        }
+        Route::new(prefix, action)
     }
 
     fn ratelimit(per_ip_rps: u32, burst: u32) -> RouteAction {

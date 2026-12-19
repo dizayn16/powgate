@@ -613,7 +613,8 @@ For every request on a non-reserved path the server evaluates these rules in ord
 the first matching row decides. `L` and `B` are the effective level and required
 difficulty for the request (`Requirement` in the `adaptive` module): in mode `off`
 `L = 0`; in mode `always` `L ≥ 1`; otherwise the adaptive engines decide.
-"Challenge route" includes unmatched requests and suspicious paths (§7.6).
+"Challenge route" includes unmatched requests (§7.6). A suspicious path is only
+excluded from `pass` routes; it gets whichever other route matches it, or none.
 
 | # | Allowlisted | Route action | `L`  | Token (§6.4)                                  | Navigation (§7.5) | Decision         | Response                                  |
 |---|-------------|--------------|------|-----------------------------------------------|-------------------|------------------|-------------------------------------------|
@@ -665,12 +666,16 @@ bytes. Route matching only reads it; the request target is forwarded unchanged
 Upstreams disagree about which spellings name the same path: WSGI and ASGI servers
 percent-decode it, Express and ASP.NET compare it case-insensitively, Rails merges
 `//`, Tomcat drops `;` path parameters, and servers such as nginx resolve
-dot-segments. So `/%61pi/x`, `/API/x`, `//api/x`, `/api;v=1/x` and `/x/../api/x`
-may all reach the application's `/api/x`. The two kinds of route therefore match
-differently:
+dot-segments. Some applications decode a path that their server has decoded
+already, IIS reads `%u0061` as `a`, lenient UTF-8 decoders read overlong forms such
+as `%c1%a1` as `a`, and Windows ignores trailing dots and spaces in names. So
+`/%61pi/x`, `/API/x`, `//api/x`, `/api;v=1/x`, `/x/../api/x`, `/%2561pi/x`,
+`/%u0061pi/x`, `/%c1%a1pi/x` and `/api./x` may all reach the application's
+`/api/x`. The two kinds of route therefore match differently:
 
 * `ratelimit` and `challenge` routes add protection. They match every spelling
-  whose normal form `N` (below) lies under the normal form of their prefix.
+  whose normal forms `N1`, `N∞` or `Nw` (below) lie under the normal forms of their
+  prefix.
 * `pass` routes remove protection. They match only the exact raw spelling of their
   prefix, and only when the path is not suspicious (below), that is, has none of
   the forms that upstreams commonly resolve to somewhere else.
@@ -684,73 +689,129 @@ under its own rule decides:
 
 * `pass`: the `prefix` is a byte-wise prefix of the raw path (case-sensitive), and
   the path is not suspicious;
-* `ratelimit` and `challenge`: `N(prefix)` is a byte-wise prefix of `N(path)`.
+* `ratelimit` and `challenge`: `N1(prefix)` is a byte-wise prefix of `N1(path)`,
+  `N∞(path)` or `Nw(path)`, or `N∞(prefix)` is a byte-wise prefix of `N∞(path)`.
 
-If no route matches, the request gets the `challenge` action without a route engine
-or route limiter (§7.4). `N(path)` is only needed when a `ratelimit` or `challenge`
-route is tried, and at most once per request.
+The comparison of `N∞(path)` with `N∞(prefix)` lets a prefix that has to be written
+with escapes that `N1` keeps match the spellings that decode to the same bytes: the
+prefix `/%C3%BCr%C3%BCn/` (`/ürün/`) matches `/ürün/x` in raw UTF-8 and
+`/%25C3%25BCr%25C3%25BCn/x`, and `/a%3Ab/` matches `/a:b/x`. The normal forms of
+each prefix are computed when the configuration is loaded. If no route matches, the
+request gets the `challenge` action without a route engine or route limiter (§7.4).
+The normal forms of the path are only needed when a `ratelimit` or `challenge` route
+is tried, and each is computed at most once per request.
 
-**Normal form.** `N(p)` is the result of these steps, in order:
+**Normal form `N1`.** `N1(p)`, also written `N(p)`, is the result of these steps, in
+order:
 
 1. In one left-to-right pass, percent-decode every escape `%XX` (two hex digits,
    either case) whose byte is unreserved (`A`–`Z`, `a`–`z`, `0`–`9`, `-`, `.`, `_`,
    `~`), `/` (`%2F`), `\` (`%5C`) or `;` (`%3B`). Every other escape, `%25`
    included, and every `%` that is not followed by two hex digits stay as they are.
-   One exception keeps `N` idempotent: an escape whose byte is a hex digit (`0`–`9`,
-   `A`–`F`, `a`–`f`) also stays encoded when the output of this step so far ends
-   with `%`, or with `%` and one hex digit, because decoding it would form an escape
-   that is not in the path. So `%%34%31` becomes `%%341`: its `%34` stays encoded
-   instead of forming `%41`. As `%25` is never decoded, double encoding (`%2541`)
-   stays too.
+   One exception keeps `N1` idempotent: an escape whose byte is a hex digit
+   (`0`–`9`, `A`–`F`, `a`–`f`) also stays encoded when the output of this step so
+   far ends with `%`, or with `%` and one hex digit, because decoding it would form
+   an escape that is not in the path. So `%%34%31` becomes `%%341`: its `%34` stays
+   encoded instead of forming `%41`. As `%25` is never decoded, double encoding
+   (`%2541`) stays too.
 2. Replace every `\` with `/`.
 3. Cut every segment (the pieces between `/` characters) at its first `;`, which
    drops path parameters: `/a;v=1/b` becomes `/a/b`.
 4. Merge every run of `/` into one `/`, and prepend `/` if the path does not start
-   with `/`. `N` of the empty path is `/`.
+   with `/`. `N1` of the empty path is `/`.
 5. Remove dot-segments as in RFC 3986 §5.2.4: `/a/b/../c` becomes `/a/c`, `/..`
    becomes `/`, `/a/.` becomes `/a/`.
 6. Lowercase the ASCII letters `A`–`Z`; every other byte stays.
 
-`N(p)` starts with `/` and contains no `//`, no `.` or `..` segment, no `;`, no `\`
-and no ASCII uppercase letter; `N(N(p)) = N(p)`. If a prefix contains no `%` and
-is its own normal form, a path that starts with it and is not suspicious also
-normalizes to a path under it: a `ratelimit` or `challenge` route then matches
-every path that the strict rule would match, and other spellings besides. With the
-prefix `/api/`, the paths `/%61pi/x`, `//api/x`, `/API/x`, `/x/../api/y`,
-`/api;v=1/x` and `/api%2Fx` match, while `/api/../x` (`N` is `/x`) does not.
+With the prefix `/api/`, the paths `/%61pi/x`, `//api/x`, `/API/x`, `/x/../api/y`,
+`/api;v=1/x` and `/api%2Fx` match through `N1`, while `/api/../x` (`N1` is `/x`)
+does not. If a prefix contains no `%` and is its own `N1`, a path that starts with
+it and is not suspicious also has an `N1` under it: a `ratelimit` or `challenge`
+route then matches every path that the strict rule would match, and other
+spellings besides.
+
+**Normal form `N∞`.** `N∞(p)` decodes like the most lenient upstream:
+
+1. Decode in rounds until a round changes nothing, at most 4 rounds. A round is
+   one left-to-right pass that replaces every escape `%XX` (two hex digits, either
+   case; `%25` included) with its byte and every IIS escape `%uXXXX` (`u` in either
+   case, four hex digits) with the UTF-8 encoding of U+XXXX (a surrogate on its
+   own, in three bytes), followed by one left-to-right pass that replaces every
+   overlong UTF-8 form of an ASCII byte with that byte. Such a form is `C0` or `C1`
+   followed by a continuation byte (`80`–`BF`), or `E0`, `F0 80`, `F8 80 80` or
+   `FC 80 80 80` followed by `80` or `81` and a continuation byte `c`; its byte is
+   `((x & 1) << 6) | (c & 3F)`, where `x` is the byte before `c`. Bytes that a round
+   produces are only decoded by the next round.
+2. Steps 2 to 6 of `N1`.
+
+So `/%2561pi/x`, `/%4%31pi/x`, `/%u0061pi/x` and `/%c1%a1pi/x` all have the `N∞`
+`/api/x`, and `/webhooks/%%32e%%32e/admin` and `/webhooks/%e0%80%ae%e0%80%ae/admin`
+have `/admin`. Four rounds resolve four levels of encoding (`%25252561` becomes `a`),
+not five (`%2525252561` becomes `%61`).
+
+**Normal form `Nw`.** `Nw(p)` is `N1(p)` with the trailing run of `.`, space and
+`%20` removed from every segment, and then every run of `/` merged into one `/`. So
+`/api./x`, `/api%20/x` and `/API.%20./x` have the `Nw` `/api/x`. The dot-segments
+are gone before the trimming, as in Windows path normalization, which evaluates `.`
+and `..` segments before it trims trailing periods and spaces (Microsoft, "File
+path formats on Windows systems"): a segment such as `..%20` or `...` is trimmed to
+an empty segment, never resolved as `..`.
+
+All three forms start with `/` and contain no `//`, no `.` or `..` segment, no `;`,
+no `\` and no ASCII uppercase letter. `N1(N1(p)) = N1(p)` and `Nw(Nw(p)) = Nw(p)`;
+`N∞(N∞(p)) = N∞(p)` unless four rounds did not decode everything in `p`.
 
 **Suspicious paths.** A path is *suspicious* iff
 
-1. it contains a backslash (`\`), or
-2. it contains one of the escapes `%2f`, `%5c`, `%00`, `%25`, `%3b`, `%c0`, `%c1` or
-   `%u`, in any letter case, or
-3. one of its segments (the pieces between `/` characters), after cutting it at its
+1. it contains a backslash (`\`) or a byte above `7F`, or
+2. it contains a `%` that is not followed by two hex digits, or
+3. it contains an escape `%XX` (two hex digits, any letter case) of `/`, `\`, NUL,
+   `%` or `;` (`%2f`, `%5c`, `%00`, `%25`, `%3b`), or of a byte above `7F` (`%80`
+   to `%ff`), or
+4. one of its segments (the pieces between `/` characters), after cutting it at its
    first `;` and replacing every `%2e` / `%2E` with `.`, equals `.` or `..`.
 
-Rule 2 lists encoded separators (`%2f`, `%5c`), NUL (`%00`), double encoding
-(`%25`), the encoded path-parameter delimiter (`..%3b` is `..` to a server that
-decodes before it drops path parameters), overlong UTF-8 lead bytes (`%c0%ae` is
-`.` to a lenient decoder) and IIS `%u` escapes. Thus `/webhooks/../admin`,
-`/webhooks/%2e%2e/admin` or `/webhooks/%252e%252e/admin` never match the `pass`
-prefix `/webhooks/`.
+Rule 3 lists encoded separators (`%2f`, `%5c`), NUL (`%00`), double encoding
+(`%25`) and the encoded path-parameter delimiter (`..%3b` is `..` to a server that
+decodes before it drops path parameters). Rule 2 covers a `%` that a second
+decoding pass may complete (`%%32e` and `%2%65` are `%2e` after one pass, then `.`)
+and IIS escapes (`%u002e`). Rules 1 and 3 keep out every non-ASCII byte, escaped or
+raw: overlong UTF-8 (`%c0%ae`, `%e0%80%ae`) is `.` to a lenient decoder, and a
+fullwidth dot (`%ef%bc%8e`, or its raw bytes) is `.` after Unicode normalization.
+After one decoding pass, a path that matches a `pass` route is therefore pure ASCII
+without `%`, so no further decoding, lenient UTF-8 decoder or Unicode normalization
+can give it a new dot-segment or separator. Thus `/webhooks/../admin`,
+`/webhooks/%2e%2e/admin`, `/webhooks/%252e%252e/admin`, `/webhooks/%%32e%%32e/admin`
+or `/webhooks/%ef%bc%8e%ef%bc%8e/admin` never match the `pass` prefix `/webhooks/`.
+The price is that a path with non-ASCII characters (`/caf%C3%A9`) never matches a
+`pass` route either.
 
-**Limits.** `N` decodes once, and only the bytes of step 1: it resolves neither
-double encoding (`%2561`, `%%36%31`) nor `%u` escapes or overlong UTF-8, keeps
-other escapes (the prefix `/a:b/` does not match `/a%3Ab/x`), and does not fold
-non-ASCII case or strip the trailing dots and spaces that Windows ignores in file
-names. A `ratelimit` or `challenge` path spelled in such a way matches a later
-route or none, although an upstream that resolves the spelling serves the
-protected path. Conversely, a path is matched by where it normalizes to:
-`/api/../search` matches `/search`, not `/api/`, even for an upstream that does not
-resolve dot-segments.
+**Limits.** These spellings can still reach a weaker route than the upstream would
+give them:
 
-The suspicious rule is a fixed list as well. A `%` that is not followed by two hex
-digits (`/webhooks/%%32e%%32e/admin` is `/webhooks/../admin` to an upstream that
-decodes twice), a three-byte overlong form (`%e0%80%ae`) or a fullwidth dot
-(`%ef%bc%8e`, `.` after Unicode normalization) is not on it, so such a path still
-matches the `pass` prefix `/webhooks/`.
+* Unicode case folding and normalization. The normal forms only lowercase ASCII
+  letters and only decode, so a `ratelimit` or `challenge` route does not match a
+  spelling that needs Unicode rules to reach its prefix: `/adm%C4%B1n` for `/admin`
+  (dotless `ı`, which .NET's case-insensitive comparison equates with `i`),
+  `/%C5%BFearch` for `/search` (`ſ`, equated with `s`), or fullwidth letters such as
+  `/%EF%BD%81pi/x` for `/api/` (NFKC). Such a path does not match a `pass` route
+  either.
+* Combinations of the forms. A spelling that needs two of them, such as
+  `/api%252e/x` (decoded twice, then a trailing dot) or `/api%c0%ae/x` (an overlong
+  dot, then trimmed), matches neither through `N∞` nor through `Nw`. `Nw(path)` is
+  only compared with `N1(prefix)`, so the prefix `/a./b/` does not match `/a/b/x`.
+* More than four levels of encoding.
+* The first route wins. A route matches under any of the forms, and routes are tried
+  in configuration order, so when several `ratelimit` or `challenge` routes match a
+  path under different forms, the first one decides, even if the upstream
+  implements the form under which a later one matches: `/api/%252e%252e/search`
+  matches `/api/` through `N1`, although an upstream that decodes twice serves
+  `/search`. Likewise a path is matched by where it normalizes to:
+  `/api/../search` matches `/search`, not `/api/`, even for an upstream that does
+  not resolve dot-segments.
 
-Vectors: `normalized_path_cases`, `suspicious_path_cases`, `route_match_cases`.
+Vectors: `normalized_path_cases`, `path_variant_cases`, `suspicious_path_cases`,
+`route_match_cases`.
 
 ### 7.7 `429` responses
 
@@ -873,9 +934,15 @@ Other paths: `404`; other methods on these paths: `405` with `Allow`.
 * **No exemption by headers.** Allowlisting is by client network only and exempts
   from the challenge, not from `ratelimit` routes (§7.4); the client IP comes only
   from the peer and trusted proxies (§3.1).
-* **Paths.** The suspicious-path rule (§7.6) prevents `pass` and `ratelimit` routes
-  from being used to reach other paths through dot-segments, encoded slashes or
-  backslashes.
+* **Paths.** `pass` routes match only the exact spelling of their prefix, and the
+  suspicious-path rule (§7.6) keeps them from being used to reach other paths
+  through dot-segments, encoded slashes, backslashes, double encoding, IIS `%u`
+  escapes, overlong UTF-8 or other non-ASCII bytes. `ratelimit` and `challenge`
+  routes match every spelling whose normal form `N1`, `N∞` or `Nw` lies under their
+  prefix, so other spellings fall onto them rather than off them. What stays out of
+  reach (Unicode case folding and normalization, spellings that need two of the
+  forms, and the first-match order between protecting routes) is listed under
+  Limits in §7.6.
 * **Cookie.** `HttpOnly`, `SameSite=Lax`, host-only, `Secure` over HTTPS. The
   token cookie is never forwarded upstream.
 
@@ -911,7 +978,8 @@ are in `parameters`.
 | `strip_cookie_cases`        | §7.8 cookie removal before forwarding                             |
 | `client_ip_cases`           | §3.1                                                              |
 | `effective_host_cases`, `effective_scheme_cases` | §3.2                                         |
-| `normalized_path_cases`     | §7.6 normal form `N(path)`                                        |
+| `normalized_path_cases`     | §7.6 normal form `N1(path)`, step by step                         |
+| `path_variant_cases`        | §7.6 normal forms `N1`, `N∞` and `Nw` of each path (`n1`, `ninf`, `nw`) |
 | `suspicious_path_cases`     | §7.6 suspicious paths                                             |
 | `route_match_cases`         | §7.6 route matching, in several route tables                      |
 | `navigation_cases`          | §7.5 navigation (`expected`) and navigation-like (`wants_html`)   |

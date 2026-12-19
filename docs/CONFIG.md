@@ -127,10 +127,11 @@ levels:
 
 Behaviour (full definition in `src/adaptive.rs`):
 
-* Only **challenge-action traffic** counts: requests that match no route, requests
-  with a suspicious path, and requests on `challenge` routes. Requests on `pass` and
-  `ratelimit` routes, and their upstream responses, are not counted at all, so bulk
-  webhook or API traffic never triggers page challenges.
+* Only **challenge-action traffic** counts: requests that match no route
+  (including suspicious paths under a `pass` prefix that no other route matches)
+  and requests on `challenge` routes. Requests on `pass` and `ratelimit` routes,
+  and their upstream responses, are not counted at all, so bulk webhook or API
+  traffic never triggers page challenges.
 * A level is **triggered** when any of its thresholds is reached. The engine jumps
   straight to the highest triggered level at the next one-second tick.
 * A level is **calm** when both hold:
@@ -173,14 +174,19 @@ Each entry:
 
 | Key          | Type    | Default | Validation | Meaning |
 |--------------|---------|---------|------------|---------|
-| `prefix`     | string  | **required** | starts with `/`; 1–1024 bytes of visible ASCII (`0x21`–`0x7E`) except `?` and `#`; must not be `/.powgate` or start with `/.powgate/`; must not start with the prefix of an earlier route (such a route could never match) | Byte-wise, case-sensitive prefix of the request path. Use a trailing slash to match a directory: `/api` also matches `/apiary`. |
+| `prefix`     | string  | **required** | starts with `/`; 1–1024 bytes of visible ASCII (`0x21`–`0x7E`) except `?` and `#`; every `%` followed by two hex digits (write a literal `%` as `%25`); must not be `/.powgate` or start with `/.powgate/`; with `pass`, must not be a suspicious path (see below); plus the route-order rules under [Cross-key rules](#cross-key-rules) | `pass`: byte-wise, case-sensitive prefix of the raw request path, which must not be suspicious. `ratelimit` and `challenge`: every spelling of a path under the prefix matches, as decoded, case-folded and resolved by the usual upstreams (PROTOCOL.md §7.6): with `/api/`, `/API/x`, `/%61pi/x`, `//api/x`, `/x/../api/x`, `/%2561pi/x` and `/api./x` match too. Use a trailing slash to match a directory: `/api` also matches `/apiary`. |
 | `action`     | `pass` \| `ratelimit` \| `challenge` | **required** | | `pass`: forward without checks. `ratelimit`: forward while the client's IP block stays within `per_ip_rps`/`burst`, else `429`. `challenge`: protect with the proof-of-work gate. |
 | `per_ip_rps` | integer | required for `ratelimit` | 1–1 000 000; only allowed with `ratelimit` | Sustained requests per second per IP block. |
 | `burst`      | integer | `2 × per_ip_rps` | 1–1 000 000; only allowed with `ratelimit` | Burst per IP block. |
 | `adaptive`   | mapping | absent | only allowed with `challenge` | The route's own adaptive engine (below). |
 
-Requests that match no route, and requests with a suspicious path (dot-segments,
-encoded slashes or backslashes; PROTOCOL.md §7.6), get the `challenge` action.
+Requests that match no route get the `challenge` action. A path is *suspicious* when
+an upstream may resolve it to somewhere other than it seems (dot-segments, a
+backslash, encoded slashes, double encoding, a `%` without two hex digits after it,
+or any non-ASCII byte, escaped or raw; PROTOCOL.md §7.6). A suspicious path never
+matches a `pass` route, so it gets the first `ratelimit` or `challenge` route that
+matches it, or the `challenge` action. Paths with non-ASCII characters therefore
+never match a `pass` route.
 
 A route `adaptive` block accepts `levels` (required, same rules as above, `bits` at
 most the global `max_bits`) and optionally `window`, `cooldown` and `hysteresis`,
@@ -229,7 +235,19 @@ solve one new challenge.
 * `adaptive.levels[*].bits` and every route's `adaptive.levels[*].bits` ≤
   `adaptive.max_bits`.
 * `admin_listen` ≠ `listen` (unless both use port 0).
-* Route prefixes: no route may start with the prefix of an earlier route.
+* Route prefixes: no route may start with the prefix of an earlier route, which is
+  tried first; list the more specific route first.
+* Route prefixes: no route may lie under an earlier `ratelimit` or `challenge`
+  route once both prefixes are normalized (their normal forms `N1`, PROTOCOL.md
+  §7.6 — the earlier route is tried first and takes every spelling of the paths
+  under it, so the later route could never match them): `/API/v1` after `/api/` is
+  rejected, `/api/v1` before `/api/` is fine. A `pass` route may not lie under such
+  a route once both prefixes are fully decoded (their `N∞`) either: the `pass`
+  prefix `/a:b/` after the `challenge` prefix `/a%3Ab/` is rejected.
+* A `pass` route's prefix must not be a suspicious path (PROTOCOL.md §7.6), such as
+  `/a/../b`, `/a%2fb`, `/a%25` or `/caf%C3%A9`: a `pass` prefix must be the exact,
+  plain spelling of the paths it forwards. `ratelimit` and `challenge` prefixes may
+  be suspicious.
 * `per_ip_rps` / `burst` only with `ratelimit`; `adaptive` only with `challenge`.
 * `limits.per_block_burst` is absent or `null` when `limits.per_block_rps` is
   `null`, and is not `null` when `limits.per_block_rps` is a number.

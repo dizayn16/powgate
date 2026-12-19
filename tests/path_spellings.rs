@@ -35,6 +35,17 @@ const API_SPELLINGS: &[&str] = &[
     "/api\\x",
     "/%2e/api/x",
     "/webhooks/../api/x",
+    // Resolved by an upstream that decodes twice, IIS `%u` escapes or a lenient
+    // UTF-8 decoder (N∞) ...
+    "/%2561pi/x",
+    "/%4%31pi/x",
+    "/%u0061pi/x",
+    "/%c1%a1pi/x",
+    "/%e0%81%a1pi/x",
+    "/x/%%32e%%32e/api/y",
+    // ... or by Windows and IIS, which ignore trailing dots and spaces (Nw).
+    "/api./x",
+    "/api%20/x",
 ];
 
 /// Spellings of `/search` that do not start with the bytes `/search`.
@@ -48,6 +59,10 @@ const SEARCH_SPELLINGS: &[&str] = &[
     "/%2e%2e/search",
     "/\\search",
     "/static/%2e%2e/search",
+    "/sea%2572ch",
+    "/%u0073earch",
+    "/%c1%b3earch",
+    "/x/%252e%252e/search",
 ];
 
 /// Spellings that an upstream may resolve to a path outside `/webhooks/`, or that
@@ -65,6 +80,13 @@ const NOT_WEBHOOKS: &[&str] = &[
     "/webhooks\\..\\admin",
     "/WEBHOOKS/github",
     "/%77ebhooks/github",
+    // `/webhooks/../admin` to an upstream that decodes twice, to a lenient UTF-8
+    // decoder, or after Unicode normalization (fullwidth dots, escaped and raw).
+    "/webhooks/%%32e%%32e/admin",
+    "/webhooks/%2%65%2%65/admin",
+    "/webhooks/%e0%80%ae%e0%80%ae/admin",
+    "/webhooks/%ef%bc%8e%ef%bc%8e/admin",
+    "/webhooks/\u{ff0e}\u{ff0e}/admin",
 ];
 
 /// `routes:` with a `pass`, a `ratelimit` (burst 2) and a `challenge` route; the
@@ -303,13 +325,54 @@ async fn other_spellings_never_reach_a_pass_route() {
     }
     assert_eq!(gate.upstream.hits(), 1);
     // A spelling that leaves `/webhooks/` for `/api/` gets the `/api/` limit.
-    let target = "/webhooks/%2e%2e/api/x";
-    for _ in 0..2 {
+    for (i, target) in ["/webhooks/%2e%2e/api/x", "/webhooks/%%32e%%32e/api/x"]
+        .into_iter()
+        .enumerate()
+    {
+        let client = self::client(i + 2);
+        for _ in 0..2 {
+            gate.get(target, &client, false)
+                .await
+                .assert_forwarded(target);
+        }
         gate.get(target, &client, false)
             .await
-            .assert_forwarded(target);
+            .assert_refused("rate_limited", target);
     }
-    gate.get(target, &client, false)
-        .await
-        .assert_refused("rate_limited", target);
+}
+
+#[tokio::test]
+async fn spellings_of_an_escaped_prefix_are_rate_limited() {
+    // `/ürün/` must be written with escapes in a prefix; its raw UTF-8 spelling,
+    // which the HTTP parser accepts, and double encoding match it too.
+    let gate = Gate::start(
+        "routes:\n  - { prefix: \"/%C3%BCr%C3%BCn/\", action: ratelimit, per_ip_rps: 1, burst: 2 }\n",
+    )
+    .await;
+    for (i, target) in [
+        "/%C3%BCr%C3%BCn/x",
+        "/%c3%bcr%c3%bcn/x",
+        "/\u{fc}r\u{fc}n/x",
+        "/%25C3%25BCr%25C3%25BCn/x",
+        "/%u00fcr%u00fcn/x",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let client = client(i + 1);
+        for _ in 0..2 {
+            gate.get(target, &client, false)
+                .await
+                .assert_forwarded(target);
+        }
+        gate.get(target, &client, false)
+            .await
+            .assert_refused("rate_limited", target);
+    }
+    // Other paths are not limited (mode `auto` at level 0).
+    for _ in 0..4 {
+        gate.get("/urun/x", &client(9), false)
+            .await
+            .assert_forwarded("/urun/x");
+    }
 }
