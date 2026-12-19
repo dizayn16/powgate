@@ -24,6 +24,24 @@
 //! for `write_stall` (the client stopped reading while powgate has data for it), in
 //! every phase and in tunnels too. A connection with nothing to send never stalls,
 //! however quiet it is.
+//!
+//! A write is blocked until the kernel lets powgate write again, which can lag
+//! well behind the client's reading:
+//!
+//! * Linux signals that a TCP socket is writable only when the data queued in it
+//!   (unsent and unacknowledged) has fallen to two thirds of its send buffer, which
+//!   grows by itself up to `net.ipv4.tcp_wmem` (4 MB by default). A client reading
+//!   steadily at 30 KB/s could need over 40 s to drain that, and be cut. On Linux
+//!   powgate therefore sets `TCP_NOTSENT_LOWAT` ([`limit_unsent_data`]): the socket
+//!   is then writable as soon as less than half of [`NOTSENT_LOWAT`] is unsent, so
+//!   a write unblocks after the client has read about one write's worth (and one
+//!   window update of its TCP, about 64 KB on loopback). With the 30 s default, a
+//!   client reading 3 KB/s or more is not cut; the option also keeps the kernel
+//!   from queuing megabytes for a client that stopped reading.
+//! * BSD-derived systems such as macOS learn about a slow reader's small window
+//!   openings only from zero-window probes, at least 5 s apart; steady readers of
+//!   4 to 16 KB/s showed blocked writes of up to 5.3 s there. powgate cannot set
+//!   `TCP_NOTSENT_LOWAT` on them without `unsafe` code.
 
 use std::future::Future;
 use std::io;
@@ -37,6 +55,28 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::{Instant, Sleep};
+
+/// `TCP_NOTSENT_LOWAT` of client connections on Linux: at most this much data
+/// waits unsent in the kernel (plus the write in progress); see the module docs.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "android")),
+    allow(dead_code, reason = "only Linux and Android can set the option")
+)]
+pub(crate) const NOTSENT_LOWAT: u32 = 16 * 1024;
+
+/// Sets `TCP_NOTSENT_LOWAT` ([`NOTSENT_LOWAT`]) on a client connection, so that a
+/// blocked write means that the client stopped reading, not that a large kernel
+/// buffer is still draining. Linux and Android only; elsewhere it does nothing.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn limit_unsent_data(stream: &TcpStream) {
+    if let Err(error) = socket2::SockRef::from(stream).set_tcp_notsent_lowat(NOTSENT_LOWAT) {
+        tracing::debug!("cannot set TCP_NOTSENT_LOWAT: {error}");
+    }
+}
+
+/// See the Linux version: other systems have no safe way to set the option.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn limit_unsent_data(_stream: &TcpStream) {}
 
 /// The phase of a connection; see the module docs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -427,5 +467,17 @@ mod tests {
             );
         };
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn client_connections_limit_unsent_data() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap());
+        let (client, accepted) = tokio::join!(client, listener.accept());
+        let (_client, (stream, _)) = (client.unwrap(), accepted.unwrap());
+        limit_unsent_data(&stream);
+        let lowat = socket2::SockRef::from(&stream).tcp_notsent_lowat().unwrap();
+        assert_eq!(lowat, NOTSENT_LOWAT);
     }
 }

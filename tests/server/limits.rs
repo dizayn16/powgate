@@ -295,3 +295,71 @@ async fn per_block_in_flight_cap() {
         .await;
     assert_eq!(reply.status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn ipv6_clients_share_places_per_48() {
+    let gate = Gate::start("limits:\n  per_block_in_flight: 2\n").await;
+    let slow = |xff: &'static str| {
+        tokio::spawn(send(
+            gate.addr,
+            api("/slow?ms=1500", &[("x-forwarded-for", xff)]),
+        ))
+    };
+    // Two /64s of 2001:db8:1::/48 take both places of that /48 ...
+    let first = slow("2001:db8:1:1::1");
+    let second = slow("2001:db8:1:2::1");
+    eventually(Duration::from_secs(5), "two requests in flight", || {
+        gate.upstream.hits() == 2
+    })
+    .await;
+    // ... so a third /64 of it is refused,
+    gate.send(api("/", &[("x-forwarded-for", "2001:db8:1:3::1")]))
+        .await
+        .assert_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    // while another /48 is not affected.
+    let other = gate
+        .send(api("/", &[("x-forwarded-for", "2001:db8:2:1::1")]))
+        .await;
+    assert_eq!(other.status, StatusCode::OK);
+    let status = gate.status().await;
+    assert_eq!(status["connections"]["blocks_in_flight"], 1, "{status}");
+    assert_eq!(first.await.unwrap().status, StatusCode::OK);
+    assert_eq!(second.await.unwrap().status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn ipv6_concurrency_prefix_is_configurable() {
+    let gate =
+        Gate::start("limits:\n  per_block_in_flight: 1\n  ipv6_concurrency_prefix: 64\n").await;
+    let first = tokio::spawn(send(
+        gate.addr,
+        api("/slow?ms=1500", &[("x-forwarded-for", "2001:db8:1:1::1")]),
+    ));
+    eventually(Duration::from_secs(5), "one request in flight", || {
+        gate.upstream.hits() == 1
+    })
+    .await;
+    // Grouped per /64: another /64 of the same /48 has its own place ...
+    let other = gate
+        .send(api("/", &[("x-forwarded-for", "2001:db8:1:2::1")]))
+        .await;
+    assert_eq!(other.status, StatusCode::OK);
+    // ... and the same /64 does not.
+    gate.send(api("/", &[("x-forwarded-for", "2001:db8:1:1::2")]))
+        .await
+        .assert_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    assert_eq!(first.await.unwrap().status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn ipv6_tunnels_share_places_per_48() {
+    let gate = Gate::start("limits:\n  per_block_tunnels: 1\n").await;
+    let mut a = open_tunnel(gate.addr, "2001:db8:1:1::1").await;
+    // Another /64 of the same /48.
+    refused_upgrade(&gate, "2001:db8:1:2::1").await;
+    // Another /48.
+    let mut b = open_tunnel(gate.addr, "2001:db8:2:1::1").await;
+    echo_through(&mut a, b"a").await;
+    echo_through(&mut b, b"b").await;
+    assert_eq!(gate.upstream.upgrades(), 2);
+}

@@ -15,7 +15,7 @@
 //! | `visitor`  | Client IP, IP block, effective host and scheme, client context (§3)  |
 //! | `gate`     | Non-reserved requests: route, adaptive engines, decision (§7.4–§7.7) |
 //! | `forward`  | Forwarding upstream, request and response headers (§7.8)              |
-//! | `upload`   | `timeouts.upstream` as a progress timeout around the request body     |
+//! | `upload`   | Limits until the response head: progress, upload rate, total time    |
 //! | `tunnel`   | Upgraded (WebSocket) connections and `timeouts.tunnel_idle`           |
 //! | `verify`   | `POST /.powgate/verify` (§5.3)                                        |
 //! | `assets`   | The embedded static files (§7.2)                                      |
@@ -27,7 +27,8 @@
 //! # Request flow (non-reserved paths)
 //!
 //! 1. Peer address from the TCP connection; client IP and IP block
-//!    ([`crate::clientip`]).
+//!    ([`crate::clientip`]). A path longer than [`crate::policy::MAX_PATH_LEN`]
+//!    gets `414` before anything else.
 //! 2. [`crate::policy::match_route`] on the raw path, then
 //!    `Adaptive::record(route, Event::Request)` and `Adaptive::requirement(route)`.
 //! 3. On a challenge route with the gate closed and a client that is not
@@ -37,10 +38,11 @@
 //!    (`RateLimits::check_route` or `RateLimits::check_verified`); serve the
 //!    challenge page; or answer `429 challenge_required`. Both refusals of the gate
 //!    record `Event::Challenged`, forwarded requests `Event::UpstreamStatus`.
-//! 5. A request to be forwarded first takes one of its IP block's
+//! 5. A request to be forwarded first takes one of its group's
 //!    `limits.per_block_in_flight` places (`429 rate_limited` if there is none), held
 //!    until the response is complete; an upgrade request also takes a tunnel place
-//!    (`503 too_many_tunnels` if there is none).
+//!    (`503 too_many_tunnels` if there is none). The group is the client's IPv4
+//!    block, or its IPv6 network of `limits.ipv6_concurrency_prefix` bits.
 //!
 //! Paths under `/.powgate/` are handled here (assets, verify) and never forwarded or
 //! counted. On the admin listener, every request whose `Host` fails
@@ -53,6 +55,9 @@
 //!   wait in the kernel's accept queue.
 //! * A write to a client that stays blocked for `timeouts.write_stall` closes the
 //!   connection; quiet connections (server-sent events between events) are fine.
+//! * A forwarded request body that arrives slower than `timeouts.upload_min_rate`
+//!   on average (after a grace period), or not within `timeouts.upload`, ends the
+//!   request with `408` (see `upload`).
 //! * Tunnels are capped by `limits.max_tunnels` and `limits.per_block_tunnels` and
 //!   closed after `timeouts.tunnel_idle` without traffic.
 //!
@@ -399,6 +404,7 @@ async fn serve_connection(state: Arc<State>, stream: TcpStream, conn: ConnInfo, 
     if let Err(error) = stream.set_nodelay(true) {
         tracing::debug!("cannot set TCP_NODELAY: {error}");
     }
+    conn::limit_unsent_data(&stream);
     let timeouts = &state.config.timeouts;
     let (timer, watchdog) = ConnTimer::new(timeouts.header_read, timeouts.idle);
     let io = TokioIo::new(TimedStream::new(

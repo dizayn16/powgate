@@ -337,7 +337,8 @@ async fn upstream_status_and_reason_pass_through() {
 }
 
 /// Headers that a client sends to influence the upstream.
-const SPOOFED: [(&str, &str); 9] = [
+/// The first four are always stripped, the others unless the peer is trusted.
+const SPOOFED: [(&str, &str); 25] = [
     ("expect", "100-continue"),
     ("x-original-url", "/admin"),
     ("x-rewrite-url", "/admin"),
@@ -347,6 +348,22 @@ const SPOOFED: [(&str, &str); 9] = [
     ("x-forwarded-server", "front.example"),
     ("x-forwarded-ssl", "on"),
     ("x-forwarded-scheme", "https"),
+    ("x-forwarded-uri", "/admin"),
+    ("x-forwarded-path", "/admin"),
+    ("x-forwarded-protocol", "https"),
+    ("x-forwarded-user", "admin"),
+    ("x-forwarded-email", "admin@example.com"),
+    ("x-forwarded-groups", "admins"),
+    ("x-forwarded-client-cert", "Hash=abc"),
+    ("x-original-uri", "/admin"),
+    ("x-original-host", "admin.example"),
+    ("x-host", "admin.example"),
+    ("x-client-ip", "192.0.2.60"),
+    ("true-client-ip", "192.0.2.60"),
+    ("client-ip", "192.0.2.60"),
+    ("cf-connecting-ip", "192.0.2.60"),
+    ("fastly-client-ip", "192.0.2.60"),
+    ("x-cluster-client-ip", "192.0.2.60"),
 ];
 
 /// Sends `SPOOFED` through `gate` and returns the upstream's view.
@@ -381,6 +398,11 @@ async fn untrusted_client_cannot_send_forwarding_headers() {
     for (name, _) in SPOOFED {
         assert!(echo.all(name).is_empty(), "{name} was forwarded");
     }
+    // powgate's own forwarding headers are still there.
+    assert_eq!(echo.one("x-forwarded-for").as_deref(), Some("127.0.0.1"));
+    assert_eq!(echo.one("x-forwarded-proto").as_deref(), Some("http"));
+    assert_eq!(echo.one("x-forwarded-host").as_deref(), Some("app.example"));
+    assert_eq!(echo.one("x-real-ip").as_deref(), Some("127.0.0.1"));
 }
 
 /// Sends a chunked `POST /echo` head on a new connection.
@@ -492,4 +514,127 @@ async fn powgate_answers_expect_100_continue_itself() {
     let echo = raw_echo(&response);
     assert_eq!(echo.body(), "hello");
     assert!(echo.all("expect").is_empty());
+}
+
+/// Reads a whole response from `reader` (the server closes the connection), within
+/// `limit`; returns it and how long it took.
+async fn response_within(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    limit: Duration,
+) -> (String, Duration) {
+    let started = Instant::now();
+    let mut response = Vec::new();
+    tokio::time::timeout(limit, reader.read_to_end(&mut response))
+        .await
+        .expect("no complete response")
+        .unwrap();
+    (
+        String::from_utf8_lossy(&response).into_owned(),
+        started.elapsed(),
+    )
+}
+
+#[tokio::test]
+async fn trickled_upload_is_cut_by_the_minimum_rate() {
+    // Default `timeouts.upload_min_rate` (1 KiB/s); `timeouts.upstream` (60 s) far
+    // away from every gap.
+    let gate = Gate::start("").await;
+    let (mut reader, mut writer) = start_upload(gate.addr).await.into_split();
+    // One byte per second, until powgate gives up.
+    let trickle = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if writer.write_all(b"1\r\nx\r\n").await.is_err() {
+                return;
+            }
+        }
+    });
+    let (response, elapsed) = response_within(&mut reader, Duration::from_secs(20)).await;
+    assert!(response.starts_with("HTTP/1.1 408 "), "{response}");
+    assert!(
+        response.ends_with(r#"{"error":"request_timeout"}"#),
+        "{response}"
+    );
+    // The 10 s grace period, then at most one check interval.
+    assert!(
+        elapsed >= Duration::from_secs(9) && elapsed < Duration::from_secs(14),
+        "{elapsed:?}"
+    );
+    trickle.abort();
+}
+
+#[tokio::test]
+async fn slow_but_honest_upload_passes_the_minimum_rate() {
+    let gate = Gate::start("").await;
+    let mut stream = start_upload(gate.addr).await;
+    // 2 KiB every 250 ms (8 KiB/s) for 12 s: past the grace period, well above the
+    // 1 KiB/s minimum.
+    let piece = "y".repeat(2048);
+    for _ in 0..48 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        write_chunk(&mut stream, &piece).await;
+    }
+    stream.write_all(b"0\r\n\r\n").await.unwrap();
+    let (response, _) = response_within(&mut stream, Duration::from_secs(10)).await;
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert_eq!(raw_echo(&response).body().len(), 48 * 2048);
+}
+
+#[tokio::test]
+async fn minimum_upload_rate_can_be_turned_off() {
+    let gate = Gate::start("timeouts:\n  upload_min_rate: null\n").await;
+    let mut stream = start_upload(gate.addr).await;
+    // One byte per second for 12 s: allowed without a minimum rate.
+    for _ in 0..12 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        write_chunk(&mut stream, "z").await;
+    }
+    stream.write_all(b"0\r\n\r\n").await.unwrap();
+    let (response, _) = response_within(&mut stream, Duration::from_secs(10)).await;
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert_eq!(raw_echo(&response).body(), "z".repeat(12));
+}
+
+#[tokio::test]
+async fn total_upload_deadline() {
+    let gate = Gate::start("timeouts:\n  upload: 2s\n").await;
+    let (mut reader, mut writer) = start_upload(gate.addr).await.into_split();
+    // 1 KiB every 200 ms (5 KiB/s, above the minimum rate), for longer than 2 s.
+    let upload = tokio::spawn(async move {
+        let chunk = format!("400\r\n{}\r\n", "u".repeat(1024));
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if writer.write_all(chunk.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    });
+    let (response, elapsed) = response_within(&mut reader, Duration::from_secs(10)).await;
+    assert!(response.starts_with("HTTP/1.1 408 "), "{response}");
+    assert!(
+        elapsed >= Duration::from_millis(1900) && elapsed < Duration::from_secs(5),
+        "{elapsed:?}"
+    );
+    upload.abort();
+}
+
+#[tokio::test]
+async fn overlong_paths_are_414() {
+    let gate = Gate::start("").await;
+    let max = powgate::policy::MAX_PATH_LEN;
+    // Exactly the limit: forwarded.
+    let longest = format!("/{}", "a".repeat(max - 1));
+    assert_eq!(gate.send(api(&longest, &[])).await.status, StatusCode::OK);
+    // One byte more: refused before routing, never forwarded.
+    let too_long = format!("/{}", "a".repeat(max));
+    gate.send(api(&too_long, &[]))
+        .await
+        .assert_error(StatusCode::URI_TOO_LONG, "uri_too_long");
+    // The query does not count.
+    let long_query = format!("/x?{}", "q".repeat(max + 100));
+    assert_eq!(
+        gate.send(api(&long_query, &[])).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(gate.upstream.hits(), 2);
 }
