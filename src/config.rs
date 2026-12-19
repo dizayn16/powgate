@@ -302,17 +302,19 @@ pub struct Level {
 pub struct Route {
     /// Path prefix as configured. How it is matched depends on the action
     /// (PROTOCOL.md §7.6, [`crate::policy::match_route`]): a `pass` route matches
-    /// it as a byte-wise, case-sensitive prefix of the raw request path, and only
-    /// when the path is not suspicious; a `ratelimit` or `challenge` route matches
+    /// it as a byte-wise, case-sensitive prefix of the raw request path that ends at
+    /// a segment boundary ([`crate::policy::is_segment_prefix`]), and only when the
+    /// path is not suspicious; a `ratelimit` or `challenge` route matches
     /// every spelling of a path whose normal forms lie under the normal forms of
     /// the prefix ([`Route::normalized_prefix`], [`Route::decoded_prefix`]).
     ///
     /// In a loaded configuration: starts with `/`, visible ASCII except `?` and
     /// `#`, 1..=1024 bytes, every `%` followed by two hex digits, neither
     /// `/.powgate` nor starting with `/.powgate/`, not starting with the prefix of
-    /// an earlier route, not under the normalized prefix of an earlier `ratelimit`
-    /// or `challenge` route, and, if the action is `pass`, not suspicious and not
-    /// under the decoded prefix of such a route either. The normal forms are
+    /// an earlier route (at a segment boundary if that route is a `pass` route),
+    /// not under the normalized prefix of an earlier `ratelimit` or `challenge`
+    /// route, and, if the action is `pass`, not suspicious and not under the
+    /// decoded prefix of such a route either. The normal forms are
     /// computed by [`Route::new`]; assigning a new `prefix` later does not update
     /// them.
     pub prefix: String,
@@ -1151,6 +1153,18 @@ fn has_only_complete_escapes(prefix: &[u8]) -> bool {
     })
 }
 
+/// Whether `earlier`, which is tried first, takes every path spelled with `prefix`
+/// under it: a `pass` route when `prefix` starts with its prefix at a segment
+/// boundary ([`policy::is_segment_prefix`]: after the `pass` prefix `/a`, the
+/// prefix `/a/b` is taken but `/ab` is not), any other route when `prefix` starts
+/// with its prefix.
+fn takes_spelling(earlier: &Route, prefix: &str) -> bool {
+    match earlier.action.kind() {
+        ActionKind::Pass => policy::is_segment_prefix(earlier.prefix.as_bytes(), prefix.as_bytes()),
+        ActionKind::RateLimit | ActionKind::Challenge => prefix.starts_with(&earlier.prefix),
+    }
+}
+
 /// The first earlier `ratelimit` or `challenge` route that takes the paths of
 /// `route`, with its index (PROTOCOL.md §7.6): one whose `N1(prefix)` starts
 /// `N1(route.prefix)`, or, if `route` is a `pass` route, one whose `N∞(prefix)`
@@ -1568,14 +1582,13 @@ fn routes(slot: Slot<Vec<RawRoute>>, global: &AdaptiveConfig) -> Result<Vec<Rout
         if let Some((j, earlier)) = routes
             .iter()
             .enumerate()
-            .find(|(_, earlier)| prefix.starts_with(&earlier.prefix))
+            .find(|(_, earlier)| takes_spelling(earlier, &prefix))
         {
             return Err(invalid(
                 &prefix_key,
                 format!(
                     "{prefix:?} starts with the prefix {:?} of routes[{j}], which is tried \
-                     first and takes the paths that start with it; list the more specific \
-                     route first",
+                     first and takes the paths under it; list the more specific route first",
                     earlier.prefix
                 ),
             ));
@@ -2800,11 +2813,16 @@ mod tests {
             rejects(&with(&route(prefix)), "routes[0].prefix");
         }
         rejects(&with("routes: [{action: pass}]"), "routes[0].prefix");
-        // A route that starts with an earlier route's prefix could never match.
+        // A route that starts with the prefix of an earlier route, which is tried
+        // first and takes the paths under it: at a segment boundary after a `pass`
+        // route, anywhere after a `ratelimit` or `challenge` route.
         for list in [
             "[{prefix: /api, action: pass}, {prefix: /api/v1, action: pass}]",
             "[{prefix: /api, action: pass}, {prefix: /api, action: challenge}]",
+            "[{prefix: /api/, action: pass}, {prefix: /api/v1-x, action: pass}]",
             "[{prefix: /, action: pass}, {prefix: /x, action: pass}]",
+            "[{prefix: /api, action: challenge}, {prefix: /apix, action: pass}]",
+            "[{prefix: /api, action: ratelimit, per_ip_rps: 1}, {prefix: /api-v2, action: challenge}]",
         ] {
             rejects(&with(&format!("routes: {list}")), "routes[1].prefix");
         }
@@ -2812,6 +2830,18 @@ mod tests {
             "routes: [{prefix: /api/v1, action: pass}, {prefix: /api, action: pass}]",
         ));
         assert_eq!(specific_first.routes.len(), 2);
+        // A `pass` route does not take a longer name, so a route for it may follow.
+        for list in [
+            "[{prefix: /oauth/callback, action: pass}, {prefix: /oauth/callback-admin, action: challenge}]",
+            "[{prefix: /oauth/callback, action: pass}, {prefix: /oauth/callbacks/, action: pass}]",
+            "[{prefix: /api, action: pass}, {prefix: /api;v=2, action: ratelimit, per_ip_rps: 1}]",
+        ] {
+            assert_eq!(
+                parse(&with(&format!("routes: {list}"))).routes.len(),
+                2,
+                "{list}"
+            );
+        }
     }
 
     /// `rejects` for a route table, with a check of the message.

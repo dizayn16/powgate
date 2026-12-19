@@ -677,8 +677,8 @@ as `%c1%a1` as `a`, and Windows ignores trailing dots and spaces in names. So
   whose normal forms `N1`, `N∞` or `Nw` (below) lie under the normal forms of their
   prefix.
 * `pass` routes remove protection. They match only the exact raw spelling of their
-  prefix, and only when the path is not suspicious (below), that is, has none of
-  the forms that upstreams commonly resolve to somewhere else.
+  prefix, as whole path segments, and only when the path is not suspicious (below),
+  that is, has none of the forms that upstreams commonly resolve to somewhere else.
 
 Normalization can therefore only widen protection: it moves other spellings onto
 `ratelimit` and `challenge` routes, but never onto a `pass` route. A spelling other
@@ -687,10 +687,21 @@ than the exact one falls through to the later routes, or matches no route.
 **Matching.** Routes are tried in configuration order; the first one that matches
 under its own rule decides:
 
-* `pass`: the `prefix` is a byte-wise prefix of the raw path (case-sensitive), and
-  the path is not suspicious;
+* `pass`: the `prefix` is a byte-wise prefix of the raw path (case-sensitive) that
+  ends at a segment boundary, and the path is not suspicious. At a segment boundary
+  means that the `prefix` ends with `/`, or that the path equals the `prefix`, or
+  that the byte of the path after the `prefix` is `/`;
 * `ratelimit` and `challenge`: `N1(prefix)` is a byte-wise prefix of `N1(path)`,
   `N∞(path)` or `Nw(path)`, or `N∞(prefix)` is a byte-wise prefix of `N∞(path)`.
+
+The two kinds of prefix differ on purpose. For a `pass` route, which forwards
+without any check, the prefix is a path-segment prefix: `/oauth/callback` matches
+`/oauth/callback` itself (with any query, which is not part of the path) and
+`/oauth/callback/x`, but not `/oauth/callback-x`, `/oauth/callbackx` or
+`/oauth/callback;x`, and `/webhooks/` matches what starts with it. For `ratelimit`
+and `challenge` routes, which add protection, the prefix is a plain string prefix of
+the normal forms, deliberately broad: `/api` also protects `/apix` and `/api-v2/x`,
+and a trailing slash restricts it to a directory.
 
 The comparison of `N∞(path)` with `N∞(prefix)` lets a prefix that has to be written
 with escapes that `N1` keeps match the spellings that decode to the same bytes: the
@@ -981,7 +992,7 @@ are in `parameters`.
 | `normalized_path_cases`     | §7.6 normal form `N1(path)`, step by step                         |
 | `path_variant_cases`        | §7.6 normal forms `N1`, `N∞` and `Nw` of each path (`n1`, `ninf`, `nw`) |
 | `suspicious_path_cases`     | §7.6 suspicious paths                                             |
-| `route_match_cases`         | §7.6 route matching, in several route tables                      |
+| `route_match_cases`         | §7.6 route matching, in several route tables; a case with a `target` shows that only its path (before `?`) is matched |
 | `navigation_cases`          | §7.5 navigation (`expected`) and navigation-like (`wants_html`)   |
 | `admin_host_cases`          | §7.9 loopback `Host` check                                        |
 | `lang_cases`                | §7.3 language choice                                              |

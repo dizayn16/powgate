@@ -376,3 +376,34 @@ async fn spellings_of_an_escaped_prefix_are_rate_limited() {
             .assert_forwarded("/urun/x");
     }
 }
+
+#[tokio::test]
+async fn a_pass_prefix_matches_whole_path_segments() {
+    // Mode `always`: a request that no `pass` route matches needs a token. The
+    // prefix has no trailing slash, so the callback itself is forwarded, with its
+    // query, and so is what lies below it, but not a longer name.
+    let gate = Gate::start(&format!(
+        "{ALWAYS}routes:\n  - {{ prefix: \"/oauth/callback\", action: pass }}\n"
+    ))
+    .await;
+    let client = client(1);
+    for target in [
+        "/oauth/callback?code=1",
+        "/oauth/callback",
+        "/oauth/callback/x?state=2",
+    ] {
+        gate.get(target, &client, false)
+            .await
+            .assert_forwarded(target);
+    }
+    for target in [
+        "/oauth/callback-x",
+        "/oauth/callbackx?code=1",
+        "/oauth/callback;x",
+    ] {
+        gate.get(target, &client, false)
+            .await
+            .assert_refused("challenge_required", target);
+    }
+    assert_eq!(gate.upstream.hits(), 3);
+}

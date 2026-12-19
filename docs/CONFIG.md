@@ -174,7 +174,7 @@ Each entry:
 
 | Key          | Type    | Default | Validation | Meaning |
 |--------------|---------|---------|------------|---------|
-| `prefix`     | string  | **required** | starts with `/`; 1–1024 bytes of visible ASCII (`0x21`–`0x7E`) except `?` and `#`; every `%` followed by two hex digits (write a literal `%` as `%25`); must not be `/.powgate` or start with `/.powgate/`; with `pass`, must not be a suspicious path (see below); plus the route-order rules under [Cross-key rules](#cross-key-rules) | `pass`: byte-wise, case-sensitive prefix of the raw request path, which must not be suspicious. `ratelimit` and `challenge`: every spelling of a path under the prefix matches, as decoded, case-folded and resolved by the usual upstreams (PROTOCOL.md §7.6): with `/api/`, `/API/x`, `/%61pi/x`, `//api/x`, `/x/../api/x`, `/%2561pi/x` and `/api./x` match too. Use a trailing slash to match a directory: `/api` also matches `/apiary`. |
+| `prefix`     | string  | **required** | starts with `/`; 1–1024 bytes of visible ASCII (`0x21`–`0x7E`) except `?` and `#`; every `%` followed by two hex digits (write a literal `%` as `%25`); must not be `/.powgate` or start with `/.powgate/`; with `pass`, must not be a suspicious path (see below); plus the route-order rules under [Cross-key rules](#cross-key-rules) | `pass`: a path-segment prefix of the raw request path, byte-wise and case-sensitive, and the path must not be suspicious. `/oauth/callback` matches the callback itself (whatever its query) and `/oauth/callback/x`, but not `/oauth/callback-x` or `/oauth/callbackx`; `/webhooks/` matches what starts with it. `ratelimit` and `challenge`: a plain string prefix, deliberately broad, of every spelling of the path as decoded, case-folded and resolved by the usual upstreams (PROTOCOL.md §7.6): with `/api/`, `/API/x`, `/%61pi/x`, `//api/x`, `/x/../api/x`, `/%2561pi/x` and `/api./x` match too, and `/api` also matches `/apiary`; use a trailing slash to protect a directory only. |
 | `action`     | `pass` \| `ratelimit` \| `challenge` | **required** | | `pass`: forward without checks. `ratelimit`: forward while the client's IP block stays within `per_ip_rps`/`burst`, else `429`. `challenge`: protect with the proof-of-work gate. |
 | `per_ip_rps` | integer | required for `ratelimit` | 1–1 000 000; only allowed with `ratelimit` | Sustained requests per second per IP block. |
 | `burst`      | integer | `2 × per_ip_rps` | 1–1 000 000; only allowed with `ratelimit` | Burst per IP block. |
@@ -236,7 +236,9 @@ solve one new challenge.
   `adaptive.max_bits`.
 * `admin_listen` ≠ `listen` (unless both use port 0).
 * Route prefixes: no route may start with the prefix of an earlier route, which is
-  tried first; list the more specific route first.
+  tried first; list the more specific route first. After a `pass` route this only
+  counts at a segment boundary, as for its matching: after `/oauth/callback`, the
+  prefix `/oauth/callback/x` is rejected but `/oauth/callback-admin` is fine.
 * Route prefixes: no route may lie under an earlier `ratelimit` or `challenge`
   route once both prefixes are normalized (their normal forms `N1`, PROTOCOL.md
   §7.6 — the earlier route is tried first and takes every spelling of the paths

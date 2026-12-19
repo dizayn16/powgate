@@ -483,12 +483,26 @@ impl RouteMatch {
     }
 }
 
+/// Whether `prefix` is a byte-wise prefix of `path` that ends at a path-segment
+/// boundary: `path` starts with `prefix`, and `prefix` ends with `/`, or `path` is
+/// `prefix`, or the byte of `path` after `prefix` is `/`. This is how a `pass` route
+/// compares its prefix with the raw path (PROTOCOL.md §7.6): `/oauth/callback`
+/// matches `/oauth/callback` and `/oauth/callback/x`, but not `/oauth/callback-x`,
+/// `/oauth/callbackx` or `/oauth/callback;x`. Case-sensitive, no decoding.
+pub fn is_segment_prefix(prefix: &[u8], path: &[u8]) -> bool {
+    match path.strip_prefix(prefix) {
+        Some(rest) => prefix.ends_with(b"/") || matches!(rest, [] | [b'/', ..]),
+        None => false,
+    }
+}
+
 /// Route matching (PROTOCOL.md §7.6): the first route, in configuration order, that
 /// matches `path` (the raw path, as for [`is_suspicious_path`]) under its own rule,
 /// or [`RouteMatch::Default`] if none does.
 ///
-/// * A `pass` route matches iff its `prefix` is a byte-wise prefix of `path`
-///   (case-sensitive, no decoding) and `path` is not [suspicious](is_suspicious_path).
+/// * A `pass` route matches iff its `prefix` is a [segment prefix](is_segment_prefix)
+///   of `path` (case-sensitive, no decoding) and `path` is not
+///   [suspicious](is_suspicious_path).
 /// * A `ratelimit` or `challenge` route matches iff its
 ///   [normalized prefix](Route::normalized_prefix) `N1(prefix)` is a byte-wise prefix
 ///   of `N1(path)`, `N∞(path)` or `Nw(path)` ([`normalize_path`],
@@ -503,6 +517,11 @@ impl RouteMatch {
 /// still tried in order: the first route that matches under any variant wins, even
 /// if a later one matches the variant that the actual upstream implements.
 ///
+/// The two kinds of prefix differ on purpose: a `pass` prefix is a path-segment
+/// prefix, so that the unchecked route stays narrow, while a `ratelimit` or
+/// `challenge` prefix is a plain string prefix of the normal forms, deliberately
+/// broad (`/api` also protects `/apix`).
+///
 /// The suspicious check and each normal form of `path` are computed at most once,
 /// and only when a route needs them. None of them allocates for the common path that
 /// is already in normal form: ASCII without uppercase letters, starting with `/`,
@@ -515,7 +534,7 @@ pub fn match_route(path: &[u8], routes: &[Route]) -> RouteMatch {
         let action = route.action.kind();
         let matched = match action {
             ActionKind::Pass => {
-                path.starts_with(route.prefix.as_bytes())
+                is_segment_prefix(route.prefix.as_bytes(), path)
                     && !*suspicious.get_or_insert_with(|| is_suspicious_path(path))
             }
             ActionKind::RateLimit | ActionKind::Challenge => forms.are_under(route),
@@ -1022,6 +1041,93 @@ mod tests {
         ] {
             assert_eq!(match_route(path, &routes), login, "{path:?}");
         }
+    }
+
+    #[test]
+    fn segment_prefixes() {
+        for (prefix, path) in [
+            ("/a", "/a"),
+            ("/a", "/a/"),
+            ("/a", "/a/b"),
+            ("/a/", "/a/"),
+            ("/a/", "/a/b"),
+            ("/a/", "/a/b-c"),
+            ("/", "/"),
+            ("/", "/x"),
+            ("", ""),
+            ("", "/x"),
+        ] {
+            assert!(
+                is_segment_prefix(prefix.as_bytes(), path.as_bytes()),
+                "{prefix} {path}"
+            );
+        }
+        for (prefix, path) in [
+            ("/a", "/ab"),
+            ("/a", "/a-b"),
+            ("/a", "/a;b"),
+            ("/a", "/a."),
+            ("/a", "/a?b"),
+            ("/a", "/a%2Fb"),
+            ("/a", "/A"),
+            ("/a", "/"),
+            ("/a/", "/a"),
+            ("", "x"),
+        ] {
+            assert!(
+                !is_segment_prefix(prefix.as_bytes(), path.as_bytes()),
+                "{prefix} {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn pass_prefixes_match_whole_segments() {
+        let routes = [
+            route("/oauth/callback", RouteAction::Pass),
+            route("/api", ratelimit()),
+        ];
+        let at = |index, action| RouteMatch::Route { index, action };
+        // The callback itself and the paths below it.
+        for path in [
+            &b"/oauth/callback"[..],
+            b"/oauth/callback/",
+            b"/oauth/callback/x",
+        ] {
+            assert_eq!(
+                match_route(path, &routes),
+                at(0, ActionKind::Pass),
+                "{path:?}"
+            );
+        }
+        // Not a longer name, a path parameter or a trailing dot. (`match_route` gets
+        // the path without the query, so a `?` here is just another byte.)
+        for path in [
+            &b"/oauth/callback-x"[..],
+            b"/oauth/callbackx",
+            b"/oauth/callback;x",
+            b"/oauth/callback.",
+            b"/oauth/callback%2Fx",
+            b"/oauth/callback?code=1",
+            b"/OAuth/callback",
+        ] {
+            assert_eq!(match_route(path, &routes), RouteMatch::Default, "{path:?}");
+        }
+        // `ratelimit` and `challenge` prefixes stay plain string prefixes.
+        for path in [&b"/api"[..], b"/apix", b"/api-v2/x", b"/api/x"] {
+            assert_eq!(
+                match_route(path, &routes),
+                at(1, ActionKind::RateLimit),
+                "{path:?}"
+            );
+        }
+        // A `pass` prefix that ends with `/` matches what starts with it.
+        let routes = [route("/webhooks/", RouteAction::Pass)];
+        assert_eq!(
+            match_route(b"/webhooks/github-x", &routes),
+            at(0, ActionKind::Pass)
+        );
+        assert_eq!(match_route(b"/webhooks", &routes), RouteMatch::Default);
     }
 
     #[test]
@@ -1790,7 +1896,12 @@ mod tests {
             let prefix = route.prefix.as_bytes();
             let action = route.action.kind();
             let matched = if action == ActionKind::Pass {
-                path.starts_with(prefix) && !reference_is_suspicious(path)
+                let under = path.starts_with(prefix) && {
+                    // `path[len(prefix):len(prefix) + 1] in (b"", b"/")`.
+                    let after = &path[prefix.len()..path.len().min(prefix.len() + 1)];
+                    prefix.ends_with(b"/") || after.is_empty() || after == b"/"
+                };
+                under && !reference_is_suspicious(path)
             } else {
                 let normalized = reference_normalize(prefix);
                 let decoded = reference_normalize_decoded(prefix);
@@ -1817,7 +1928,7 @@ mod tests {
             let action = route.action.kind();
             let matched = match action {
                 ActionKind::Pass => {
-                    path.starts_with(route.prefix.as_bytes()) && !is_suspicious_path(path)
+                    is_segment_prefix(route.prefix.as_bytes(), path) && !is_suspicious_path(path)
                 }
                 _ => normalize_path(path).starts_with(route.normalized_prefix()),
             };
@@ -1961,6 +2072,19 @@ mod tests {
         )
     }
 
+    /// One to four routes with short plain prefixes (`/` and the bytes `a b - .`)
+    /// and any actions.
+    fn plain_route_table() -> impl Strategy<Value = Vec<Route>> {
+        let prefix =
+            prop::collection::vec(prop::sample::select(vec!["/", "a", "b", "-", "."]), 0..4)
+                .prop_map(|tail| format!("/{}", tail.concat()));
+        let action = prop::sample::select(vec![RouteAction::Pass, ratelimit(), challenge()]);
+        prop::collection::vec(
+            (prefix, action).prop_map(|(prefix, action)| Route::new(prefix, action)),
+            1..5,
+        )
+    }
+
     /// Prefixes that configuration loading accepts for a `pass` route, once
     /// [`is_suspicious_path`] is checked: visible ASCII, every `%` followed by two
     /// hex digits.
@@ -2057,8 +2181,9 @@ mod tests {
         }
 
         #[test]
-        fn suspicious_paths_match_no_route(path in any_path()) {
-            let routes = [route("", RouteAction::Pass)];
+        fn suspicious_paths_match_no_route(tail in any_path()) {
+            let path = [&b"/"[..], &tail].concat();
+            let routes = [route("/", RouteAction::Pass)];
             let m = match_route(&path, &routes);
             prop_assert_eq!(m == RouteMatch::Default, is_suspicious_path(&path));
         }
@@ -2178,6 +2303,34 @@ mod tests {
             }
             if is_suspicious_path(&path) {
                 prop_assert!(match_route(&path, &routes).action() != ActionKind::Pass);
+            }
+        }
+
+        /// A `pass` match ends at a segment boundary: unless the prefix ends with
+        /// `/`, the path either ends right after it or continues with `/`. The tables
+        /// and paths use plain bytes, which are not suspicious, and each path starts
+        /// with one of the prefixes of the table, so that `pass` matches, and longer
+        /// names after a `pass` prefix, are common.
+        #[test]
+        fn pass_matches_end_at_a_segment_boundary(
+            routes in plain_route_table(),
+            pick in any::<prop::sample::Index>(),
+            tail in prop::collection::vec(prop::sample::select(b"/ab-.;".to_vec()), 0..5),
+        ) {
+            let start = match routes.len() {
+                0 => &b""[..],
+                len => routes[pick.index(len)].prefix.as_bytes(),
+            };
+            let path = [start, &tail].concat();
+            if let RouteMatch::Route { index, action: ActionKind::Pass } = match_route(&path, &routes) {
+                let prefix = routes[index].prefix.as_bytes();
+                prop_assert!(path.starts_with(prefix));
+                prop_assert!(
+                    prefix.ends_with(b"/") || matches!(path.get(prefix.len()), None | Some(b'/')),
+                    "{:?} matched the pass prefix {:?}",
+                    path,
+                    routes[index].prefix
+                );
             }
         }
 
