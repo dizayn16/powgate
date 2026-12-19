@@ -303,17 +303,22 @@ bekletmeden (buffering olmadan) aktarır. Şu başlıkları değiştirir:
   (belirlediği istemci adresi) başlıklarını kendisi ayarlar. İstemcinin gönderdiği
   değerleri yalnızca güvenilen bir proxy'den gelirse dikkate alır.
 - `Expect`, `X-Original-URL`, `X-Rewrite-URL` ve `Forwarded` başlıklarını her zaman
-  siler; `X-Forwarded-Port`, `X-Forwarded-Prefix`, `X-Forwarded-Server`,
-  `X-Forwarded-Ssl` ve `X-Forwarded-Scheme` başlıklarını yalnızca güvenilen bir
-  proxy'den gelirse iletir.
+  siler.
+- Güvenilen proxy olmayan bağlantılardan gelen isteklerde diğer bütün
+  `X-Forwarded-*` başlıklarını, bütün `X-Original-*` başlıklarını, `X-Host`
+  başlığını ve `True-Client-IP` ile `CF-Connecting-IP` gibi istemci IP başlıklarını
+  da siler. Güvenilen bir proxy'den gelenler iletilir. Uygulamanız kimlik doğrulayan
+  bir proxy'nin kimlik başlıklarına güveniyorsa, örneğin oauth2-proxy'nin
+  `X-Forwarded-User` ya da `X-Forwarded-Email` başlığına, bu önemlidir: bu
+  başlıkları yalnızca `trusted_proxies` listesindeki bir bağlantı gönderebilir.
 - Kendi çerezini ve hop-by-hop başlıklarını (`Connection`, `Keep-Alive`,
   `Transfer-Encoding`, `Upgrade` ve diğerleri) siler.
 
 WebSocket upgrade istekleri HTTP/1.1 üzerinden çalışır. `h2c` upgrade teklifleri
 reddedilir: istek upstream'e düz bir HTTP/1.1 isteği olarak gider, çünkü bir
 tünelden geçen HTTP/2, korumanın hiç görmediği istekler taşırdı. `OPTIONS *` ve
-`CONNECT` istekleri `400`, 64 KiB'tan büyük ya da 100'den fazla başlık satırı içeren
-istek başlıkları `431` alır.
+`CONNECT` istekleri `400`, 8 KiB'tan uzun yollar `414` (sorgu sayılmaz), 64 KiB'tan
+büyük ya da 100'den fazla başlık satırı içeren istek başlıkları `431` alır.
 
 ### Docker
 
@@ -387,6 +392,7 @@ dönüşmez.
 | `mode`                               | `off`, `auto` ya da `always`                                   |
 | `adaptive`                           | pencere, cooldown, histerezis, seviyeler (zorluk, eşikler)     |
 | `routes`                             | hangi yollarda ne yapılacağını                                 |
+| `path_normalization`                 | uygulamanın yönlendirmeden önce yoldan attığı önekleri (front controller'lar) |
 | `limits`                             | token başına, IP bloğu başına ve doğrulama için hız sınırlarını; bağlantı, işlenmekte olan istek ve tünel sınırlarını |
 | `cookie`, `challenge`                | çerez adını, token ömrünü, IP bloğu boyutlarını, challenge ömrünü |
 | `allowlist`                          | hiç challenge görmeyecek istemci ağlarını                      |
@@ -398,9 +404,9 @@ rotalar bunu değiştirir:
 ```yaml
 routes:
   # Başka sunucuların ya da siteler arası form POST'larının çağırdığı yollar: challenge yok.
-  - { prefix: "/webhooks/", action: pass }          # /webhooks/github, ...
-  - { prefix: "/oauth/callback/", action: pass }    # /oauth/callback/google, ...
-  - { prefix: "/payments/notify/", action: pass }   # /payments/notify/<sağlayıcı>
+  - { prefix: "/webhooks/", action: pass }
+  - { prefix: "/oauth/callback", action: pass }
+  - { prefix: "/payments/notify", action: pass }
   # Uygulamaların ve betiklerin kullandığı API: challenge yerine IP bloğu başına sınır.
   - { prefix: "/api/", action: ratelimit, per_ip_rps: 20, burst: 40 }
   # Pahalı bir sayfa: kendi, daha hassas seviyeleri.
@@ -424,14 +430,15 @@ routes:
   entegrasyonların çağırdığı uç noktalar). Bu istekler IP bloğu başına bir sınıra
   (`per_ip_rps`, `burst`) tabidir ve sınır aşılınca `429` alır, ama hiçbir zaman
   challenge görmez; koruma seviyesini de etkilemez.
-- **Önekleri `/` ile bitirin.** Bir önek, onunla başlayan her yolla eşleşir; yani
-  `/webhooks` öneki `/webhooks-admin` ile de eşleşirdi. `/` ile biten bir önek ise
-  sondaki eğik çizgi olmadan yazılan yolla eşleşmez: `/webhooks/`, `/webhooks` ya da
-  `/webhooks?id=1` ile eşleşmez; bu tür uç noktaları bir dizinin altına koyun. Bu,
-  istekleri korumanın dışına alan `pass` ve `ratelimit` rotaları için önemlidir. Bir
-  `challenge` rotası, yukarıdaki `/search` gibi, eğik çizgiyi atlayabilir: daha
-  fazla yolla eşleşmesi yalnızca daha fazla yolu korur; `/search/` ise
-  `/search?q=…` sayfasının kendisini kaçırırdı.
+- **Önekler eyleme göre farklı çalışır.** Bir `pass` öneki yolun bütün
+  segmentleriyle eşleşir: `/oauth/callback`, sorgusu ne olursa olsun callback'in
+  kendisiyle ve `/oauth/callback/x` ile eşleşir, ama `/oauth/callback-x` ile
+  eşleşmez; sonundaki eğik çizgiyle `/webhooks/` ise yalnızca altındaki yollarla
+  eşleşir. Bir `ratelimit` ya da `challenge` öneki, bilerek geniş tutulmuş düz bir
+  metin önekidir: `/search`, `/searchable` yolunu da kapsar; `/` ile biten bir önek
+  dizinin eğik çizgisiz adını da kapsar (`/api/`, `/api` yolunu da kapsar).
+  `ratelimit` öneklerini `/` ile bitirin: bu rotalar hiçbir zaman challenge
+  göstermez; `/api` öneki `/api-admin` yolunu da korumanın dışına alırdı.
 - `allowlist`, hiç challenge görmeyecek istemci ağlarını alır; örneğin izleme
   sisteminiz ya da bir arama motorunun yayımladığı adres aralıkları. `ratelimit`
   rotaları ve kaynak sınırları bunlara da uygulanır.
@@ -443,13 +450,22 @@ konusunda farklı davranır; bu yüzden iki tür rota farklı eşleşir:
   karakterler (escape) çözülür, harfler büyük/küçük ayrımı yapılmadan karşılaştırılır,
   `\` işareti `/` olarak okunur, yol parametreleri (`;v=1`) atılır, art arda gelen
   eğik çizgiler birleştirilir ve nokta segmentleri çözülür. Çift kodlanmış yazımlar
-  ve Windows'un adlarda yok saydığı sondaki nokta ve boşluklar da eşleşir. Yani
-  `/API/x`, `//api/x`, `/%61pi/x`, `/x/../api/x`, `/%2561pi/x` ve `/api./x`
-  yollarının hepsi `/api/` rotasına düşer: korunan bir yolun bilinen başka yazımları
-  rotasından kaçamaz. Hâlâ kaçabilen birkaç yazım
+  da eşleşir; Windows'un adlarda yok saydığı kısımlar da öyle: sondaki nokta ve
+  boşluklar, baştaki boşluklar ve `::$DATA` gibi NTFS akış (stream) ekleri. Yani
+  `/API/x`, `//api/x`, `/%61pi/x`, `/x/../api/x`, `/%2561pi/x`, `/api./x`,
+  `/%20api/x` ve `/api::$DATA/x` yollarının hepsi `/api/` rotasına düşer: korunan bir
+  yolun bilinen başka yazımları rotasından kaçamaz. Hâlâ kaçabilen birkaç yazım
   [Tehdit modeli](#tehdit-modeli-ve-sınırlar) bölümünde listelenmiştir.
-- `pass` rotaları **ham** yolla birebir eşleşir: yolun ilk baytları, büyük/küçük harf
-  duyarlı olarak önekle aynı olmalıdır. Şüpheli bir yolla, yani nokta segmentleri,
+- **Front controller'lar.** Bir front controller arkasında çalışan PHP uygulamaları
+  (nginx `try_files ... /index.php` ile Symfony ya da Laravel) `/index.php/admin/x`
+  yolunu `/admin/x` olarak sunar. Bu yüzden `ratelimit` ve `challenge` rotaları,
+  baştaki bir `path_normalization.strip_prefixes` girdisi atılmış yolla da eşleşir
+  (varsayılan `["/index.php"]`; `[]` bunu kapatır); yani `/index.php/api/x` de
+  `/api/` rotasına düşer. Bu rotaların öneklerini o girdi olmadan yazın:
+  `/index.php/admin/` değil `/admin/`; ilki reddedilir. `pass` rotaları hiçbir şeyi
+  atmaz.
+- `pass` rotaları **ham** yolla eşleşir: bütün segmentler halinde, bayt bayt ve
+  büyük/küçük harf duyarlı olarak. Şüpheli bir yolla, yani nokta segmentleri,
   kodlanmış eğik çizgi ya da ters eğik çizgi, çift ya da alışılmadık kodlamalar
   içeren bir yolla (`/webhooks/../admin`, `/webhooks/%2e%2e/admin`,
   `/webhooks/%252e%252e/admin`) hiçbir zaman eşleşmezler; böylece bir `pass` öneki
@@ -457,6 +473,20 @@ konusunda farklı davranır; bu yüzden iki tür rota farklı eşleşir:
   karşılaştırılır ya da `challenge` eylemini alır. ASCII dışı karakter içeren yollar
   (`/webhooks/caf%C3%A9`) da şüpheli sayılır ve hiçbir `pass` rotasıyla eşleşmez.
 - Her iki durumda da uygulama, istek hedefini istemcinin gönderdiği haliyle alır.
+
+**Sıra.** Rotalar sırayla denenir ve ilk eşleşen kazanır; bu yüzden özel rotaları
+genel olanlardan önce yazın. `--check-config`, bir rotanın hiçbir zaman
+eşleşemeyeceği ya da bir `pass` rotasının sonraki bir rotanın yollarının başka bir
+yazımını kontrolsüz ileteceği bir tabloyu reddeder:
+
+```yaml
+routes:   # reddedilir: önce /api/ denenir ve /api/hooks/x yolunu alır
+  - { prefix: "/api/", action: ratelimit, per_ip_rps: 20 }
+  - { prefix: "/api/hooks/", action: pass }
+```
+
+`/api/hooks/` önce yazıldığında tablo geçerlidir. Kuralların tamamı
+[docs/CONFIG.md](docs/CONFIG.md#cross-key-rules) içinde (İngilizce).
 
 ### Zorluk seçimi
 
@@ -526,11 +556,13 @@ uygulanır: izin listesindeki istemciler ve `pass` rotaları da muaf değildir.
 | Anahtar                      | Varsayılan | Neyi sınırlar                                  | Sınıra ulaşınca |
 |------------------------------|------------|------------------------------------------------|-----------------|
 | `limits.max_connections`     | 4096       | açık istemci bağlantıları (yönetim API'si sayılmaz) | powgate yeni bağlantı kabul etmeyi bırakır; yeni bağlantılar biri kapanana kadar çekirdeğin kuyruğunda bekler |
-| `limits.per_block_in_flight` | 256        | bir IP bloğunun aynı anda iletilmekte olan istekleri | `Retry-After: 1` ile `429 rate_limited` |
+| `limits.per_block_in_flight` | 256        | bir istemci grubunun aynı anda iletilmekte olan istekleri | `Retry-After: 1` ile `429 rate_limited` |
 | `limits.max_tunnels`         | 1024       | aynı anda açık WebSocket (upgrade edilmiş) bağlantıları | `Retry-After: 30` ile `503 {"error":"too_many_tunnels"}` |
-| `limits.per_block_tunnels`   | 256        | bir IP bloğunun aynı anda açık WebSocket bağlantıları | aynı `503` |
+| `limits.per_block_tunnels`   | 256        | bir istemci grubunun aynı anda açık WebSocket bağlantıları | aynı `503` |
 | `timeouts.write_stall`       | 30s        | istemciye yazmanın en fazla ne kadar tıkalı kalabileceği | bağlantı kapatılır; server-sent events gibi sessiz akışlar etkilenmez |
 | `timeouts.tunnel_idle`       | 10m        | bir tünelin iki yönde de hiç bayt taşımadan ne kadar kalabileceği | tünel kapatılır |
+| `timeouts.upload_min_rate`   | 1024       | 10 saniyelik bir ek sürenin ardından bir istek gövdesinin bayt/saniye cinsinden en düşük ortalama hızı | `408 {"error":"request_timeout"}`; bağlantı kapatılır |
+| `timeouts.upload`            | kapalı     | bir istek gövdesinin toplamda en fazla ne kadar sürebileceği | `408`, ya da gövdeyi uygulama okumuyorsa `504` |
 
 - **Bellek:** En kötü durumda açık tutulan bir bağlantı yaklaşık 0,2 MB yer kaplar;
   4096 bağlantı yaklaşık 0,8 GB eder. Küçük bir sunucuda `limits.max_connections`
@@ -538,12 +570,20 @@ uygulanır: izin listesindeki istemciler ve `pass` rotaları da muaf değildir.
 - **Dosya tanımlayıcıları:** powgate bağlantı başına yaklaşık iki tane kullanır
   (istemci ve upstream); bu yüzden yaklaşık 2 × `limits.max_connections` açık
   dosyaya izin verin (`ulimit -n` ya da bir systemd biriminde `LimitNOFILE=`).
-- **Herkes tek bir IP bloğunda:** `trusted_proxies` ön proxy'nizle eşleşmiyorsa
-  bütün ziyaretçiler tek bir IP bloğu sayılır ve blok başına sınırları paylaşır.
-- **Yavaş yüklemeler:** `timeouts.upstream` (60 saniye) bir ilerleme zaman aşımıdır;
-  ilerlemeye devam eden yavaş bir yükleme başarıyla tamamlanır. İstemcinin istek
-  gövdesi bu süre boyunca durursa powgate `408 {"error":"request_timeout"}`,
-  uygulama bu süre içinde yanıt vermezse `504 {"error":"gateway_timeout"}` döner.
+- **İstemci grupları:** Blok başına sınırlar, IPv4 istemcilerde IP bloğunu (`/24`),
+  IPv6 istemcilerde `/64`'ü değil `/48`'i (`limits.ipv6_concurrency_prefix`) bir
+  grup sayar; çünkü tek bir IPv6 tahsisi binlerce `/64` içerir. Bir operatör
+  kullanıcılarınızın çoğuna aynı `/48`'den `/64`'ler veriyorsa bu kullanıcılar o
+  grubun yerlerini paylaşır: sınırları yükseltin ya da öneki 56 veya 64 yapın.
+- **Herkes tek bir grupta:** `trusted_proxies` ön proxy'nizle eşleşmiyorsa bütün
+  ziyaretçiler tek bir istemci grubu sayılır ve blok başına sınırları paylaşır.
+- **Yavaş yüklemeler:** `timeouts.upstream` (60 saniye) bir ilerleme zaman aşımıdır:
+  istek gövdesi en fazla bu kadar duraklayabilir (daha uzun bir duraklama
+  `408 {"error":"request_timeout"}` alır); uygulama bu süre içinde yanıt vermezse
+  powgate `504 {"error":"gateway_timeout"}` döner. Ayrıca
+  `timeouts.upload_min_rate`, istemci powgate'i toplam 10 saniye beklettikten sonra
+  gövdenin ortalama en az 1 KiB/s hızla gelmesini şart koşar; yalnızca istemciyi
+  bekleyerek geçen süre sayılır. `null` bu kontrolü kapatır.
 
 ### Kapatma
 
@@ -590,17 +630,41 @@ uygulamanızdan uzak tutar. Neyi yapmadığını da açıkça söylemek gerekir:
   (percent-encoding) üzerinde çalışır. Büyük/küçük harf dönüşümleri (bazı
   framework'lerin `i` saydığı noktasız `ı` gibi) ya da NFKC normalleştirmesi gibi
   Unicode hileleri kapsam dışıdır; aynı anda iki normalleştirme gerektiren yazımlar
-  (`/api%252e/x`) ve dörtten fazla katmanlı yüzde kodlaması da öyle. Böyle bir yazımı
+  (`/api%252e/x`), dörtten fazla katmanlı yüzde kodlaması, Windows 8.3 kısa adları
+  (`/administrator/` yerine `/ADMINI~1/`) ve baştaki bir `strip_prefixes` girdisi
+  olmayan front controller'lar (`/app/index.php/admin/`) da öyle. Böyle bir yazımı
   çözen bir uygulamanın önünde bir `ratelimit` ya da `challenge` rotası
-  atlanabilir; böyle yazımlar hiçbir `pass` rotasıyla eşleşmez. Ayrıntılar
+  atlanabilir; bir `pass` öneki ise yine de başka yollara ulaşmak için
+  kullanılamaz. Ayrıntılar
   [docs/PROTOCOL.md](docs/PROTOCOL.md#76-route-matching-and-suspicious-paths)
   içinde (İngilizce).
+- **Sorgu dizeleri (query string).** Rotalar yalnızca yola bakar, sorguya hiçbir
+  zaman bakmaz. Bir sorgu parametresine göre yönlendiren uygulamalar, örneğin
+  WordPress'in REST API'si (`/wp-json/wp/v2/users` için
+  `/?rest_route=/wp/v2/users`), bu yüzden yol üzerindeki bir rotanın kapsamına
+  girmez: böyle bir istek kendi yolunun eylemini alır, çoğunlukla hiçbir rotayla
+  eşleşmez. Bu durumda seviye 0'da bir `ratelimit` rotasının sınırına takılmaz,
+  koruma etkinken de her sayfa gibi challenge görür. Bu isteklere daha hassas
+  seviyeler uygulamak için `/` önekli ve kendi `adaptive` seviyeleri olan bir
+  `challenge` rotasını en son rota olarak ekleyin (önceki hiçbir rotanın eşleşmediği
+  her yolu kapsar; `adaptive` olmadan hiçbir şeyi değiştirmezdi) ya da genel
+  seviyelere güvenin. `/` için bir `ratelimit` rotası tanımlamayın: eşleşmeyen her
+  yolu korumanın dışına alırdı.
 - **IPv6 rotasyonu.** Tokenlar ve sınırlar IP bloklarına bağlıdır: varsayılan olarak
   IPv4 için /24, IPv6 için /64. Büyük IPv6 bloklarına sahip olanlar /64 blokları
   sürekli değiştirebilir (bir /48 içinde 65.536 tane vardır); bu, blok başına her
   bütçeyi katlar ve her bloğu yeni bir bağlam yapar. `cookie.ipv6_prefix: 56` ya da
   `48` ile daha kaba bağlayabilirsiniz; bedeli, daha fazla gerçek kullanıcının aynı
   gruba düşmesidir. Bellek her iki durumda da sınırlı kalır (`limits.max_keys`).
+  İşlenmekte olan istek ve tünel sınırları IPv6 istemcileri zaten `/48` düzeyinde
+  gruplar (bkz. [Kaynak sınırları](#kaynak-sınırları)); `/64` değiştirmek bu
+  sınırları katlamaz.
+- **Kimliği güvenilen proxy'ler belirler.** powgate `X-Forwarded-*`, istemci IP ve
+  benzeri başlıkları uygulamaya yalnızca `trusted_proxies` listesindeki
+  bağlantılardan iletir. Uygulamanız kimlik doğrulayan bir proxy'nin
+  `X-Forwarded-User` gibi kimlik başlıklarına güveniyorsa bu listeyi o başlıkları
+  koyan proxy'lerle sınırlı tutun: güvenilen başka bir bağlantı kendini herhangi bir
+  kullanıcı olarak tanıtabilir.
 - **CGNAT ve paylaşılan adresler.** Operatörlerin büyük ölçekli NAT'ı (CGNAT)
   arkasındaki kullanıcılar aynı IP bloğunu paylaşır. Tokenları paylaşmazlar (her
   tarayıcı kendi challenge'ını çözer), ama verify sınırını, `ratelimit` rotalarının

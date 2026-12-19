@@ -24,7 +24,8 @@ Contents:
 ## 1. Overview
 
 powgate sits between a TLS-terminating front proxy (Caddy, Nginx) and one
-application. While the protection level is 0 it forwards everything. When the
+application. While the protection level is 0 it forwards everything, within the
+limits of `ratelimit` routes and the concurrency caps (§7.4). When the
 adaptive engine raises the level, requests to protected routes need a cookie
 **token** that proves the browser solved a proof-of-work **challenge**.
 
@@ -558,6 +559,15 @@ Whenever the server needs a client context (the verify endpoint, and `challenge`
 routes at level ≥ 1) and cannot form one (§3.2), it answers `400` with
 `{"error":"bad_request"}`.
 
+Outside `/.powgate/`, a request in asterisk form (`OPTIONS *`), which has no path to
+route, and every `CONNECT` request also get `400` with `{"error":"bad_request"}`,
+before the route is looked up: they are neither forwarded nor counted by the
+adaptive engines. So does a path longer than 8 KiB (8192 bytes; the query does not
+count), with `414` and `{"error":"uri_too_long"}`, which bounds the work of route
+matching (§7.6). On both listeners, a request head larger than 64 KiB or with more
+than 100 header lines gets `431 Request Header Fields Too Large`, without a body,
+before any rule of this section.
+
 ### 7.2 Static assets
 
 The five asset files are embedded in the binary from `assets/` and served with:
@@ -637,6 +647,18 @@ the cap, which is why it applies only in row 5: on `challenge` routes, at `L ≥
 to verified traffic. No other row consumes rate-limit quota. No request header ever
 grants access: `Accept`, `Sec-Fetch-*` and `User-Agent` only choose between rows 6
 and 7 and between HTML and JSON bodies (§7.7), or enter the context.
+
+**Requests in flight.** A request that is to be forwarded (rows 1, 3 and 4, and rows
+2 and 5 once the limiter has admitted it, which spends its quota) first takes one
+of its client group's `limits.per_block_in_flight` places and holds it until the
+response is complete. If the group holds all of them, the request gets
+`429 rate_limited` with `Retry-After: 1` (§7.7) instead. This applies at every
+level, on `pass` routes and to allowlisted clients too. An upgrade request also
+needs a tunnel place (§7.8). Requests on reserved paths (§7.1) take no place. The
+**client group** of the concurrency caps is the client IP's IP block for IPv4 (§3.3,
+`cookie.ipv4_prefix`), and its network of `limits.ipv6_concurrency_prefix` bits
+(default 48) for IPv6: wider than the /64 of tokens, which one allocation holds by
+the thousands.
 
 Only requests with the `challenge` action (rows 3–7, including allowlisted ones) are
 reported to the adaptive engines; traffic on `pass` and `ratelimit` routes (rows
@@ -860,7 +882,7 @@ Vectors: `normalized_path_cases`, `path_variant_cases`, `suspicious_path_cases`,
 | Reason               | Cause                                                                 | `Retry-After`                                   |
 |----------------------|-----------------------------------------------------------------------|-------------------------------------------------|
 | `challenge_required` | decision `TooManyRequests`                                            | `30`                                            |
-| `rate_limited`       | a limiter refused: `RateLimitIp`, `RateLimitToken` (per-token limiter or per-IP-block cap), or the verify limiter | seconds until the refusing limiter would admit the next request, rounded up, at least 1 |
+| `rate_limited`       | a limiter refused: `RateLimitIp`, `RateLimitToken` (per-token limiter or per-IP-block cap), or the verify limiter; or the IP block holds all its `limits.per_block_in_flight` places (§7.4) | for a limiter, seconds until it would admit the next request, rounded up, at least 1; for requests in flight, `1` |
 
 The verify endpoint always answers with the JSON form. Every other `429` uses the
 **HTML form** when the request is navigation-like (§7.5), whatever its method, and
@@ -886,26 +908,51 @@ Retry-After: <seconds>
 <page headers of §7.3>
 ```
 
+powgate's other refusals and errors always use the JSON form above, with their own
+status and code and without `Retry-After` unless stated: those of the verify
+endpoint (§5.4), `400 bad_request` (§7.1),
+`403 forbidden` (§7.9), `404 not_found`, `405 method_not_allowed` (with `Allow`),
+`408 request_timeout` (the client's request body was too slow, §7.8),
+`414 uri_too_long` (§7.1), `500 internal_error` (the operating system's random
+number generator failed), `502 bad_gateway` and `504 gateway_timeout` (§7.8), and
+`503 too_many_tunnels` (with `Retry-After: 30`, §7.8). Only `431` (§7.1) has no
+body.
+
 ### 7.8 Forwarding
 
 For decision `Pass`, and for `RateLimitIp` / `RateLimitToken` when the limiter
-admits the request:
+admits the request, once the request holds a place among its client group's
+requests in flight (§7.4):
 
 * Method, request target (path and query) and body are forwarded unchanged; powgate
-  speaks HTTP/1.1 to the upstream given by `upstream`.
+  speaks HTTP/1.1 to the upstream given by `upstream`. An absolute-form target is
+  sent in origin form, and if the request has no `Host`, the target's host becomes
+  its `Host` header.
 * `Host` is forwarded as received.
 * Hop-by-hop headers are removed from requests and responses: `Connection`,
   `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`,
   `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`, and every header named in
-  `Connection`. Exception: for an upgrade request (`Connection` contains the token
-  `upgrade`, and `Upgrade` is present) `Connection: upgrade` and `Upgrade` are
-  forwarded; if the upstream answers `101`, powgate returns the `101` and then
-  copies bytes in both directions until either side closes (WebSocket).
+  `Connection` except `Host`. Upgrade requests keep `Connection: upgrade` and
+  `Upgrade` (see Upgrades below).
+* These request headers are always removed: `Expect` (powgate answers
+  `100-continue` itself, so an upstream that saw it could wait for a body that is
+  already on its way), `X-Original-URL` and `X-Rewrite-URL` (some frameworks route
+  by them, which would bypass the path that the gate judged), and `Forwarded`
+  (RFC 7239; applications behind powgate should rely on the `X-Forwarded-*` headers
+  below).
+* When the peer is not a trusted proxy (§3.1), these request headers are removed
+  too: every `X-Forwarded-*` header (powgate then sets its own `X-Forwarded-For`,
+  `X-Forwarded-Proto` and `X-Forwarded-Host`, below), every `X-Original-*` header,
+  `X-Host`, and the client-IP headers `X-Client-IP`, `True-Client-IP`, `Client-IP`,
+  `CF-Connecting-IP`, `Fastly-Client-IP` and `X-Cluster-Client-IP`. Applications
+  behind proxies believe these for the client's address, the original URL or host,
+  and the user that an authenticating proxy vouches for (`X-Forwarded-User`,
+  `X-Forwarded-Email`, `X-Forwarded-Groups`, `X-Forwarded-Client-Cert`). From a
+  trusted proxy they are passed on, apart from the three that powgate sets.
 * `X-Forwarded-For`: if the peer is trusted and the request has `X-Forwarded-For`
   field lines, those lines joined with `, ` and followed by `, <peer>`; otherwise
   exactly `<peer>` (an untrusted peer's `X-Forwarded-For` is dropped). `<peer>` is
-  the normalized TCP peer address. The `Forwarded` header (RFC 7239) is passed
-  through untouched; applications behind powgate should rely on `X-Forwarded-*`.
+  the normalized TCP peer address.
 * `X-Real-IP`: the client IP (§3.1), replacing every received `X-Real-IP` line.
 * `X-Forwarded-Proto`: the effective scheme (§3.2).
 * `X-Forwarded-Host`: the effective host (§3.2) as received, not lowercased;
@@ -916,13 +963,48 @@ admits the request:
 * Responses, including `text/event-stream`, are streamed without buffering.
   powgate adds no headers to proxied responses.
 * If the upstream cannot be reached or fails before sending a response head:
-  `502` with `{"error":"bad_gateway"}`. If no response head arrives within
-  `timeouts.upstream`: `504` with `{"error":"gateway_timeout"}`. Both with
-  `Cache-Control: no-store`.
+  `502` with `{"error":"bad_gateway"}`.
+* Until the response head arrives, three limits apply. When one runs out while
+  powgate waits for the client's next piece of body, the client is the slow side:
+  `408` with `{"error":"request_timeout"}`, the upstream request is abandoned, and
+  the client connection is closed, as its body was not read to the end. Otherwise
+  the upstream is: `504` with `{"error":"gateway_timeout"}`.
+  * `timeouts.upstream` is a progress timeout: its deadline lies that long after the
+    latest progress, which is sending the request (connecting included), each piece
+    of the request body passed on, and the end of the body.
+  * `timeouts.upload_min_rate` (unless `null`) bounds the time that the client may
+    keep powgate waiting for the body, in all, to 10 seconds or `received ÷ rate`
+    seconds, whichever is longer, where `received` is the body bytes delivered so
+    far. Only waiting for the client counts, not time in which the upstream does
+    not read. Running out of it is always the client's fault (`408`).
+  * `timeouts.upload` (if set): the body must be complete that long after
+    forwarding started.
+
+**Upgrades.** A request is an upgrade request iff it is HTTP/1.1, some element of
+its `Connection` lines is `upgrade` (case-insensitive), it has at least one
+`Upgrade` line, and no element of its `Upgrade` lines is `h2c`. Such a request
+keeps `Connection: upgrade` and its `Upgrade` lines. Before it is forwarded, it
+takes one of the `limits.max_tunnels` places and one of its client group's (§7.4)
+`limits.per_block_tunnels` places; without them it gets `503` with
+`{"error":"too_many_tunnels"}` and `Retry-After: 30`, always as JSON. If the
+upstream answers `101`, powgate returns the `101` and copies bytes in both
+directions until either side closes, nothing moves in either direction for
+`timeouts.tunnel_idle`, or shutdown starts (§7.10); the tunnel holds its places,
+and its connection's place under `limits.max_connections`, until then. A `101` in
+answer to any other request becomes `502`.
+
+An offer of `h2c` is not forwarded as an upgrade: the request goes upstream as a
+plain request, without `Upgrade` and the headers that `Connection` names (such as
+`HTTP2-Settings`), because an HTTP/2 connection through powgate would carry
+requests that the gate never sees.
 
 ### 7.9 Admin API
 
-Served only on `admin_listen` (a loopback address), without authentication.
+Served only on `admin_listen`, which is unset (disabled) by default and must be a
+loopback address. There is no authentication: the `Host` check below only stops
+web pages that use DNS rebinding, so every local process can use the API, and so can
+a server-side request forgery (SSRF) bug in another service on the same machine.
+Connections to it do not count against `limits.max_connections` (§7.10).
 
 Every request is first checked for a loopback `Host`: the first `Host` field line
 must be, case-insensitively, `localhost`, `127.0.0.1` or `[::1]`, optionally
@@ -932,13 +1014,34 @@ dot). Otherwise, including when `Host` is absent, the answer is `403` with
 no-store`). This keeps a web page whose DNS name was rebound to `127.0.0.1` from
 switching protection off. Vectors: `admin_host_cases`.
 
-| Request        | Response                                                                           |
-|----------------|------------------------------------------------------------------------------------|
-| `GET /healthz` | `200`, `text/plain; charset=utf-8`, body `ok\n`                                    |
-| `GET /status`  | `200`, `application/json`: mode, levels and metrics of every engine, limiter statistics (informational; the shape may change before 1.0) |
-| `PUT /mode`    | body `off`, `auto` or `always` (surrounding ASCII whitespace ignored): `204`, effective immediately; anything else `400 {"error":"bad_request"}` |
+| Request                         | Response                                                                           |
+|---------------------------------|------------------------------------------------------------------------------------|
+| `GET /healthz`, `HEAD /healthz` | `200`, `text/plain; charset=utf-8`, `Cache-Control: no-store`, body `ok\n`         |
+| `GET /status`, `HEAD /status`   | `200`, `application/json`, `Cache-Control: no-store`: `version`, `uptime_secs`, `mode`; level, difficulty and metrics of the global engine (`global`) and of every route engine (`routes`); limiter statistics (`limiters`); and `connections`: `open` and `max` (connections of the proxy listener, `limits.max_connections`), `tunnels` and `max_tunnels`, `requests_in_flight` and `blocks_in_flight` (forwarded requests in flight and the IP blocks they come from). Informational; the shape may change before 1.0 |
+| `PUT /mode`                     | a body of at most 64 bytes, received within `timeouts.header_read`: `off`, `auto` or `always`, case-sensitive, surrounding ASCII whitespace ignored, whatever the `Content-Type`. `204`, effective immediately but not saved (a restart uses `mode` from the configuration); a change of mode is logged at `warn`. Any other body: `400 {"error":"bad_request"}` |
 
-Other paths: `404`; other methods on these paths: `405` with `Allow`.
+A `HEAD` request gets the status and headers without a body. Other paths: `404`;
+other methods on these paths: `405` with `Allow`.
+
+### 7.10 Connections and shutdown
+
+* The proxy listener holds at most `limits.max_connections` connections, upgraded
+  ones included. At the cap it stops accepting, and new connections wait in the
+  kernel's accept queue until one closes. The admin listener is not counted.
+* A connection must deliver a complete request head within `timeouts.header_read`
+  of being accepted, or of the first byte of a later request, and is closed after
+  `timeouts.idle` without a request.
+* A write to the client that stays blocked for `timeouts.write_stall` (the client
+  does not read what powgate has for it) closes the connection, in every phase and
+  in tunnels. A connection with nothing to send never stalls, however quiet it is.
+  On Linux, client sockets get `TCP_NOTSENT_LOWAT` (16 KiB), so that a write blocks
+  only once the client has stopped reading, not while a large kernel send buffer
+  drains (CONFIG.md, `timeouts.write_stall`).
+* **Shutdown.** On SIGTERM or SIGINT, powgate closes its listeners, closes idle
+  keep-alive connections and tunnels at once, and lets every other connection
+  finish the request it is serving for at most 10 seconds; then it closes the
+  connections that are still open, such as server-sent event streams. A second
+  signal ends the wait at once.
 
 ## 8. Security notes
 
@@ -964,18 +1067,44 @@ Other paths: `404`; other methods on these paths: `405` with `Allow`.
 * **IP blocks.** Binding to a /24 or /64 (not to one address) tolerates address
   changes within a network but re-challenges users who switch networks. Users
   behind one CGNAT address share an IP block but not tokens; they do share the
-  verify limit, `ratelimit` route limits and the per-block cap for verified traffic
-  (§7.4), which is why the defaults for these are generous.
+  verify limit, `ratelimit` route limits, the per-block cap for verified traffic
+  (§7.4) and the per-block caps on requests in flight and tunnels (§7.4, §7.8),
+  which is why the defaults for these are generous.
 * **IPv6 rotation (known limitation).** Holders of large IPv6 allocations can rotate
   /64 blocks (a /48 contains 65 536 of them, a /32 over four billion), which
   multiplies every per-block budget and makes each block a fresh context.
   Operators who see this can bind more coarsely with `cookie.ipv6_prefix: 56` or
   `48`, at the price of grouping more legitimate users. Limiter memory stays
   bounded either way: each limiter holds at most `limits.max_keys` keys, and new
-  keys beyond that share one overflow bucket.
+  keys beyond that share one overflow bucket. The concurrency caps do not depend on
+  `cookie.ipv6_prefix`: they group IPv6 clients by `limits.ipv6_concurrency_prefix`
+  (default /48, §7.4), so rotating /64s does not multiply them.
 * **No exemption by headers.** Allowlisting is by client network only and exempts
-  from the challenge, not from `ratelimit` routes (§7.4); the client IP comes only
-  from the peer and trusted proxies (§3.1).
+  from the challenge, not from `ratelimit` routes (§7.4) or the concurrency caps;
+  the client IP comes only from the peer and trusted proxies (§3.1).
+* **Trusted proxies.** Every peer in `trusted_proxies` chooses the client address
+  that powgate believes, and with it the IP block, the allowlist status and the
+  context that tokens are bound to; it is also the only kind of peer whose
+  forwarding, client-IP and identity headers reach the application (§7.8). An entry
+  broader than the front proxy, such as a container network, lets every host that
+  can connect from it do the same; with an allowlist, that is a complete bypass of
+  the gate, and an application that believes `X-Forwarded-User` from an
+  authenticating proxy would believe it from them too. List single addresses. A
+  list that misses the front proxy makes all visitors one IP block.
+* **Concurrency.** The caps on connections, requests in flight and tunnels (§7.4,
+  §7.8, §7.10) bound what one client group, and all clients together, can hold
+  open, at every level and on every route. A client that stops reading is cut off
+  by `timeouts.write_stall`, one that uploads too slowly by
+  `timeouts.upload_min_rate` (after a 10-second grace), and an idle tunnel by
+  `timeouts.tunnel_idle`.
+* **Escalation timing.** Levels change only at the one-second ticks: a burst before
+  the first tick reaches the application, and a pulsing attack gets through briefly
+  whenever it resumes after the level dropped. The engines count traffic, not
+  sources, so one client can hold the level up for every visitor. Tunnels opened
+  before the level rose stay open while they carry traffic.
+* **Admin API.** Unauthenticated (§7.9): open to every local process and to
+  server-side request forgery in other services on the machine. The `Host` check
+  only stops DNS rebinding from web pages.
 * **Paths.** `pass` routes match only the exact spelling of their prefix, and the
   suspicious-path rule (§7.6) keeps them from being used to reach other paths
   through dot-segments, encoded slashes, backslashes, double encoding, IIS `%u`
@@ -985,8 +1114,16 @@ Other paths: `404`; other methods on these paths: `405` with `Allow`.
   reach (Unicode case folding and normalization, spellings that need two of the
   forms, and the first-match order between protecting routes) is listed under
   Limits in §7.6.
+* **Query strings.** Routes judge the path only (§7.6). An application that routes
+  by a query parameter (WordPress's `/?rest_route=`) serves such requests outside
+  the route of the path they name: they get the route of their own path, usually
+  none.
 * **Cookie.** `HttpOnly`, `SameSite=Lax`, host-only, `Secure` over HTTPS. The
-  token cookie is never forwarded upstream.
+  token cookie is never forwarded upstream. A sibling subdomain can set cookies of
+  the same name for the parent domain; as only the first 8 token cookies are
+  checked (§6.4), 8 of them sent before the real one hide it, and the visitor is
+  challenged again and again. A `__Host-` cookie name prevents this on sites served
+  only over HTTPS (`cookie.name` in CONFIG.md).
 
 ## 9. Test vectors
 

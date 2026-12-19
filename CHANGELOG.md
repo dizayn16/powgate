@@ -69,31 +69,53 @@ Hardening from a security review of the server, before the first release:
 - Concurrency caps, which also apply to allowlisted clients and `pass` routes:
   `limits.max_connections` (default 4096; at the cap powgate stops accepting and
   new connections wait in the kernel's queue), `limits.per_block_in_flight` (256
-  forwarded requests per IP block at once; beyond it `429 rate_limited` with
+  forwarded requests per client group at once; beyond it `429 rate_limited` with
   `Retry-After: 1`), and `limits.max_tunnels` (1024) and `limits.per_block_tunnels`
   (256) for WebSocket connections (beyond either, `503 {"error":"too_many_tunnels"}`
-  with `Retry-After: 30`). `/status` reports them in a new `connections` object.
+  with `Retry-After: 30`). `/status` reports them in a new `connections` object. The
+  per-block caps group IPv6 clients by `limits.ipv6_concurrency_prefix` (default
+  `/48`, not the `/64` of tokens), so that one allocation cannot take every place by
+  rotating `/64`s.
 - `timeouts.write_stall` (default 30 s) closes a connection whose writes to the
   client stay blocked that long; quiet streams such as server-sent events are not
-  affected. `timeouts.tunnel_idle` (default 10 min) closes a tunnel that carries no
-  bytes in either direction for that long.
-- `timeouts.upstream` is a progress timeout: a slow upload that keeps moving
-  succeeds. When the client's request body stalls, the answer is
-  `408 {"error":"request_timeout"}`; when the upstream is slow to answer, it is still
-  `504`.
+  affected. On Linux, client sockets get `TCP_NOTSENT_LOWAT` (16 KiB), so that the
+  timeout tracks what the client actually reads. `timeouts.tunnel_idle` (default
+  10 min) closes a tunnel that carries no bytes in either direction for that long.
+- `timeouts.upstream` is a progress timeout. When the client's request body stalls,
+  the answer is `408 {"error":"request_timeout"}`; when the upstream is slow to
+  answer, it is still `504`. `timeouts.upload_min_rate` (default 1024 bytes/s,
+  `null` turns it off) makes a forwarded request body average at least that rate,
+  counting only the time spent waiting for the client, after a 10-second grace; the
+  optional `timeouts.upload` limits a body's total time. A body that is too slow
+  gets `408`, its upstream request is abandoned and its connection closed.
 - Forwarded requests: `Expect`, `X-Original-URL`, `X-Rewrite-URL` and `Forwarded` are
-  always removed; `X-Forwarded-Port`, `X-Forwarded-Prefix`, `X-Forwarded-Server`,
-  `X-Forwarded-Ssl` and `X-Forwarded-Scheme` are kept only from trusted proxies.
-  `h2c` upgrade offers are refused (the request is forwarded as plain HTTP/1.1).
-  `OPTIONS *` and `CONNECT` get `400`, request heads over 64 KiB or 100 header lines
-  `431`.
+  always removed. From peers that are not trusted proxies, every other
+  `X-Forwarded-*` header (identity headers such as `X-Forwarded-User` included),
+  every `X-Original-*` header, `X-Host` and the client-IP headers (`True-Client-IP`,
+  `CF-Connecting-IP` and others) are removed too. `h2c` upgrade offers are refused
+  (the request is forwarded as plain HTTP/1.1). `OPTIONS *` and `CONNECT` get `400`,
+  paths over 8 KiB `414 {"error":"uri_too_long"}` (before route matching), request
+  heads over 64 KiB or 100 header lines `431`.
 - Route matching: `ratelimit` and `challenge` routes match a normalized path
   (escapes decoded, case-insensitive, `\` read as `/`, path parameters dropped,
-  slashes merged, dot-segments removed, and double-encoded and Windows
-  trailing-dot and trailing-space variants), so other spellings of a path cannot
-  escape them. `pass` routes match the raw path exactly (byte prefix,
-  case-sensitive) and never match a suspicious path (dot-segments, encoded slashes
-  or backslashes, double or unusual encodings, non-ASCII characters). The request
+  slashes merged, dot-segments removed, double-encoded spellings, and the Windows
+  variants: trailing dots and spaces, leading spaces and NTFS `::$DATA` stream
+  suffixes), so other spellings of a path cannot escape them. They also match
+  behind a leading front controller listed in the new
+  `path_normalization.strip_prefixes` (default `["/index.php"]`, so
+  `/index.php/admin/x` counts as `/admin/x`), and a prefix that ends in `/` also
+  covers the bare directory (`/admin/` covers `/admin`); otherwise they stay plain
+  string prefixes. `pass` routes match the raw path in whole segments and
+  case-sensitively (`/oauth/callback` matches the callback, with any query, and
+  `/oauth/callback/x`, but not `/oauth/callback-x`), never strip a front
+  controller, and never match a suspicious path (dot-segments, encoded slashes or
+  backslashes, double or unusual encodings, non-ASCII characters). The request
   target is forwarded unchanged.
+- Route table validation: `--check-config` and startup reject a route that could
+  never match, a `ratelimit` or `challenge` route that an earlier `pass` route would
+  reach first under another spelling, a `pass` route made dead by an earlier
+  `ratelimit` or `challenge` route, a `ratelimit` or `challenge` prefix that starts
+  with a strip prefix (write `/admin/`, not `/index.php/admin/`), a suspicious `pass`
+  prefix, and a `%` in a prefix that is not followed by two hex digits.
 
 [Unreleased]: https://github.com/dizayn16/powgate/commits/main

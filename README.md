@@ -291,17 +291,21 @@ these headers:
 - It sets `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host` and
   `X-Real-IP` (the client address it resolved). Values that a client sends are only
   taken over from a trusted proxy.
-- It always removes `Expect`, `X-Original-URL`, `X-Rewrite-URL` and `Forwarded`, and
-  passes on `X-Forwarded-Port`, `X-Forwarded-Prefix`, `X-Forwarded-Server`,
-  `X-Forwarded-Ssl` and `X-Forwarded-Scheme` only from a trusted proxy.
+- It always removes `Expect`, `X-Original-URL`, `X-Rewrite-URL` and `Forwarded`.
+- From peers that are not trusted proxies, it also removes every other
+  `X-Forwarded-*` header, every `X-Original-*` header, `X-Host`, and client-IP
+  headers such as `True-Client-IP` and `CF-Connecting-IP`. A trusted proxy's are
+  passed on. This matters if your application believes identity headers from an
+  authenticating proxy, such as `X-Forwarded-User` or `X-Forwarded-Email` from
+  oauth2-proxy: only a peer listed in `trusted_proxies` can send them.
 - It removes its own cookie and the hop-by-hop headers (`Connection`, `Keep-Alive`,
   `Transfer-Encoding`, `Upgrade` and the others).
 
 WebSocket upgrades work over HTTP/1.1. Offers of an `h2c` upgrade are refused: the
 request goes upstream as a plain HTTP/1.1 request, because HTTP/2 through a tunnel
 would carry requests that the gate never sees. `OPTIONS *` and `CONNECT` requests
-get `400`, and request heads larger than 64 KiB or with more than 100 header lines
-get `431`.
+get `400`, paths longer than 8 KiB `414` (the query does not count), and request
+heads larger than 64 KiB or with more than 100 header lines `431`.
 
 ### Docker
 
@@ -372,6 +376,7 @@ keys are errors, so a typo never falls back to a default silently.
 | `mode`                               | `off`, `auto` or `always`                                     |
 | `adaptive`                           | window, cooldown, hysteresis, levels (difficulty, thresholds) |
 | `routes`                             | what to do with which paths                                   |
+| `path_normalization`                 | path prefixes that the application strips before routing (front controllers) |
 | `limits`                             | rate limits per token, per IP block and for verification; caps on connections, requests in flight and tunnels |
 | `cookie`, `challenge`                | cookie name, token lifetime, IP block sizes, challenge lifetime |
 | `allowlist`                          | client networks that are never challenged                     |
@@ -383,9 +388,9 @@ prefix in order, change that:
 ```yaml
 routes:
   # Called by other servers or by cross-site form posts: never challenge.
-  - { prefix: "/webhooks/", action: pass }          # /webhooks/github, ...
-  - { prefix: "/oauth/callback/", action: pass }    # /oauth/callback/google, ...
-  - { prefix: "/payments/notify/", action: pass }   # /payments/notify/<provider>
+  - { prefix: "/webhooks/", action: pass }
+  - { prefix: "/oauth/callback", action: pass }
+  - { prefix: "/payments/notify", action: pass }
   # An API for apps and scripts: a per-IP-block rate limit instead of a challenge.
   - { prefix: "/api/", action: ratelimit, per_ip_rps: 20, burst: 40 }
   # An expensive page with its own, more sensitive levels.
@@ -407,13 +412,14 @@ routes:
 - **Use `ratelimit` for APIs** that apps, scripts and integrations call. They get a
   per-IP-block limit (`per_ip_rps`, `burst`) and `429` beyond it, but never a
   challenge, and they do not influence the protection level.
-- **End prefixes with `/`.** A prefix matches every path that starts with it, so
-  `/webhooks` would also match `/webhooks-admin`. A prefix that ends in `/` does not
-  match the path without it: `/webhooks/` does not match `/webhooks` or
-  `/webhooks?id=1`, so put such endpoints under a directory. This matters for `pass`
-  and `ratelimit` routes, which take requests away from the gate. A `challenge`
-  route may leave the slash out, as `/search` does above: matching more paths only
-  protects more of them, and `/search/` would miss the page `/search?q=…` itself.
+- **Prefixes work differently per action.** A `pass` prefix matches whole path
+  segments: `/oauth/callback` matches the callback itself, whatever its query, and
+  `/oauth/callback/x`, but not `/oauth/callback-x`; `/webhooks/`, with its slash,
+  matches only what lies below it. A `ratelimit` or `challenge` prefix is a plain
+  string prefix, deliberately broad: `/search` also covers `/searchable`, and a
+  prefix that ends in `/` also covers the bare directory (`/api/` covers `/api`).
+  End `ratelimit` prefixes with `/`: these routes never challenge, so `/api` would
+  also take `/api-admin` away from the gate.
 - `allowlist` takes client networks that are never challenged, such as your
   monitoring or a search engine's published address ranges. `ratelimit` routes
   and the resource limits still apply to them.
@@ -424,14 +430,22 @@ same path, so the two kinds of route match differently:
 - `ratelimit` and `challenge` routes match a **normalized** path: escapes are
   decoded, letters compared case-insensitively, `\` read as `/`, path parameters
   (`;v=1`) dropped, repeated slashes merged and dot-segments resolved. Double-encoded
-  spellings and the trailing dots and spaces that Windows ignores in names match
-  too. So `/API/x`, `//api/x`, `/%61pi/x`, `/x/../api/x`, `/%2561pi/x` and
-  `/api./x` all get the `/api/` route: the usual other spellings of a protected path
-  do not escape its route. The few that still do are listed under
-  [Threat model](#threat-model-and-limitations).
-- `pass` routes match the **raw** path exactly: its first bytes must equal the
-  prefix, case-sensitively. They never match a suspicious path, one with
-  dot-segments, encoded slashes or backslashes, or double or unusual encodings
+  spellings match too, and so do the parts of names that Windows ignores: trailing
+  dots and spaces, leading spaces and NTFS stream suffixes such as `::$DATA`. So
+  `/API/x`, `//api/x`, `/%61pi/x`, `/x/../api/x`, `/%2561pi/x`, `/api./x`,
+  `/%20api/x` and `/api::$DATA/x` all get the `/api/` route: the usual other
+  spellings of a protected path do not escape its route. The few that still do are
+  listed under [Threat model](#threat-model-and-limitations).
+- **Front controllers.** PHP applications behind a front controller (Symfony or
+  Laravel with nginx `try_files ... /index.php`) serve `/index.php/admin/x` as
+  `/admin/x`. `ratelimit` and `challenge` routes therefore also match a path with a
+  leading `path_normalization.strip_prefixes` entry removed (default
+  `["/index.php"]`; `[]` turns this off), so `/index.php/api/x` gets the `/api/`
+  route. Write their prefixes without the entry: `/admin/`, not
+  `/index.php/admin/`, which is rejected. `pass` routes never strip anything.
+- `pass` routes match the **raw** path: whole segments, byte by byte and
+  case-sensitively. They never match a suspicious path, one with dot-segments,
+  encoded slashes or backslashes, or double or unusual encodings
   (`/webhooks/../admin`, `/webhooks/%2e%2e/admin`, `/webhooks/%252e%252e/admin`), so
   a `pass` prefix cannot be used to reach other paths. Such a request is matched
   against the other routes, or gets the `challenge` action. Paths with non-ASCII
@@ -439,6 +453,20 @@ same path, so the two kinds of route match differently:
   `pass` route.
 - Either way the application receives the request target exactly as the client sent
   it.
+
+**Order.** Routes are tried in order and the first match wins, so list specific
+routes before broad ones. `--check-config` rejects a table in which a route could
+never match, or in which a `pass` route would forward, unchecked, another spelling
+of a later route's paths:
+
+```yaml
+routes:   # rejected: /api/ is tried first and takes /api/hooks/x
+  - { prefix: "/api/", action: ratelimit, per_ip_rps: 20 }
+  - { prefix: "/api/hooks/", action: pass }
+```
+
+With `/api/hooks/` listed first, the table is valid.
+[docs/CONFIG.md](docs/CONFIG.md#cross-key-rules) has the complete rules.
 
 ### Choosing difficulty
 
@@ -503,23 +531,33 @@ clients and `pass` routes are not exempt.
 | Key                          | Default | Caps                                           | At the cap |
 |------------------------------|---------|------------------------------------------------|------------|
 | `limits.max_connections`     | 4096    | open client connections (the admin API is not counted) | powgate stops accepting; new connections wait in the kernel's queue until one closes |
-| `limits.per_block_in_flight` | 256     | forwarded requests of one IP block at once     | `429 rate_limited` with `Retry-After: 1` |
+| `limits.per_block_in_flight` | 256     | forwarded requests of one client group at once | `429 rate_limited` with `Retry-After: 1` |
 | `limits.max_tunnels`         | 1024    | WebSocket (upgraded) connections at once       | `503 {"error":"too_many_tunnels"}` with `Retry-After: 30` |
-| `limits.per_block_tunnels`   | 256     | WebSocket connections of one IP block at once  | the same `503` |
+| `limits.per_block_tunnels`   | 256     | WebSocket connections of one client group at once | the same `503` |
 | `timeouts.write_stall`       | 30s     | how long a write to a client may stay blocked  | the connection is closed; quiet streams such as server-sent events are not affected |
 | `timeouts.tunnel_idle`       | 10m     | how long a tunnel may carry no bytes in either direction | the tunnel is closed |
+| `timeouts.upload_min_rate`   | 1024    | slowest average rate of a request body, in bytes per second, after a 10-second grace | `408 {"error":"request_timeout"}`, and the connection is closed |
+| `timeouts.upload`            | off     | longest time a request body may take in all    | `408`, or `504` if the application is not reading it |
 
 - **Memory:** in the worst case a held connection takes about 0.2 MB, so 4096 of
   them take about 0.8 GB. On a small server, lower `limits.max_connections`.
 - **File descriptors:** powgate needs about two per connection (client and
   upstream), so allow about 2 × `limits.max_connections` open files (`ulimit -n`, or
   `LimitNOFILE=` in a systemd unit).
-- **One IP block for everyone:** if `trusted_proxies` does not match your front
-  proxy, all visitors count as one IP block and share the per-block caps.
-- **Slow uploads:** `timeouts.upstream` (60 seconds) is a progress timeout, so a
-  slow upload that keeps moving succeeds. If the client's request body stops for
-  that long, powgate answers `408 {"error":"request_timeout"}`; if the application
-  takes that long to answer, `504 {"error":"gateway_timeout"}`.
+- **Client groups:** the per-block caps count an IPv4 client's IP block (`/24`) and
+  an IPv6 client's `/48` (`limits.ipv6_concurrency_prefix`), not its `/64`, as one
+  allocation holds thousands of `/64`s. If a carrier gives many of your users `/64`s
+  from one `/48`, they share its places: raise the caps, or set the prefix to 56 or
+  64.
+- **One group for everyone:** if `trusted_proxies` does not match your front proxy,
+  all visitors count as one client group and share the per-block caps.
+- **Slow uploads:** `timeouts.upstream` (60 seconds) is a progress timeout: a
+  request body may pause for up to that long (a longer pause gets
+  `408 {"error":"request_timeout"}`), and if the application takes that long to
+  answer, powgate answers `504 {"error":"gateway_timeout"}`. In addition,
+  `timeouts.upload_min_rate` makes a body average at least 1 KiB/s once the client
+  has kept powgate waiting for 10 seconds; only the time spent waiting for the
+  client counts. `null` turns that check off.
 
 ### Shutdown
 
@@ -561,17 +599,36 @@ from your application. What it does not do matters just as much:
 - **Unusual path spellings.** Path normalization works on ASCII and
   percent-encoding. Unicode tricks, such as case folding (a dotless `ı` that some
   frameworks treat as `i`) or NFKC normalization, are out of scope, and so are
-  spellings that need two normalizations at once (`/api%252e/x`) or more than four
-  levels of percent-encoding. Against an application that resolves such a spelling,
-  a `ratelimit` or `challenge` route can be missed; such spellings never match a
-  `pass` route. The details are in
+  spellings that need two normalizations at once (`/api%252e/x`), more than four
+  levels of percent-encoding, Windows 8.3 short names (`/ADMINI~1/` for
+  `/administrator/`) and front controllers that are not a leading `strip_prefixes`
+  entry (`/app/index.php/admin/`). Against an application that resolves such a
+  spelling, a `ratelimit` or `challenge` route can be missed; a `pass` prefix still
+  cannot be used to reach other paths. The details are in
   [docs/PROTOCOL.md](docs/PROTOCOL.md#76-route-matching-and-suspicious-paths).
+- **Query strings.** Routes match the path, never the query. Applications that route
+  by a query parameter, such as WordPress's REST API (`/?rest_route=/wp/v2/users`
+  for `/wp-json/wp/v2/users`), are therefore not covered by a route on the path:
+  such a request gets the action of its own path, usually none. It then skips a
+  `ratelimit` route's limit at level 0, and while the gate is active it is
+  challenged like any page. To give these requests more sensitive levels, add a
+  `challenge` route for `/` with its own `adaptive` levels as the last route (it
+  covers every path that no earlier route matches; without `adaptive` it would
+  change nothing), or rely on the global levels. Do not put a `ratelimit` route on
+  `/`: it would take every unmatched path away from the gate.
 - **IPv6 rotation.** Tokens and limits are bound to IP blocks: /24 for IPv4 and /64
   for IPv6 by default. Holders of large IPv6 allocations can rotate /64 blocks (a /48
   contains 65 536 of them), which multiplies every per-block budget and makes each
   block a fresh context. You can bind more coarsely with `cookie.ipv6_prefix: 56` or
   `48`, at the price of grouping more legitimate users together. Memory stays
-  bounded either way (`limits.max_keys`).
+  bounded either way (`limits.max_keys`). The caps on requests in flight and tunnels
+  already group IPv6 clients by `/48` (see [Resource limits](#resource-limits)), so
+  rotating `/64`s does not multiply those.
+- **Trusted proxies decide identity.** powgate passes `X-Forwarded-*`, client-IP and
+  similar headers to the application only from peers in `trusted_proxies`. If your
+  application believes identity headers such as `X-Forwarded-User` from an
+  authenticating proxy, keep that list to the proxies that set them: any other
+  trusted peer could claim to be any user.
 - **CGNAT and shared addresses.** Users behind one carrier-grade NAT address share an
   IP block. They do not share tokens (every browser solves its own challenge), but
   they share the verify limit, the limits of `ratelimit` routes, the per-block cap
