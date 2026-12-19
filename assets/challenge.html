@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="{{POWGATE_LANG}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Just a moment… · Bir saniye…</title>
+<link rel="stylesheet" href="/.powgate/challenge.css">
+<link rel="icon" href="/.powgate/favicon.svg" type="image/svg+xml">
+<script id="powgate-challenge" type="application/json">{{POWGATE_CHALLENGE}}</script>
+<script src="/.powgate/sha256.js" defer></script>
+<script src="/.powgate/challenge.js" defer></script>
+</head>
+<body>
+<main class="pg-card">
+<h1 class="pg-title"><span lang="en">Just a moment…</span><span lang="tr">Bir saniye…</span></h1>
+<p class="pg-lead" lang="en">We are checking that you are using a real browser. This takes a few seconds.</p>
+<p class="pg-lead" lang="tr">Gerçek bir tarayıcı kullandığınızı kontrol ediyoruz. Bu birkaç saniye sürer.</p>
+<div id="powgate-working" class="pg-working" hidden>
+<span class="pg-spinner" aria-hidden="true"></span>
+<progress id="powgate-progress" class="pg-progress" max="1" value="0"></progress>
+<span id="powgate-elapsed" class="pg-elapsed" aria-hidden="true"></span>
+</div>
+<p id="powgate-status" class="pg-status" role="status" aria-live="polite" aria-atomic="true"></p>
+<button id="powgate-reload" class="pg-button" type="button" aria-describedby="powgate-status" hidden><span lang="en">Reload</span><span lang="tr">Yeniden yükle</span></button>
+<noscript>
+<p class="pg-notice" lang="en">Please turn on JavaScript and reload this page. While this site is under heavy load, it checks that visitors use a real browser.</p>
+<p class="pg-notice" lang="tr">Lütfen JavaScript'i açın ve bu sayfayı yeniden yükleyin. Bu site yoğun trafik altındayken ziyaretçilerin gerçek bir tarayıcı kullandığını kontrol ediyor.</p>
+</noscript>
+</main>
+</body>
+</html>
