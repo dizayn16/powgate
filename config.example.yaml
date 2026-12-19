@@ -1,0 +1,69 @@
+# powgate example configuration. Every key is documented in docs/CONFIG.md.
+# Values shown are the defaults unless the comment says otherwise.
+
+# Proxy listener; the TLS front proxy (Caddy/Nginx) connects here.
+listen: "127.0.0.1:8080"
+
+# The application (required). Plain http:// only in v0.1.
+upstream: "http://127.0.0.1:3000"
+
+# Admin API: GET /healthz, GET /status, PUT /mode. Loopback only.
+# Default: null (disabled).
+admin_listen: "127.0.0.1:9090"
+
+# Peers whose X-Forwarded-For / -Host / -Proto headers are believed.
+trusted_proxies: ["127.0.0.1/32", "::1/128"]
+
+# HMAC secret file (at least 32 bytes). POWGATE_SECRET takes precedence.
+# Without either, a random secret is generated at startup (tokens then do not
+# survive restarts). Default: null.
+secret_file: "/etc/powgate/secret"
+
+# off | auto | always (changeable at runtime through the admin API).
+mode: auto
+
+cookie:
+  name: powgate
+  ttl: 30m          # counted from the challenge timestamp
+  ipv4_prefix: 24   # tokens are bound to this IPv4 network size
+  ipv6_prefix: 64   # and this IPv6 network size
+
+challenge:
+  ttl: 5m
+
+limits:
+  per_token_rps: 50
+  per_token_burst: 200
+  per_block_rps: 300        # all tokens of one IP block together; null disables
+  per_block_burst: 600
+  verify_per_ip_per_min: 300
+  max_keys: 100000          # per limiter; beyond it new keys share one bucket
+
+adaptive:
+  window: 10s
+  cooldown: 5m
+  hysteresis: 0.7
+  max_bits: 22
+  levels:
+    - { bits: 16, rps: 200, not_found_per_sec: 30 }   # level 1
+    - { bits: 20, rps: 800 }                          # level 2
+
+# First matching prefix wins; unmatched requests use the challenge action.
+# Default: [] (the entries below are examples).
+routes:
+  - { prefix: "/api/", action: ratelimit, per_ip_rps: 20, burst: 40 }
+  - { prefix: "/webhooks/", action: pass }
+  - prefix: "/search"
+    action: challenge
+    adaptive:
+      levels:
+        - { bits: 16, rps: 30 }
+
+# Client networks that are never challenged (ratelimit routes still apply).
+# Default: [].
+allowlist: []
+
+timeouts:
+  header_read: 10s
+  upstream: 60s
+  idle: 5m

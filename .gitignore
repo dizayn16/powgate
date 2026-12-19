@@ -1,0 +1,21 @@
+# Rust build output
+/target
+
+# Local configuration and secrets (config.example.yaml is the tracked template)
+/config.yaml
+/secret
+*.secret
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# The JavaScript tests use no npm packages; keep accidental installs out
+node_modules/
+
+# Python bytecode (docs/vectors/gen_vectors.py)
+__pycache__/
+*.pyc

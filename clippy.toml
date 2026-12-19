@@ -1,0 +1,3 @@
+# `src/lib.rs` warns on `unwrap()` so that request-handling code cannot panic on
+# unexpected input; tests may unwrap freely.
+allow-unwrap-in-tests = true
