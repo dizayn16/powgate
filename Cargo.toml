@@ -16,7 +16,6 @@ unsafe_code = "forbid"
 
 [dependencies]
 anyhow = "1.0.105"
-axum = "0.8.9"
 base64 = "0.23.1"
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
@@ -27,7 +26,7 @@ hmac = "0.13.0"
 http = "1.6.0"
 http-body-util = { version = "0.1.5", features = ["channel"] }
 hyper = { version = "1.13.1", features = ["http1", "server", "client"] }
-hyper-util = { version = "0.1.22", features = ["tokio", "client-legacy", "http1", "server", "server-graceful", "service"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "client-legacy", "http1"] }
 ipnet = { version = "2.12.3", features = ["serde"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde-saphyr = { version = "3.1.0", default-features = false, features = ["deserialize"] }
@@ -36,10 +35,15 @@ sha2 = "0.11.3"
 subtle = "2.6.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["full"] }
-tower = { version = "0.5.3", features = ["util"] }
-tower-http = { version = "0.7.1", features = ["limit", "timeout", "trace"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 [dev-dependencies]
 proptest = "1.12.0"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+# Kept explicitly: a panic in one request task must not abort the whole process.
+panic = "unwind"
