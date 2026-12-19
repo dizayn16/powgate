@@ -1,8 +1,8 @@
 //! Checks the `policy` module against `docs/vectors/vectors.json`, the executable
 //! form of PROTOCOL.md §7.4–§7.7 and §7.9 produced by the independent Python
 //! reference (`docs/vectors/gen_vectors.py`): `decision_cases`,
-//! `navigation_cases` (both `expected` and `wants_html`), `suspicious_path_cases`,
-//! `route_match_cases` and `admin_host_cases`.
+//! `navigation_cases` (both `expected` and `wants_html`), `normalized_path_cases`,
+//! `suspicious_path_cases`, `route_match_cases` and `admin_host_cases`.
 //!
 //! Every case is checked; an unknown route, action, token status or decision
 //! string fails the test instead of being skipped.
@@ -14,7 +14,7 @@ use powgate::adaptive::Requirement;
 use powgate::config::{ActionKind, Route, RouteAction};
 use powgate::policy::{
     Decision, Facts, RouteMatch, decide, is_loopback_host, is_navigation, is_suspicious_path,
-    match_route, wants_html,
+    match_route, normalize_path, wants_html,
 };
 use powgate::token::{TokenStatus, VerifiedToken};
 use serde_json::Value;
@@ -198,9 +198,21 @@ fn navigation_cases() {
 }
 
 #[test]
+fn normalized_path_cases() {
+    let v = vectors();
+    for case in cases(&v, "normalized_path_cases", 47) {
+        let path = bytes(&case["path"]);
+        let expected = bytes(&case["expected"]);
+        assert_eq!(*normalize_path(&path), *expected, "{case}");
+        // The normal form is its own normal form.
+        assert_eq!(*normalize_path(&expected), *expected, "{case}");
+    }
+}
+
+#[test]
 fn suspicious_path_cases() {
     let v = vectors();
-    for case in cases(&v, "suspicious_path_cases", 26) {
+    for case in cases(&v, "suspicious_path_cases", 44) {
         let path = bytes(&case["path"]);
         assert_eq!(
             is_suspicious_path(&path),
@@ -213,28 +225,32 @@ fn suspicious_path_cases() {
 #[test]
 fn route_match_cases() {
     let v = vectors();
-    let table = &v["route_match_cases"];
-    let routes: Vec<Route> = cases(table, "routes", 4)
-        .iter()
-        .map(|r| Route {
-            prefix: str_of(r, "prefix").to_owned(),
-            action: match action(str_of(r, "action")) {
-                ActionKind::Pass => RouteAction::Pass,
-                ActionKind::RateLimit => RouteAction::RateLimit {
-                    per_ip_rps: NonZeroU32::new(20).expect("non-zero"),
-                    burst: NonZeroU32::new(40).expect("non-zero"),
+    // (number of routes, number of cases) of each route table.
+    let sizes = [(4, 35), (4, 17), (3, 13)];
+    let tables = cases(&v, "route_match_cases", sizes.len());
+    for (table, (n_routes, n_cases)) in tables.iter().zip(sizes) {
+        let routes: Vec<Route> = cases(table, "routes", n_routes)
+            .iter()
+            .map(|r| Route {
+                prefix: str_of(r, "prefix").to_owned(),
+                action: match action(str_of(r, "action")) {
+                    ActionKind::Pass => RouteAction::Pass,
+                    ActionKind::RateLimit => RouteAction::RateLimit {
+                        per_ip_rps: NonZeroU32::new(20).expect("non-zero"),
+                        burst: NonZeroU32::new(40).expect("non-zero"),
+                    },
+                    ActionKind::Challenge => RouteAction::Challenge { adaptive: None },
                 },
-                ActionKind::Challenge => RouteAction::Challenge { adaptive: None },
-            },
-        })
-        .collect();
-    for case in cases(table, "cases", 13) {
-        let path = bytes(&case["path"]);
-        assert_eq!(
-            match_route(&path, &routes),
-            route_match(&case["expected"]),
-            "{case}"
-        );
+            })
+            .collect();
+        for case in cases(table, "cases", n_cases) {
+            let path = bytes(&case["path"]);
+            assert_eq!(
+                match_route(&path, &routes),
+                route_match(&case["expected"]),
+                "{case} with {routes:?}"
+            );
+        }
     }
 }
 
