@@ -50,6 +50,7 @@
 //! (cheap to clone, shared state) to [`KeyedLimiter::with_clock`] /
 //! [`RateLimits::with_clock`] and advance it explicitly.
 
+use std::fmt;
 use std::hash::Hash;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
@@ -236,6 +237,10 @@ where
     last_capacity_cleanup: AtomicU64,
     /// When the last "limiter is full" warning was logged, or [`NEVER`].
     last_full_warning: AtomicU64,
+    /// "Limiter is full" warnings logged so far (at most one a minute). Counted
+    /// where they are logged, whatever `tracing` subscriber receives them, so tests
+    /// can check the rate without capturing log output.
+    full_warnings: AtomicU64,
     /// Checks made against the overflow bucket. One increment per request, so it
     /// cannot realistically wrap.
     overflow_hits: AtomicU64,
@@ -274,6 +279,7 @@ where
             origin,
             last_capacity_cleanup: AtomicU64::new(NEVER),
             last_full_warning: AtomicU64::new(NEVER),
+            full_warnings: AtomicU64::new(0),
             overflow_hits: AtomicU64::new(0),
         }
     }
@@ -337,12 +343,14 @@ where
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
         if claim(&self.last_full_warning, now, FULL_WARNING_INTERVAL_NANOS) {
+            self.full_warnings.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
-                "rate limiter {} is full (limits.max_keys = {}): new keys share one \
-                 overflow bucket until old keys expire ({} overflow checks so far)",
-                self.name,
-                self.max_keys,
-                hits,
+                "{}",
+                FullWarning {
+                    name: &self.name,
+                    max_keys: self.max_keys,
+                    overflow_hits: hits,
+                }
             );
         }
         Slot::Overflow
@@ -359,6 +367,26 @@ where
             .now()
             .duration_since(self.origin)
             .as_u64()
+    }
+}
+
+/// The text of the "limiter is full" warning (step 4 of the module docs).
+struct FullWarning<'a> {
+    /// The limiter's name.
+    name: &'a str,
+    max_keys: usize,
+    /// Overflow-bucket checks so far, this one included.
+    overflow_hits: u64,
+}
+
+impl fmt::Display for FullWarning<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "rate limiter {} is full (limits.max_keys = {}): new keys share one overflow \
+             bucket until old keys expire ({} overflow checks so far)",
+            self.name, self.max_keys, self.overflow_hits,
+        )
     }
 }
 
@@ -572,7 +600,6 @@ mod tests {
 
     use crate::config::BlockLimit;
     use governor::clock::FakeRelativeClock;
-    use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
 
     const OK: Admission = Admission::Admitted;
@@ -874,69 +901,41 @@ mod tests {
         assert_eq!(r.stats().per_token, 1);
     }
 
-    /// Collects what a `tracing` subscriber writes.
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Captured {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
+    #[test]
+    fn full_limiter_warns_at_most_once_a_minute() {
+        // Counted where the warning is logged, not from captured log output: a
+        // thread-local subscriber can miss it whenever another test thread is the
+        // first to reach the `warn!` (`tracing` then caches that callsite as
+        // disabled for the whole process).
+        let warnings =
+            |l: &KeyedLimiter<u64, FakeRelativeClock>| l.full_warnings.load(Ordering::Relaxed);
+        // One per hour: no key goes stale during the test.
+        let clock = FakeRelativeClock::default();
+        let l = KeyedLimiter::with_clock("route[7]", Quota::per_hour(nz(1)), nzu(1), clock.clone());
+        let mut warnings_after_each_step = Vec::new();
+        assert_eq!(l.check(&1), OK);
+        warnings_after_each_step.push(warnings(&l));
+        for (advance, key) in [(0, 2), (59, 3), (1, 4), (59, 5), (0, 6), (1, 7)] {
+            clock.advance(Duration::from_secs(advance));
+            let _ = l.check(&key);
+            warnings_after_each_step.push(warnings(&l));
         }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
-        type Writer = Captured;
-
-        fn make_writer(&'a self) -> Captured {
-            self.clone()
-        }
-    }
-
-    impl Captured {
-        fn lines(&self) -> Vec<String> {
-            String::from_utf8_lossy(&self.0.lock().unwrap())
-                .lines()
-                .map(str::to_owned)
-                .collect()
-        }
+        assert_eq!(l.overflow_hits(), 6);
+        // Warnings at t = 0, 60 and 120 s.
+        assert_eq!(warnings_after_each_step, [0, 1, 1, 2, 2, 2, 3]);
     }
 
     #[test]
-    fn full_limiter_warns_at_most_once_a_minute() {
-        let logs = Captured::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .without_time()
-            .finish();
-        let warnings_after_each_step = tracing::subscriber::with_default(subscriber, || {
-            // One per hour: no key goes stale during the test.
-            let clock = FakeRelativeClock::default();
-            let l: KeyedLimiter<u64, _> =
-                KeyedLimiter::with_clock("route[7]", Quota::per_hour(nz(1)), nzu(1), clock.clone());
-            let mut counts = Vec::new();
-            assert_eq!(l.check(&1), OK);
-            counts.push(logs.lines().len());
-            for (advance, key) in [(0, 2), (59, 3), (1, 4), (59, 5), (0, 6), (1, 7)] {
-                clock.advance(Duration::from_secs(advance));
-                let _ = l.check(&key);
-                counts.push(logs.lines().len());
-            }
-            assert_eq!(l.overflow_hits(), 6);
-            counts
-        });
-        // Warnings at t = 0, 60 and 120 s.
-        assert_eq!(warnings_after_each_step, [0, 1, 1, 2, 2, 2, 3]);
-        let lines = logs.lines();
-        assert!(lines.iter().all(|line| line.contains("WARN")), "{lines:?}");
-        assert!(
-            lines[0].contains("rate limiter route[7] is full (limits.max_keys = 1)"),
-            "{lines:?}"
+    fn full_warning_text() {
+        let warning = FullWarning {
+            name: "route[7]",
+            max_keys: 1,
+            overflow_hits: 3,
+        };
+        assert_eq!(
+            warning.to_string(),
+            "rate limiter route[7] is full (limits.max_keys = 1): new keys share one overflow \
+             bucket until old keys expire (3 overflow checks so far)"
         );
     }
 
