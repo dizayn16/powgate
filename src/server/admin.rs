@@ -72,6 +72,8 @@ fn status(state: &State) -> Response<ResBody> {
         })
         .collect();
     let limits = state.limits.stats();
+    let capacity = &state.capacity;
+    let (requests_in_flight, blocks_in_flight) = capacity.in_flight_stats();
     let body = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_secs": state.started.elapsed().as_secs(),
@@ -88,6 +90,14 @@ fn status(state: &State) -> Response<ResBody> {
             "verify_keys": limits.verify,
             "route_keys": limits.routes,
             "overflow_hits": limits.overflow_hits,
+        },
+        "connections": {
+            "open": capacity.open_connections(),
+            "max": capacity.max_connections(),
+            "tunnels": capacity.open_tunnels(),
+            "max_tunnels": capacity.max_tunnels(),
+            "requests_in_flight": requests_in_flight,
+            "blocks_in_flight": blocks_in_flight,
         },
     });
     let mut response = Response::new(ResBody::full(body.to_string()));

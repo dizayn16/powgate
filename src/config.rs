@@ -172,6 +172,19 @@ pub struct LimitsConfig {
     /// Most keys one limiter holds before new keys share its overflow bucket.
     /// Default 100 000, range 1..=10 000 000.
     pub max_keys: NonZeroUsize,
+    /// Most connections the proxy listener serves at once (upgraded connections
+    /// included; the admin listener is not counted). At the limit powgate stops
+    /// accepting until a connection closes. Default 4096, range 1..=1 000 000.
+    pub max_connections: NonZeroUsize,
+    /// Most forwarded requests of one IP block in flight at once, from forwarding
+    /// until the response is complete. Default 256, range 1..=1 000 000.
+    pub per_block_in_flight: NonZeroUsize,
+    /// Most upgraded (WebSocket) connections at once. Default 1024, range
+    /// 1..=1 000 000.
+    pub max_tunnels: NonZeroUsize,
+    /// Most upgraded connections of one IP block at once. Default 256, range
+    /// 1..=1 000 000.
+    pub per_block_tunnels: NonZeroUsize,
 }
 
 /// The per-IP-block cap for verified traffic (`limits.per_block_rps` /
@@ -198,6 +211,10 @@ impl Default for LimitsConfig {
             per_block: Some(DEFAULT_PER_BLOCK),
             verify_per_ip_per_min: const { nonzero(300) },
             max_keys: const { nonzero_usize(100_000) },
+            max_connections: const { nonzero_usize(4096) },
+            per_block_in_flight: const { nonzero_usize(256) },
+            max_tunnels: const { nonzero_usize(1024) },
+            per_block_tunnels: const { nonzero_usize(256) },
         }
     }
 }
@@ -338,14 +355,23 @@ pub struct TimeoutsConfig {
     /// Maximum time to receive a complete request head once a request has started
     /// (slow-header protection). Default 10 s, range 1s..=5m.
     pub header_read: Duration,
-    /// Maximum time from sending a request upstream until the upstream response
-    /// head arrives (connect included). Response bodies are streamed and not
-    /// limited. Default 60 s, range 1s..=1h.
+    /// How long powgate waits for the upstream without progress: from sending a
+    /// request (connecting included), from each piece of the request body passed on,
+    /// and from the end of the request body, until the response head arrives. So a
+    /// slow upload that keeps moving is not cut. Response bodies are streamed and
+    /// not limited. Default 60 s, range 1s..=1h.
     pub upstream: Duration,
     /// Maximum idle time of a client connection between requests. Default 5
     /// minutes (longer than the upstream keep-alive of Nginx and Caddy, so that
     /// powgate is not the side that closes a connection being reused). Range 1s..=1h.
     pub idle: Duration,
+    /// How long a write to a client may stay blocked (the client does not read)
+    /// before the connection is closed. Quiet connections are not affected.
+    /// Default 30 s, range 1s..=1h.
+    pub write_stall: Duration,
+    /// How long an upgraded (WebSocket) connection may carry no bytes in either
+    /// direction before it is closed. Default 10 minutes, range 1s..=24h.
+    pub tunnel_idle: Duration,
 }
 
 impl Default for TimeoutsConfig {
@@ -354,6 +380,8 @@ impl Default for TimeoutsConfig {
             header_read: Duration::from_secs(10),
             upstream: Duration::from_secs(60),
             idle: Duration::from_secs(5 * 60),
+            write_stall: Duration::from_secs(30),
+            tunnel_idle: Duration::from_secs(10 * 60),
         }
     }
 }
@@ -735,6 +763,10 @@ struct RawLimits {
     per_block_burst: Slot<i64>,
     verify_per_ip_per_min: Slot<i64>,
     max_keys: Slot<i64>,
+    max_connections: Slot<i64>,
+    per_block_in_flight: Slot<i64>,
+    max_tunnels: Slot<i64>,
+    per_block_tunnels: Slot<i64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -783,12 +815,16 @@ struct RawTimeouts {
     header_read: Slot<String>,
     upstream: Slot<String>,
     idle: Slot<String>,
+    write_stall: Slot<String>,
+    tunnel_idle: Slot<String>,
 }
 
 /// Upper bound of every rate and burst setting.
 const MAX_RATE: u32 = 1_000_000;
 /// Upper bound of `limits.max_keys`.
 const MAX_LIMITER_KEYS: usize = 10_000_000;
+/// Upper bound of the concurrency limits (`limits.max_connections`, ...).
+const MAX_CONCURRENCY: usize = 1_000_000;
 /// Most entries of `trusted_proxies`.
 const MAX_TRUSTED_PROXIES: usize = 1024;
 /// Most entries of `allowlist`.
@@ -819,8 +855,10 @@ const WINDOW_RANGE: DurationRange = (secs(1), secs(300));
 const COOLDOWN_RANGE: DurationRange = (secs(1), secs(86_400));
 /// `timeouts.header_read`: 1s to 5m.
 const HEADER_READ_RANGE: DurationRange = (secs(1), secs(300));
-/// `timeouts.upstream` and `timeouts.idle`: 1s to 1h.
+/// `timeouts.upstream`, `timeouts.idle` and `timeouts.write_stall`: 1s to 1h.
 const TIMEOUT_RANGE: DurationRange = (secs(1), secs(3_600));
+/// `timeouts.tunnel_idle`: 1s to 24h.
+const TUNNEL_IDLE_RANGE: DurationRange = (secs(1), secs(86_400));
 
 fn invalid(key: impl Into<String>, message: impl Into<String>) -> ConfigError {
     ConfigError::Invalid {
@@ -858,6 +896,13 @@ fn int_in<T: TryFrom<i64>>(key: &str, value: i64, min: i64, max: i64) -> Result<
 fn rate(key: &str, value: i64) -> Result<NonZeroU32, ConfigError> {
     let value: u32 = int_in(key, value, 1, MAX_RATE.into())?;
     NonZeroU32::new(value).ok_or_else(|| invalid(key, "must not be 0"))
+}
+
+/// A concurrency limit: `1..=MAX_CONCURRENCY`.
+fn concurrency(key: &str, value: i64) -> Result<NonZeroUsize, ConfigError> {
+    let max = i64::try_from(MAX_CONCURRENCY).unwrap_or(i64::MAX);
+    let value: usize = int_in(key, value, 1, max)?;
+    NonZeroUsize::new(value).ok_or_else(|| invalid(key, "must not be 0"))
 }
 
 /// A duration string in `min..=max`; with `whole_seconds`, sub-second parts are
@@ -1214,6 +1259,32 @@ fn limits(slot: Slot<RawLimits>) -> Result<LimitsConfig, ConfigError> {
         limits.max_keys =
             NonZeroUsize::new(keys).ok_or_else(|| invalid("limits.max_keys", "must not be 0"))?;
     }
+    for (slot, key, target) in [
+        (
+            raw.max_connections,
+            "limits.max_connections",
+            &mut limits.max_connections,
+        ),
+        (
+            raw.per_block_in_flight,
+            "limits.per_block_in_flight",
+            &mut limits.per_block_in_flight,
+        ),
+        (
+            raw.max_tunnels,
+            "limits.max_tunnels",
+            &mut limits.max_tunnels,
+        ),
+        (
+            raw.per_block_tunnels,
+            "limits.per_block_tunnels",
+            &mut limits.per_block_tunnels,
+        ),
+    ] {
+        if let Some(v) = slot.value(key)? {
+            *target = concurrency(key, v)?;
+        }
+    }
     Ok(limits)
 }
 
@@ -1505,6 +1576,20 @@ fn timeouts(slot: Slot<RawTimeouts>) -> Result<TimeoutsConfig, ConfigError> {
             false,
             timeouts.idle,
         )?;
+        timeouts.write_stall = duration_or(
+            raw.write_stall,
+            "timeouts.write_stall",
+            TIMEOUT_RANGE,
+            false,
+            timeouts.write_stall,
+        )?;
+        timeouts.tunnel_idle = duration_or(
+            raw.tunnel_idle,
+            "timeouts.tunnel_idle",
+            TUNNEL_IDLE_RANGE,
+            false,
+            timeouts.tunnel_idle,
+        )?;
     }
     Ok(timeouts)
 }
@@ -1578,6 +1663,19 @@ mod tests {
                 Duration::from_secs(60),
                 Duration::from_secs(300)
             )
+        );
+        assert_eq!(
+            (t.write_stall, t.tunnel_idle),
+            (Duration::from_secs(30), Duration::from_secs(600))
+        );
+        assert_eq!(
+            (
+                l.max_connections.get(),
+                l.per_block_in_flight.get(),
+                l.max_tunnels.get(),
+                l.per_block_tunnels.get()
+            ),
+            (4096, 256, 1024, 256)
         );
         assert_eq!(DEFAULT_LISTEN.to_string(), "127.0.0.1:8080");
         assert_eq!(
@@ -1839,6 +1937,13 @@ mod tests {
             ("challenge: {ttl: ~}", "challenge.ttl"),
             ("limits: {per_token_rps: ~}", "limits.per_token_rps"),
             ("limits: {max_keys: ~}", "limits.max_keys"),
+            ("limits: {max_connections: ~}", "limits.max_connections"),
+            (
+                "limits: {per_block_in_flight: ~}",
+                "limits.per_block_in_flight",
+            ),
+            ("limits: {max_tunnels: ~}", "limits.max_tunnels"),
+            ("limits: {per_block_tunnels: ~}", "limits.per_block_tunnels"),
             ("adaptive: {hysteresis: ~}", "adaptive.hysteresis"),
             ("adaptive: {levels: ~}", "adaptive.levels"),
             (
@@ -1859,6 +1964,8 @@ mod tests {
             ),
             ("routes: [{prefix: ~, action: pass}]", "routes[0].prefix"),
             ("timeouts: {idle: ~}", "timeouts.idle"),
+            ("timeouts: {write_stall: ~}", "timeouts.write_stall"),
+            ("timeouts: {tunnel_idle: ~}", "timeouts.tunnel_idle"),
         ] {
             rejects(&with(extra), key);
         }
@@ -1969,6 +2076,29 @@ mod tests {
             ("limits: {max_keys: 0}", "limits.max_keys"),
             ("limits: {max_keys: 10000001}", "limits.max_keys"),
             ("limits: {max_keys: -1}", "limits.max_keys"),
+            ("limits: {max_connections: 0}", "limits.max_connections"),
+            (
+                "limits: {max_connections: 1000001}",
+                "limits.max_connections",
+            ),
+            (
+                "limits: {per_block_in_flight: 0}",
+                "limits.per_block_in_flight",
+            ),
+            (
+                "limits: {per_block_in_flight: 1000001}",
+                "limits.per_block_in_flight",
+            ),
+            ("limits: {max_tunnels: 0}", "limits.max_tunnels"),
+            ("limits: {max_tunnels: 1000001}", "limits.max_tunnels"),
+            (
+                "limits: {per_block_tunnels: -1}",
+                "limits.per_block_tunnels",
+            ),
+            (
+                "limits: {per_block_tunnels: 1000001}",
+                "limits.per_block_tunnels",
+            ),
             ("adaptive: {window: 0s}", "adaptive.window"),
             ("adaptive: {window: 301s}", "adaptive.window"),
             ("adaptive: {cooldown: 0s}", "adaptive.cooldown"),
@@ -1986,6 +2116,11 @@ mod tests {
             ("timeouts: {upstream: 3601s}", "timeouts.upstream"),
             ("timeouts: {idle: 999ms}", "timeouts.idle"),
             ("timeouts: {idle: 61m}", "timeouts.idle"),
+            ("timeouts: {write_stall: 999ms}", "timeouts.write_stall"),
+            ("timeouts: {write_stall: 3601s}", "timeouts.write_stall"),
+            ("timeouts: {tunnel_idle: 999ms}", "timeouts.tunnel_idle"),
+            ("timeouts: {tunnel_idle: 86401s}", "timeouts.tunnel_idle"),
+            ("timeouts: {tunnel_idle: 600}", "timeouts.tunnel_idle"),
         ] {
             rejects(&with(extra), key);
         }
@@ -2050,6 +2185,45 @@ mod tests {
             (Duration::from_secs(300), Duration::from_secs(1))
         );
         assert_eq!((a.hysteresis, a.max_bits), (0.0001, 8));
+
+        let l = parse(&with(
+            "limits: {max_connections: 1, per_block_in_flight: 1, max_tunnels: 1, \
+             per_block_tunnels: 1}",
+        ))
+        .limits;
+        assert_eq!(
+            (
+                l.max_connections.get(),
+                l.per_block_in_flight.get(),
+                l.max_tunnels.get(),
+                l.per_block_tunnels.get()
+            ),
+            (1, 1, 1, 1)
+        );
+        let l = parse(&with(
+            "limits: {max_connections: 1000000, per_block_in_flight: 1000000, \
+             max_tunnels: 1000000, per_block_tunnels: 1000000}",
+        ))
+        .limits;
+        assert_eq!(
+            (
+                l.max_connections.get(),
+                l.per_block_in_flight.get(),
+                l.max_tunnels.get(),
+                l.per_block_tunnels.get()
+            ),
+            (1_000_000, 1_000_000, 1_000_000, 1_000_000)
+        );
+        let t = parse(&with("timeouts: {write_stall: 1s, tunnel_idle: 24h}")).timeouts;
+        assert_eq!(
+            (t.write_stall, t.tunnel_idle),
+            (Duration::from_secs(1), Duration::from_secs(86_400))
+        );
+        let t = parse(&with("timeouts: {write_stall: 1h, tunnel_idle: 1s}")).timeouts;
+        assert_eq!(
+            (t.write_stall, t.tunnel_idle),
+            (Duration::from_secs(3600), Duration::from_secs(1))
+        );
 
         let t = parse(&with("timeouts: {header_read: 1s, upstream: 1h, idle: 1h}")).timeouts;
         assert_eq!(

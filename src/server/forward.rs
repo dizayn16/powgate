@@ -1,28 +1,31 @@
 //! Forwarding to the upstream (PROTOCOL.md §7.8).
 
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use http::header::{
-    CONNECTION, COOKIE, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER,
-    TRANSFER_ENCODING, UPGRADE,
+    CONNECTION, COOKIE, EXPECT, FORWARDED, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE,
+    TRAILER, TRANSFER_ENCODING, UPGRADE,
 };
 use http::request::Parts;
 use http::uri::{PathAndQuery, Scheme as UriScheme};
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri, Version};
 use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
-use hyper_util::rt::TokioIo;
-use tokio::sync::watch;
 
+use super::ConnInfo;
 use super::body::ResBody;
+use super::capacity::TunnelSlot;
 use super::headers::{
-    KEEP_ALIVE, PROXY_CONNECTION, X_FORWARDED_FOR, X_FORWARDED_HOST, X_FORWARDED_PROTO, X_REAL_IP,
-    lines,
+    KEEP_ALIVE, PROXY_CONNECTION, X_FORWARDED_FOR, X_FORWARDED_HOST, X_FORWARDED_PORT,
+    X_FORWARDED_PREFIX, X_FORWARDED_PROTO, X_FORWARDED_SCHEME, X_FORWARDED_SERVER, X_FORWARDED_SSL,
+    X_ORIGINAL_URL, X_REAL_IP, X_REWRITE_URL, lines,
 };
 use super::respond;
 use super::state::State;
+use super::tunnel::Tunnel;
+use super::upload::{self, Expired, UploadBody, UploadClock};
 use super::visitor::{Visitor, target_host};
-use super::{Stage, stopping};
 use crate::adaptive::Event;
 use crate::clientip::{Scheme, trim_sp_htab};
 use crate::policy::RouteMatch;
@@ -40,6 +43,27 @@ const HOP_BY_HOP: [HeaderName; 9] = [
     TRAILER,
     TRANSFER_ENCODING,
     UPGRADE,
+];
+
+/// Request headers that never reach the upstream:
+///
+/// * `Expect`: powgate answers `100-continue` itself; passing it on would let the
+///   upstream wait for a body that powgate already sends, or treat the body as the
+///   next request after answering early (a desync on a pooled connection);
+/// * `X-Original-URL`, `X-Rewrite-URL`: some frameworks route by them, which would
+///   bypass the path that the gate judged;
+/// * `Forwarded`: applications should rely on the `X-Forwarded-*` headers that
+///   powgate sets.
+const ALWAYS_STRIPPED: [HeaderName; 4] = [EXPECT, X_ORIGINAL_URL, X_REWRITE_URL, FORWARDED];
+
+/// Forwarding headers that powgate does not set; passed on only from a trusted
+/// proxy.
+const TRUSTED_ONLY: [HeaderName; 5] = [
+    X_FORWARDED_PORT,
+    X_FORWARDED_PREFIX,
+    X_FORWARDED_SERVER,
+    X_FORWARDED_SSL,
+    X_FORWARDED_SCHEME,
 ];
 
 /// What the forwarding headers say about the client, computed before the request
@@ -88,22 +112,46 @@ pub(crate) fn origin_target(uri: &Uri) -> Option<PathAndQuery> {
     }
 }
 
-/// Forwards a request upstream and returns the upstream's response (streamed), or
-/// `502`/`504` when no response head arrives.
+/// An upgrade request on its way upstream.
+struct PendingTunnel {
+    /// Its `Upgrade` lines.
+    protocols: Vec<HeaderValue>,
+    /// The client side of the connection, available after a `101`.
+    client: Option<OnUpgrade>,
+    slot: TunnelSlot,
+}
+
+/// Forwards a request upstream and returns the upstream's response (streamed);
+/// `502` or `504` when no response head arrives (`408` when the client's body
+/// stalls), and `503` for an upgrade request over the tunnel caps.
 pub(crate) async fn forward(
     state: &State,
-    stop: &watch::Receiver<Stage>,
+    conn: &ConnInfo,
     mut parts: Parts,
     body: Incoming,
     target: PathAndQuery,
     forwarding: Forwarding,
 ) -> Response<ResBody> {
-    let upgrade = upgrade_offer(&parts);
-    let client_upgrade = match upgrade {
-        Some(_) => parts.extensions.remove::<OnUpgrade>(),
+    let tunnel = match upgrade_offer(&parts) {
+        Some(protocols) => {
+            let Some(slot) = state.capacity.tunnel(forwarding.visitor.block.key()) else {
+                tracing::debug!("upgrade refused: tunnel limit reached");
+                return respond::too_many_tunnels();
+            };
+            Some(PendingTunnel {
+                protocols,
+                client: parts.extensions.remove::<OnUpgrade>(),
+                slot,
+            })
+        }
         None => None,
     };
-    rewrite_request_headers(&mut parts.headers, &forwarding, state, upgrade);
+    rewrite_request_headers(
+        &mut parts.headers,
+        &forwarding,
+        state,
+        tunnel.as_ref().map(|tunnel| tunnel.protocols.as_slice()),
+    );
     // The target goes upstream in origin form, so the host of an absolute-form
     // target without `Host` moves into the header (RFC 9112 §3.2.2).
     if !parts.headers.contains_key(HOST)
@@ -123,11 +171,15 @@ pub(crate) async fn forward(
     parts.uri = uri;
     parts.version = Version::HTTP_11;
     parts.extensions.clear();
+    let clock = UploadClock::new();
+    let (body, abort) = UploadBody::new(body, Arc::clone(&clock));
     let request = Request::from_parts(parts, body);
 
-    let upstream = tokio::time::timeout(
-        state.config.timeouts.upstream,
+    let upstream = upload::response_head(
         state.client.request(request),
+        &clock,
+        abort,
+        state.config.timeouts.upstream,
     );
     let mut response = match upstream.await {
         Ok(Ok(response)) => response,
@@ -135,9 +187,13 @@ pub(crate) async fn forward(
             tracing::debug!("upstream request failed: {error}");
             return respond::json_error(StatusCode::BAD_GATEWAY, "bad_gateway");
         }
-        Err(_) => {
+        Err(Expired::Upstream) => {
             tracing::debug!("upstream response head timed out");
             return respond::json_error(StatusCode::GATEWAY_TIMEOUT, "gateway_timeout");
+        }
+        Err(Expired::Client) => {
+            tracing::debug!("the client stalled its request body");
+            return respond::request_timeout();
         }
     };
     state.adaptive.record(
@@ -146,16 +202,29 @@ pub(crate) async fn forward(
     );
 
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-        let Some(client_upgrade) = client_upgrade else {
+        let Some(PendingTunnel {
+            client: Some(client),
+            slot,
+            ..
+        }) = tunnel
+        else {
             tracing::debug!("upstream switched protocols without an upgrade request");
             return respond::json_error(StatusCode::BAD_GATEWAY, "bad_gateway");
         };
-        let upstream_upgrade = hyper::upgrade::on(&mut response);
+        let upstream = hyper::upgrade::on(&mut response);
         let (mut parts, _) = response.into_parts();
         let protocols = values(&parts.headers, &UPGRADE);
         strip_hop_by_hop(&mut parts.headers);
-        restore_upgrade(&mut parts.headers, protocols);
-        tokio::spawn(tunnel(client_upgrade, upstream_upgrade, stop.clone()));
+        restore_upgrade(&mut parts.headers, &protocols);
+        let tunnel = Tunnel {
+            client,
+            upstream,
+            slot,
+            connection: conn.place.clone(),
+            idle: state.config.timeouts.tunnel_idle,
+            stop: conn.stop.clone(),
+        };
+        tokio::spawn(tunnel.run());
         return Response::from_parts(parts, ResBody::empty());
     }
 
@@ -215,10 +284,10 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
 }
 
 /// Puts `Connection: upgrade` and the given `Upgrade` lines back.
-fn restore_upgrade(headers: &mut HeaderMap, protocols: Vec<HeaderValue>) {
+fn restore_upgrade(headers: &mut HeaderMap, protocols: &[HeaderValue]) {
     headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
     for protocol in protocols {
-        headers.append(UPGRADE, protocol);
+        headers.append(UPGRADE, protocol.clone());
     }
 }
 
@@ -227,7 +296,7 @@ fn rewrite_request_headers(
     headers: &mut HeaderMap,
     forwarding: &Forwarding,
     state: &State,
-    upgrade: Option<Vec<HeaderValue>>,
+    upgrade: Option<&[HeaderValue]>,
 ) {
     // From the lines as received, before anything is removed.
     let forwarded_for = forwarded_for(headers, forwarding.visitor);
@@ -235,6 +304,14 @@ fn rewrite_request_headers(
     strip_hop_by_hop(headers);
     if let Some(protocols) = upgrade {
         restore_upgrade(headers, protocols);
+    }
+    for name in ALWAYS_STRIPPED {
+        headers.remove(name);
+    }
+    if !forwarding.visitor.peer_trusted {
+        for name in TRUSTED_ONLY {
+            headers.remove(name);
+        }
     }
 
     let cookie = token::strip_cookie(&lines(headers, &COOKIE), &state.config.cookie.name);
@@ -278,32 +355,6 @@ fn forwarded_for(headers: &HeaderMap, visitor: Visitor) -> HeaderValue {
 fn ip_value(ip: IpAddr) -> HeaderValue {
     // An address's text form is ASCII digits, hex letters, `.` and `:`.
     HeaderValue::try_from(ip.to_string()).unwrap_or_else(|_| HeaderValue::from_static(""))
-}
-
-/// Copies bytes between the upgraded client and upstream connections until one side
-/// closes, or until shutdown starts.
-async fn tunnel(client: OnUpgrade, upstream: OnUpgrade, mut stop: watch::Receiver<Stage>) {
-    tokio::select! {
-        () = relay(client, upstream) => {}
-        () = stopping(&mut stop) => {}
-    }
-}
-
-/// Waits for both sides to hand over their connection, then copies bytes in both
-/// directions until either side closes.
-async fn relay(client: OnUpgrade, upstream: OnUpgrade) {
-    let (client, upstream) = match tokio::join!(client, upstream) {
-        (Ok(client), Ok(upstream)) => (client, upstream),
-        (Err(error), _) | (_, Err(error)) => {
-            tracing::debug!("connection upgrade failed: {error}");
-            return;
-        }
-    };
-    let mut client = TokioIo::new(client);
-    let mut upstream = TokioIo::new(upstream);
-    if let Err(error) = tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
-        tracing::debug!("upgraded connection ended: {error}");
-    }
 }
 
 #[cfg(test)]

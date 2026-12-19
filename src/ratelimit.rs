@@ -618,6 +618,7 @@ mod tests {
             }),
             verify_per_ip_per_min: nz(verify_per_min),
             max_keys: nzu(max_keys),
+            ..LimitsConfig::default()
         }
     }
 

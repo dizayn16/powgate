@@ -1,5 +1,5 @@
-//! Per-connection timeouts: `timeouts.header_read` and `timeouts.idle`
-//! (`docs/CONFIG.md`).
+//! Per-connection timeouts: `timeouts.header_read`, `timeouts.idle` and
+//! `timeouts.write_stall` (`docs/CONFIG.md`).
 //!
 //! hyper's own `header_read_timeout` cannot express two separate limits: it arms one
 //! timer whenever the connection waits for a request head, including the idle time
@@ -17,7 +17,13 @@
 //! returns an [`InFlight`] guard that the response body carries, and [`watchdog`]
 //! resolves when the deadline of the current phase passes; the connection task then
 //! drops the connection, which closes the socket. A connection that is upgraded
-//! (WebSocket) leaves hyper and with it the watchdog, so tunnels have no timeout.
+//! (WebSocket) leaves hyper and with it the watchdog; `tunnel` has its own idle
+//! timeout.
+//!
+//! Independently of the phase, [`TimedStream`] fails a write that has been blocked
+//! for `write_stall` (the client stopped reading while powgate has data for it), in
+//! every phase and in tunnels too. A connection with nothing to send never stalls,
+//! however quiet it is.
 
 use std::future::Future;
 use std::io;
@@ -30,7 +36,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
-use tokio::time::Instant;
+use tokio::time::{Instant, Sleep};
 
 /// The phase of a connection; see the module docs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,23 +156,68 @@ async fn watchdog(mut phase: watch::Receiver<Phase>) {
     }
 }
 
-/// The TCP stream of a connection; reports reads to its [`ConnTimer`].
+/// The TCP stream of a connection; reports reads to its [`ConnTimer`] and fails
+/// writes that stay blocked for `write_stall`.
 ///
 /// It wraps the stream at the tokio level (`AsyncRead`/`AsyncWrite`) and is handed
 /// to hyper through `hyper_util::rt::TokioIo`, which needs no `unsafe` code.
 #[derive(Debug)]
-pub(crate) struct TimedStream {
-    io: TcpStream,
+pub(crate) struct TimedStream<T = TcpStream> {
+    io: T,
     timer: Arc<ConnTimer>,
+    write_stall: Duration,
+    /// Runs while a write is blocked; created at the first stall.
+    stall: Option<Pin<Box<Sleep>>>,
+    /// Whether the last write attempt was blocked (and `stall` is armed for it).
+    stalled: bool,
 }
 
-impl TimedStream {
-    pub(crate) fn new(io: TcpStream, timer: Arc<ConnTimer>) -> TimedStream {
-        TimedStream { io, timer }
+impl<T> TimedStream<T> {
+    pub(crate) fn new(io: T, timer: Arc<ConnTimer>, write_stall: Duration) -> TimedStream<T> {
+        TimedStream {
+            io,
+            timer,
+            write_stall,
+            stall: None,
+            stalled: false,
+        }
+    }
+
+    /// Passes a finished attempt through; for a blocked one, arms the stall timer
+    /// (once per stall) and fails the attempt when it expires. Only a finished
+    /// write ends a stall (`progress`): a flush or shutdown that completes says
+    /// nothing about the client reading.
+    fn watch_write<R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        attempt: Poll<io::Result<R>>,
+        progress: bool,
+    ) -> Poll<io::Result<R>> {
+        if attempt.is_ready() {
+            if progress {
+                self.stalled = false;
+            }
+            return attempt;
+        }
+        let deadline = Instant::now() + self.write_stall;
+        let stall = self
+            .stall
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
+        if !self.stalled {
+            self.stalled = true;
+            stall.as_mut().reset(deadline);
+        }
+        match stall.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the client stopped reading",
+            ))),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
-impl AsyncRead for TimedStream {
+impl<T: AsyncRead + Unpin> AsyncRead for TimedStream<T> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -182,13 +233,15 @@ impl AsyncRead for TimedStream {
     }
 }
 
-impl AsyncWrite for TimedStream {
+impl<T: AsyncWrite + Unpin> AsyncWrite for TimedStream<T> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+        let this = self.get_mut();
+        let attempt = Pin::new(&mut this.io).poll_write(cx, buf);
+        this.watch_write(cx, attempt, true)
     }
 
     fn poll_write_vectored(
@@ -196,7 +249,9 @@ impl AsyncWrite for TimedStream {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
+        let this = self.get_mut();
+        let attempt = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
+        this.watch_write(cx, attempt, true)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -204,11 +259,15 @@ impl AsyncWrite for TimedStream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+        let this = self.get_mut();
+        let attempt = Pin::new(&mut this.io).poll_flush(cx);
+        this.watch_write(cx, attempt, false)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+        let this = self.get_mut();
+        let attempt = Pin::new(&mut this.io).poll_shutdown(cx);
+        this.watch_write(cx, attempt, false)
     }
 }
 
@@ -292,5 +351,81 @@ mod tests {
         assert_eq!(phase(&timer), Phase::Busy);
         drop(guard);
         assert!(matches!(phase(&timer), Phase::Idle { .. }));
+    }
+
+    /// A stream over one end of an in-memory pipe with a 64-byte buffer.
+    fn piped(
+        stall: Duration,
+    ) -> (
+        TimedStream<tokio::io::DuplexStream>,
+        tokio::io::DuplexStream,
+    ) {
+        let (ours, theirs) = tokio::io::duplex(64);
+        let (timer, _watchdog) = ConnTimer::new(LONG, LONG);
+        (TimedStream::new(ours, timer, stall), theirs)
+    }
+
+    #[tokio::test]
+    async fn blocked_write_fails_after_write_stall() {
+        use tokio::io::AsyncWriteExt as _;
+        let (mut stream, _peer) = piped(SHORT);
+        let started = Instant::now();
+        let chunk = [0u8; 1024];
+        // Fills the pipe, then blocks because the peer never reads.
+        let error = loop {
+            match stream.write(&chunk).await {
+                Ok(_) => {}
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let elapsed = started.elapsed();
+        assert!(elapsed >= SHORT && elapsed < SHORT + SLACK, "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn slow_reader_and_quiet_stream_do_not_stall() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (mut stream, mut peer) = piped(SHORT);
+        // A reader that empties the pipe every 50 ms keeps every write moving, even
+        // though each one blocks for a while.
+        let reader = tokio::spawn(async move {
+            let mut sink = [0u8; 64];
+            let mut total = 0;
+            while total < 1024 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                total += peer.read(&mut sink).await.unwrap();
+            }
+            peer
+        });
+        let chunk = [1u8; 512];
+        for _ in 0..2 {
+            stream.write_all(&chunk).await.unwrap();
+        }
+        let _peer = reader.await.unwrap();
+        // Nothing to send for several times `write_stall`: no error afterwards.
+        tokio::time::sleep(SHORT * 3).await;
+        stream.write_all(b"still fine").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn flushing_does_not_postpone_a_stall() {
+        use tokio::io::AsyncWriteExt as _;
+        let (mut stream, _peer) = piped(SHORT);
+        let started = Instant::now();
+        let chunk = [0u8; 1024];
+        let error = loop {
+            // A flush completes at once, but the client still does not read.
+            stream.flush().await.unwrap();
+            match tokio::time::timeout(Duration::from_millis(20), stream.write(&chunk)).await {
+                Ok(Ok(_)) | Err(_) => {}
+                Ok(Err(error)) => break error,
+            }
+            assert!(
+                started.elapsed() < SHORT + SLACK,
+                "the stall never ended the write"
+            );
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 }

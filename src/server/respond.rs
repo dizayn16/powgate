@@ -18,6 +18,14 @@ pub(crate) const CSP: &str = "default-src 'none'; script-src 'self'; worker-src 
 /// `Retry-After` of the challenge page and of `429 challenge_required`.
 pub(crate) const CHALLENGE_RETRY_AFTER_SECS: u64 = 30;
 
+/// `Retry-After` of the `429 rate_limited` sent when an IP block has
+/// `limits.per_block_in_flight` requests in flight. Places free up as soon as
+/// responses complete, so the shortest value is the honest one.
+pub(crate) const IN_FLIGHT_RETRY_AFTER_SECS: u64 = 1;
+
+/// `Retry-After` of `503 too_many_tunnels`.
+pub(crate) const TUNNEL_RETRY_AFTER_SECS: u64 = 30;
+
 const X_ROBOTS_TAG: HeaderName = HeaderName::from_static("x-robots-tag");
 
 const CHALLENGE_TEMPLATE: &str = include_str!("../../assets/challenge.html");
@@ -76,6 +84,22 @@ pub(crate) fn method_not_allowed(allow: &'static str) -> Response<ResBody> {
         .headers_mut()
         .insert(ALLOW, HeaderValue::from_static(allow));
     response
+}
+
+/// `503 {"error":"too_many_tunnels"}` with `Retry-After`: an upgrade request while
+/// `limits.max_tunnels` or the IP block's `limits.per_block_tunnels` is reached.
+pub(crate) fn too_many_tunnels() -> Response<ResBody> {
+    let mut response = json_error(StatusCode::SERVICE_UNAVAILABLE, "too_many_tunnels");
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from(TUNNEL_RETRY_AFTER_SECS));
+    response
+}
+
+/// `408 {"error":"request_timeout"}`: the client's request body stopped arriving
+/// for `timeouts.upstream` while it was being forwarded.
+pub(crate) fn request_timeout() -> Response<ResBody> {
+    json_error(StatusCode::REQUEST_TIMEOUT, "request_timeout")
 }
 
 /// `500 {"error":"internal_error"}`, for failures that should never happen (the

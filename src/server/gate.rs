@@ -1,19 +1,16 @@
 //! Requests on non-reserved paths (PROTOCOL.md §7.4 to §7.7): classify, decide,
 //! then forward, rate-limit, challenge or refuse.
 
-use std::net::SocketAddr;
-
 use http::header::{ACCEPT, ACCEPT_LANGUAGE, COOKIE};
 use http::request::Parts;
 use http::{HeaderMap, Method, Response};
 use hyper::body::Incoming;
-use tokio::sync::watch;
 
-use super::Stage;
+use super::ConnInfo;
 use super::body::ResBody;
 use super::forward::{self, Forwarding};
 use super::headers::{SEC_FETCH_MODE, first, lines};
-use super::respond::{self, CHALLENGE_RETRY_AFTER_SECS, Reason};
+use super::respond::{self, CHALLENGE_RETRY_AFTER_SECS, IN_FLIGHT_RETRY_AFTER_SECS, Reason};
 use super::state::{State, unix_now};
 use super::visitor::Visitor;
 use crate::adaptive::Event;
@@ -26,8 +23,7 @@ use crate::token::{self, TokenStatus};
 
 pub(crate) async fn handle(
     state: &State,
-    stop: &watch::Receiver<Stage>,
-    peer: SocketAddr,
+    conn: &ConnInfo,
     parts: Parts,
     body: Incoming,
 ) -> Response<ResBody> {
@@ -38,7 +34,7 @@ pub(crate) async fn handle(
         _ => return respond::bad_request(),
     };
 
-    let visitor = Visitor::identify(state, peer, &parts.headers);
+    let visitor = Visitor::identify(state, conn.peer, &parts.headers);
     let route = policy::match_route(parts.uri.path().as_bytes(), &state.config.routes);
     state.adaptive.record(route, Event::Request);
     let requirement = state.adaptive.requirement(route);
@@ -104,8 +100,21 @@ pub(crate) async fn handle(
     };
     match admission {
         Admission::Admitted => {
+            // A place among the IP block's requests in flight, held until the
+            // response is complete (by the response body).
+            let Some(slot) = state.capacity.in_flight(visitor.block.key()) else {
+                tracing::debug!("refused: the IP block has too many requests in flight");
+                return too_many_requests(
+                    state,
+                    &parts.headers,
+                    Reason::RateLimited,
+                    IN_FLIGHT_RETRY_AFTER_SECS,
+                );
+            };
             let forwarding = Forwarding::new(visitor, route, &parts);
-            forward::forward(state, stop, parts, body, target, forwarding).await
+            let mut response = forward::forward(state, conn, parts, body, target, forwarding).await;
+            response.body_mut().hold(slot);
+            response
         }
         Admission::Limited { retry_after_secs } => {
             too_many_requests(state, &parts.headers, Reason::RateLimited, retry_after_secs)
