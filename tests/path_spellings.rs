@@ -407,3 +407,103 @@ async fn a_pass_prefix_matches_whole_path_segments() {
     }
     assert_eq!(gate.upstream.hits(), 3);
 }
+
+/// Mode `always`: `/admin/` has its own engine (9 bits), `/wp-json/` is
+/// rate-limited, and everything else is forwarded by a catch-all `pass` route, so
+/// a spelling that missed the protecting routes would reach the upstream.
+const FRONT_CONTROLLER: &str = "routes:\n  \
+    - prefix: \"/admin/\"\n    action: challenge\n    adaptive:\n      levels:\n        \
+    - { bits: 9, rps: 1000000 }\n  \
+    - { prefix: \"/wp-json/\", action: ratelimit, per_ip_rps: 1, burst: 2 }\n  \
+    - { prefix: \"/\", action: pass }\n";
+
+#[tokio::test]
+async fn front_controller_bare_and_windows_spellings_are_protected() {
+    let gate = Gate::start(&format!("{ALWAYS}{FRONT_CONTROLLER}")).await;
+    let client = client(1);
+    // PHP front controllers (`/index.php/<path>` is `<path>`), the bare directory,
+    // and what Windows and IIS ignore in names: leading spaces, NTFS streams.
+    for target in [
+        "/admin/x",
+        "/admin",
+        "/index.php/admin/x",
+        "/index.php/admin",
+        "/INDEX.PHP/Admin/x",
+        "/%20admin/x",
+        "/admin./x",
+        "/admin::$INDEX_ALLOCATION/x",
+        "/admin:$i30:$INDEX_ALLOCATION/x",
+        "/admin%3A%3A%24DATA/x",
+    ] {
+        let reply = gate.get(target, &client, true).await;
+        assert_eq!(reply.challenge_bits(target), 9, "{target}");
+    }
+    assert_eq!(gate.upstream.hits(), 0);
+    for (i, target) in [
+        "/index.php/wp-json/wp/v2/users",
+        "/wp-json",
+        "/index.php/wp-json",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let client = self::client(i + 2);
+        for _ in 0..2 {
+            gate.get(target, &client, false)
+                .await
+                .assert_forwarded(target);
+        }
+        gate.get(target, &client, false)
+            .await
+            .assert_refused("rate_limited", target);
+    }
+    // Longer names, a front controller deeper in the path, ordinary colons and 8.3
+    // short names (out of scope) are forwarded.
+    for target in [
+        "/adminx",
+        "/index.phpx/admin/x",
+        "/app/index.php/admin/x",
+        "/a:b/x",
+        "/ADMINI~1/x",
+    ] {
+        gate.get(target, &client, false)
+            .await
+            .assert_forwarded(target);
+    }
+}
+
+#[tokio::test]
+async fn a_pass_route_cannot_shadow_a_later_protecting_route() {
+    // `/Webhooks/admin` would match the `pass` route first and reach the
+    // application's `/webhooks/admin` unchecked: such a table is refused.
+    let error = Config::from_yaml_str(
+        "upstream: \"http://127.0.0.1:9\"\nroutes:\n  \
+         - { prefix: \"/Webhooks/\", action: pass }\n  \
+         - { prefix: \"/webhooks/admin\", action: challenge }\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.starts_with("routes[1].prefix: ")
+            && error.contains("\"/Webhooks/admin\" matches routes[0]")
+            && error.contains("list routes[1] before routes[0]"),
+        "{error}"
+    );
+    // In the other order every spelling of `/webhooks/admin` is protected, and
+    // the rest of `/Webhooks/` is forwarded.
+    let gate = Gate::start(&format!(
+        "{ALWAYS}routes:\n  - {{ prefix: \"/webhooks/admin\", action: challenge }}\n  \
+         - {{ prefix: \"/Webhooks/\", action: pass }}\n"
+    ))
+    .await;
+    let client = client(1);
+    for target in ["/Webhooks/admin", "/webhooks/admin", "/Webhooks/admin/x"] {
+        gate.get(target, &client, false)
+            .await
+            .assert_refused("challenge_required", target);
+    }
+    gate.get("/Webhooks/github", &client, false)
+        .await
+        .assert_forwarded("/Webhooks/github");
+    assert_eq!(gate.upstream.hits(), 1);
+}

@@ -48,6 +48,7 @@ listed here.
 | `challenge`       | mapping                  | see below                        |            |         |
 | `limits`          | mapping                  | see below                        |            |         |
 | `adaptive`        | mapping                  | see below                        |            |         |
+| `path_normalization` | mapping               | see below                        |            | How the application rewrites paths before routing them; see [`path_normalization`](#path_normalization). |
 | `routes`          | list of mappings         | `[]`                             | at most 256 entries; see [Routes](#routes) | Route table, first match wins. |
 | `allowlist`       | list of networks         | `[]`                             | at most 10 000 entries | Client networks that are never challenged (for example a search engine's published ranges). `ratelimit` routes still apply their per-IP limits to them. Matched against the resolved client IP. |
 | `timeouts`        | mapping                  | see below                        |            |         |
@@ -168,13 +169,19 @@ Known effects:
   gating of new visitors (each is refused once before solving). Give such a level
   an `rps` threshold as well.
 
+### `path_normalization`
+
+| Key              | Type            | Default          | Validation | Meaning |
+|------------------|-----------------|------------------|------------|---------|
+| `strip_prefixes` | list of strings | `["/index.php"]` | at most 16 entries; each starts with `/`, is 1–256 bytes of visible ASCII without `%`, `\`, `;`, `?` and `#`, and is one or more whole path segments (no empty, `.` or `..` segment, no trailing `/`); `[]` turns stripping off | Path prefixes that the application removes before routing, such as the PHP front controller of Symfony or Laravel behind nginx `try_files ... /index.php`. `ratelimit` and `challenge` routes also match a path that starts with one of them, at a segment boundary and compared after normalization (so case-insensitively), with that prefix removed: with the default, `/index.php/admin/x` reaches the route `/admin/`. Only one leading prefix is removed. `pass` routes ignore this list. |
+
 ### `routes`
 
 Each entry:
 
 | Key          | Type    | Default | Validation | Meaning |
 |--------------|---------|---------|------------|---------|
-| `prefix`     | string  | **required** | starts with `/`; 1–1024 bytes of visible ASCII (`0x21`–`0x7E`) except `?` and `#`; every `%` followed by two hex digits (write a literal `%` as `%25`); must not be `/.powgate` or start with `/.powgate/`; with `pass`, must not be a suspicious path (see below); plus the route-order rules under [Cross-key rules](#cross-key-rules) | `pass`: a path-segment prefix of the raw request path, byte-wise and case-sensitive, and the path must not be suspicious. `/oauth/callback` matches the callback itself (whatever its query) and `/oauth/callback/x`, but not `/oauth/callback-x` or `/oauth/callbackx`; `/webhooks/` matches what starts with it. `ratelimit` and `challenge`: a plain string prefix, deliberately broad, of every spelling of the path as decoded, case-folded and resolved by the usual upstreams (PROTOCOL.md §7.6): with `/api/`, `/API/x`, `/%61pi/x`, `//api/x`, `/x/../api/x`, `/%2561pi/x` and `/api./x` match too, and `/api` also matches `/apiary`; use a trailing slash to protect a directory only. |
+| `prefix`     | string  | **required** | starts with `/`; 1–1024 bytes of visible ASCII (`0x21`–`0x7E`) except `?` and `#`; every `%` followed by two hex digits (write a literal `%` as `%25`); must not be `/.powgate` or start with `/.powgate/`; with `pass`, must not be a suspicious path (see below); with `ratelimit` or `challenge`, must not start with a `path_normalization.strip_prefixes` entry (write `/admin/`, not `/index.php/admin/`); plus the route-order rules under [Cross-key rules](#cross-key-rules) | `pass`: a path-segment prefix of the raw request path, byte-wise and case-sensitive, and the path must not be suspicious. `/oauth/callback` matches the callback itself (whatever its query) and `/oauth/callback/x`, but not `/oauth/callback-x` or `/oauth/callbackx`; `/webhooks/` matches what starts with it. `ratelimit` and `challenge`: a plain string prefix, deliberately broad, of every spelling of the path as decoded, case-folded and resolved by the usual upstreams (PROTOCOL.md §7.6): with `/api/`, `/API/x`, `/%61pi/x`, `//api/x`, `/x/../api/x`, `/%2561pi/x`, `/api./x`, `/%20api/x`, `/api::$DATA/x` and `/index.php/api/x` match too, and `/api` also matches `/apiary`; use a trailing slash to protect a directory only (`/admin/` also matches the bare `/admin`). |
 | `action`     | `pass` \| `ratelimit` \| `challenge` | **required** | | `pass`: forward without checks. `ratelimit`: forward while the client's IP block stays within `per_ip_rps`/`burst`, else `429`. `challenge`: protect with the proof-of-work gate. |
 | `per_ip_rps` | integer | required for `ratelimit` | 1–1 000 000; only allowed with `ratelimit` | Sustained requests per second per IP block. |
 | `burst`      | integer | `2 × per_ip_rps` | 1–1 000 000; only allowed with `ratelimit` | Burst per IP block. |
@@ -240,12 +247,25 @@ solve one new challenge.
   counts at a segment boundary, as for its matching: after `/oauth/callback`, the
   prefix `/oauth/callback/x` is rejected but `/oauth/callback-admin` is fine.
 * Route prefixes: no route may lie under an earlier `ratelimit` or `challenge`
-  route once both prefixes are normalized (their normal forms `N1`, PROTOCOL.md
-  §7.6 — the earlier route is tried first and takes every spelling of the paths
-  under it, so the later route could never match them): `/API/v1` after `/api/` is
-  rejected, `/api/v1` before `/api/` is fine. A `pass` route may not lie under such
-  a route once both prefixes are fully decoded (their `N∞`) either: the `pass`
-  prefix `/a:b/` after the `challenge` prefix `/a%3Ab/` is rejected.
+  route, which is tried first and takes every spelling of the paths under it, so
+  the later route could never match them (PROTOCOL.md §7.6). A later `ratelimit` or
+  `challenge` route lies under it when its normal form `N1` starts with that of the
+  earlier prefix: `/API/v1` after `/api/` is rejected, `/api/v1` before `/api/` is
+  fine. A later `pass` route lies under it when the earlier route matches the `pass`
+  prefix itself, read as a path, in any of its normal forms, with a strip prefix
+  removed or as a bare directory: `/a:b/` after `/a%3Ab/`, `/admin` after `/admin/`
+  and `/index.php/admin/hooks` after `/admin/` are rejected.
+* A `ratelimit` or `challenge` route may not lie under an earlier `pass` route in any
+  spelling: when a normal form of the `pass` prefix (`N1`, `N∞` or `Nw`) is a
+  path-segment prefix of the normalized or decoded prefix of the later route, as it
+  is or behind a strip prefix, the `pass` route would forward such spellings first,
+  unchecked. `[pass /Webhooks/, challenge /webhooks/admin]` is rejected, because
+  `/Webhooks/admin` would be forwarded; list the protecting route first. A more
+  specific `pass` route before a broader protecting one (`/webhooks/github` before
+  `/webhooks/`) is fine.
+* A `ratelimit` or `challenge` prefix must not start with an entry of
+  `path_normalization.strip_prefixes` (such routes already look behind it): write
+  `/admin/`, not `/index.php/admin/`.
 * A `pass` route's prefix must not be a suspicious path (PROTOCOL.md §7.6), such as
   `/a/../b`, `/a%2fb`, `/a%25` or `/caf%C3%A9`: a `pass` prefix must be the exact,
   plain spelling of the paths it forwards. `ratelimit` and `challenge` prefixes may

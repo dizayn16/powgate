@@ -691,8 +691,12 @@ under its own rule decides:
   ends at a segment boundary, and the path is not suspicious. At a segment boundary
   means that the `prefix` ends with `/`, or that the path equals the `prefix`, or
   that the byte of the path after the `prefix` is `/`;
-* `ratelimit` and `challenge`: `N1(prefix)` is a byte-wise prefix of `N1(path)`,
-  `N∞(path)` or `Nw(path)`, or `N∞(prefix)` is a byte-wise prefix of `N∞(path)`.
+* `ratelimit` and `challenge`: `N1(prefix)` covers `N1(path)`, `N∞(path)` or
+  `Nw(path)`, or `N∞(prefix)` covers `N∞(path)`, where a form of the path also
+  counts with a strip prefix removed (below). A normalized prefix covers a form if
+  it is a byte-wise prefix of it, or if it ends with `/` and the form is the prefix
+  without that `/`: `/admin/` also covers the bare directory `/admin`, as Express,
+  Rails and ASP.NET route both alike. `/` has no bare form.
 
 The two kinds of prefix differ on purpose. For a `pass` route, which forwards
 without any check, the prefix is a path-segment prefix: `/oauth/callback` matches
@@ -701,7 +705,20 @@ without any check, the prefix is a path-segment prefix: `/oauth/callback` matche
 `/oauth/callback;x`, and `/webhooks/` matches what starts with it. For `ratelimit`
 and `challenge` routes, which add protection, the prefix is a plain string prefix of
 the normal forms, deliberately broad: `/api` also protects `/apix` and `/api-v2/x`,
-and a trailing slash restricts it to a directory.
+and a trailing slash restricts it to a directory (and its bare name).
+
+**Strip prefixes.** PHP front controllers (Symfony or Laravel behind nginx
+`try_files ... /index.php`) route `/index.php/admin/x` as `/admin/x`. The
+configuration key `path_normalization.strip_prefixes` lists such path prefixes, of
+one or more whole segments (default `["/index.php"]`; an empty list turns this
+off). When a form of the path (`N1`, `N∞` or `Nw`) equals one of them, after
+normalization, or continues it with `/`, a `ratelimit` or `challenge` route also
+compares the rest of that form, `/` if nothing is left: `/index.php/admin/x`,
+`/INDEX.PHP/Admin/x` and `/index.php./admin/x` reach the route `/admin/`, and
+`/index.php` itself counts as `/`. Only a leading prefix is removed, and only once:
+`/app/index.php/admin/x` and `/index.php/index.php/admin/x` stay as they are. Strip
+prefixes never apply to `pass` routes, and a `ratelimit` or `challenge` prefix must
+be written without them (see `routes` in `CONFIG.md`).
 
 The comparison of `N∞(path)` with `N∞(prefix)` lets a prefix that has to be written
 with escapes that `N1` keeps match the spellings that decode to the same bytes: the
@@ -760,13 +777,22 @@ So `/%2561pi/x`, `/%4%31pi/x`, `/%u0061pi/x` and `/%c1%a1pi/x` all have the `N�
 have `/admin`. Four rounds resolve four levels of encoding (`%25252561` becomes `a`),
 not five (`%2525252561` becomes `%61`).
 
-**Normal form `Nw`.** `Nw(p)` is `N1(p)` with the trailing run of `.`, space and
-`%20` removed from every segment, and then every run of `/` merged into one `/`. So
-`/api./x`, `/api%20/x` and `/API.%20./x` have the `Nw` `/api/x`. The dot-segments
-are gone before the trimming, as in Windows path normalization, which evaluates `.`
-and `..` segments before it trims trailing periods and spaces (Microsoft, "File
-path formats on Windows systems"): a segment such as `..%20` or `...` is trimmed to
-an empty segment, never resolved as `..`.
+**Normal form `Nw`.** `Nw(p)` is `N1(p)` with every segment read as Windows, IIS
+and some Java servers read names, and then every run of `/` merged into one `/`. In
+each segment, where `%20`, `%3a` and `%24` count as a space, `:` and `$`:
+
+1. an NTFS stream suffix is cut off: the segment ends before its first `:` if `:$`
+   follows later in it, as in `admin::$INDEX_ALLOCATION`, `file::$DATA` or
+   `admin:$i30:$INDEX_ALLOCATION`;
+2. the trailing run of `.` and spaces is removed;
+3. the leading run of spaces is removed (as legacy Spring does).
+
+So `/api./x`, `/api%20/x`, `/API.%20./x`, `/%20api/x`, `/api::$DATA/x` and
+`/api%3A%3A%24DATA/x` all have the `Nw` `/api/x`, while `/a:b/x` and `/a::b/x` keep
+their colons. The dot-segments are gone before the trimming, as in Windows path
+normalization, which evaluates `.` and `..` segments before it trims trailing
+periods and spaces (Microsoft, "File path formats on Windows systems"): a segment
+such as `..%20` or `...` is trimmed to an empty segment, never resolved as `..`.
 
 All three forms start with `/` and contain no `//`, no `.` or `..` segment, no `;`,
 no `\` and no ASCII uppercase letter. `N1(N1(p)) = N1(p)` and `Nw(Nw(p)) = Nw(p)`;
@@ -812,6 +838,11 @@ give them:
   dot, then trimmed), matches neither through `N∞` nor through `Nw`. `Nw(path)` is
   only compared with `N1(prefix)`, so the prefix `/a./b/` does not match `/a/b/x`.
 * More than four levels of encoding.
+* Windows 8.3 short names: `/ADMINI~1/x` may be `/administrator/x` on a FAT or
+  NTFS volume that keeps short names, but depends on the files on the disk, so no
+  normal form resolves it.
+* Front controllers that are not strip prefixes, or that are not at the start of
+  the path (`/app/index.php/admin`), and more than one of them in a row.
 * The first route wins. A route matches under any of the forms, and routes are tried
   in configuration order, so when several `ratelimit` or `challenge` routes match a
   path under different forms, the first one decides, even if the upstream
@@ -992,7 +1023,7 @@ are in `parameters`.
 | `normalized_path_cases`     | §7.6 normal form `N1(path)`, step by step                         |
 | `path_variant_cases`        | §7.6 normal forms `N1`, `N∞` and `Nw` of each path (`n1`, `ninf`, `nw`) |
 | `suspicious_path_cases`     | §7.6 suspicious paths                                             |
-| `route_match_cases`         | §7.6 route matching, in several route tables; a case with a `target` shows that only its path (before `?`) is matched |
+| `route_match_cases`         | §7.6 route matching, in several route tables; a table's `strip_prefixes`, where present, replaces the default `["/index.php"]`; a case with a `target` shows that only its path (before `?`) is matched |
 | `navigation_cases`          | §7.5 navigation (`expected`) and navigation-like (`wants_html`)   |
 | `admin_host_cases`          | §7.9 loopback `Host` check                                        |
 | `lang_cases`                | §7.3 language choice                                              |
