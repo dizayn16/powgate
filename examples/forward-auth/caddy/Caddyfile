@@ -1,0 +1,31 @@
+# Caddy, the front door. It asks powgate about every request before it passes the request on
+# to the website. docs/FORWARD-AUTH.md explains the setup.
+{
+	# Only warnings, so that powgate's messages stand out in the log.
+	log {
+		level WARN
+	}
+}
+
+# Plain HTTP, because this example never leaves your computer. On a real site, write your
+# domain here instead of ":8080", and Caddy takes care of HTTPS.
+:8080 {
+	# powgate's own paths: the files of its page, and the place where browsers submit their
+	# solutions. They need no check, because a visitor needs them to get through one.
+	@powgate path /.powgate /.powgate/*
+	handle @powgate {
+		reverse_proxy powgate:8080
+	}
+
+	# Everything else, so nothing can be forgotten. If something in here changes the path, such
+	# as "uri strip_prefix", it has to come after the check: use "route" to fix the order.
+	handle {
+		forward_auth powgate:8081 {
+			uri /
+		}
+		reverse_proxy app:3000 {
+			# Not about powgate: how this website learns the address of a visitor.
+			header_up X-Real-IP {remote_host}
+		}
+	}
+}

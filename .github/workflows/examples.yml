@@ -1,8 +1,9 @@
 name: Examples
 
 # Runs the demo in examples/compose the way its README describes it, and checks what the
-# README promises. Only changes that can break the demo start this workflow, so it must
-# not be a required check: pull requests without such a change would wait for it forever.
+# README promises; and the three setups in examples/forward-auth with the real front proxies.
+# Only changes that can break one of them start this workflow, so it must not be a required
+# check: pull requests without such a change would wait for it forever.
 
 on:
   push:
@@ -267,3 +268,103 @@ jobs:
         run: >
           docker compose --profile attack --profile watch --profile metrics
           down --volumes --remove-orphans
+
+  # powgate beside a front proxy (docs/FORWARD-AUTH.md). The tests in tests/server only have
+  # stand-ins for the proxies; whether these do what the guide says, only this job can show.
+  forward-auth:
+    name: Forward auth (${{ matrix.proxy }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        proxy: [traefik, caddy, nginx]
+    defaults:
+      run:
+        shell: bash
+        working-directory: examples/forward-auth/${{ matrix.proxy }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+
+      - name: The Compose file is valid
+        run: |
+          docker compose version
+          docker compose --profile mode config --quiet
+
+      - name: Build
+        run: |
+          docker compose --profile mode pull --ignore-buildable --quiet
+          docker compose build
+
+      # Returns when the health check of the proxy has reached the website.
+      - name: Start
+        run: |
+          docker compose up --wait --wait-timeout 120
+          if docker compose logs caddy 2> /dev/null | grep 'not formatted'; then
+            echo "::error file=examples/forward-auth/caddy/Caddyfile::run \"caddy fmt\" on it"
+            exit 1
+          fi
+
+      - name: Visitors
+        run: node ../test.mjs
+
+      # The trap that the guide warns of: here Traefik takes the test for a CDN, and believes
+      # what it says in X-Forwarded-* headers.
+      - name: Visitors of a Traefik behind a CDN
+        if: matrix.proxy == 'traefik'
+        env:
+          COMPOSE_FILE: compose.yaml:compose.cdn.yaml
+          ENTRY_POINT_BELIEVES_VISITORS: "yes"
+        run: |
+          docker compose --profile mode config --quiet
+          docker compose up --wait --wait-timeout 60
+          node ../test.mjs
+
+      # A warning of powgate about the front proxy would mean that the setup is wrong. Two others
+      # belong here: there is no secret, and the test changes the mode.
+      - name: powgate has nothing to say about the setup
+        run: |
+          log="$RUNNER_TEMP/powgate.log"
+          docker compose logs --no-color --no-log-prefix powgate > "$log"
+          grep --quiet ' WARN .*no secret configured' "$log"
+          if grep ' WARN ' "$log" \
+            | grep --invert-match --extended-regexp 'no secret configured|protection mode changed'; then
+            echo "::error::powgate warns about the setup"
+            exit 1
+          fi
+
+      # Whoever could ask powgate could pose as any visitor. So its listeners are not published,
+      # and even a container next to it gets 403, whatever it says.
+      - name: Nobody but the front proxy can ask powgate
+        run: |
+          powgate="$(docker compose ps --quiet powgate)"
+          published="$(docker port "$powgate")"
+          if [ -n "$published" ]; then
+            echo "::error::powgate can be reached from outside: $published"
+            exit 1
+          fi
+          network="$(docker inspect --format '{{range $name, $network := .NetworkSettings.Networks}}{{$name}}{{end}}' "$powgate")"
+          image="$(docker compose --profile mode config --format json | jq --raw-output .services.mode.image)"
+          status="$(docker run --rm --network "$network" "$image" \
+            --silent --show-error --max-time 10 --output /dev/null --write-out '%{http_code}' \
+            --header 'X-Forwarded-Uri: /healthz' --header 'X-Forwarded-Method: GET' \
+            --header 'X-Original-URI: /healthz' --header 'X-Original-Method: GET' \
+            --header 'X-Forwarded-For: 10.214.2.10' http://powgate:8081/)"
+          echo "A stranger in the network $network gets $status"
+          test "$status" = 403
+          # powgate says who it was, in case that is a front proxy that has been forgotten.
+          docker compose logs --no-color --no-log-prefix powgate > "$RUNNER_TEMP/powgate.log"
+          grep 'asks for a check (forward_auth.listen) but is not in trusted_proxies' "$RUNNER_TEMP/powgate.log"
+
+      - name: Logs
+        if: always()
+        run: docker compose logs --no-color
+
+      - name: Stop and clean up
+        if: always()
+        run: docker compose --profile mode down --volumes --remove-orphans

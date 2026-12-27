@@ -127,11 +127,28 @@ fn config() {
             "document: a route with its own engine",
             "document: accepted",
             "document: an invalid value",
+            "document: beside a front proxy",
             "document: every value at its highest",
             "document: every value at its lowest",
             "document: not YAML or not the schema",
             "word: a duration",
             "word: a network",
+        ],
+    );
+}
+
+#[test]
+fn answer_header() {
+    run(
+        "answer_header",
+        crate::answer_header::check,
+        &[
+            "value: a challenge",
+            "value: a challenge that no level asks for",
+            "value: challenge_required",
+            "value: rate_limited",
+            "value: rejected",
+            "value: the longest wait",
         ],
     );
 }

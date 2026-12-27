@@ -5,7 +5,8 @@
 //! ([`metrics`](super::metrics)) and from the configuration (route prefixes), never from
 //! a request: so no client can add a time series or write into the text. All series
 //! exist from the start, with the value 0, so that the first event is an increase that a
-//! query sees.
+//! query sees. The few that are about the checks of a front proxy exist with `forward_auth`
+//! only.
 
 use std::fmt::{self, Display, Write as _};
 use std::time::{Duration, Instant};
@@ -192,6 +193,7 @@ fn render_process(text: &mut String, state: &State, current: Mode) {
 /// What became of the requests.
 fn render_requests(text: &mut String, state: &State) {
     let metrics = &state.metrics;
+    let checks = state.config.forward_auth.is_some();
     let mut requests = Family::counter(
         text,
         "powgate_requests_total",
@@ -200,6 +202,9 @@ fn render_requests(text: &mut String, state: &State) {
     );
     for &action in Action::ALL {
         for (outcome, count) in metrics.requests(action).iter() {
+            if outcome.only_of_checks() && !checks {
+                continue;
+            }
             let (action, outcome) = (action.as_str(), outcome.as_str());
             requests.sample(
                 format_args!("action=\"{action}\",outcome=\"{outcome}\""),
@@ -302,12 +307,12 @@ fn render_capacity(text: &mut String, state: &State) {
         (
             "powgate_connections",
             "Open connections of the proxy listener.",
-            capacity.open_connections(),
+            capacity.connections.open(),
         ),
         (
             "powgate_connections_limit",
             "limits.max_connections: most open connections of the proxy listener.",
-            capacity.max_connections(),
+            capacity.connections.max(),
         ),
         (
             "powgate_tunnels",
@@ -336,6 +341,20 @@ fn render_capacity(text: &mut String, state: &State) {
         ),
     ] {
         Family::gauge(text, name, help).value(value);
+    }
+    if state.config.forward_auth.is_some() {
+        Family::gauge(
+            text,
+            "powgate_check_connections",
+            "Open connections of the check listener.",
+        )
+        .value(capacity.checks.open());
+        Family::gauge(
+            text,
+            "powgate_check_connections_limit",
+            "limits.max_connections: most open connections of the check listener.",
+        )
+        .value(capacity.checks.max());
     }
     let limiters = state.limits.stats();
     let mut keys = Family::gauge(

@@ -9,6 +9,20 @@ Before 1.0, minor versions may change the configuration, the wire protocol and t
 
 ## [Unreleased]
 
+### Added
+
+- `forward_auth` (new, instead of `upstream`): powgate can stand beside a front proxy that
+  asks about every request, instead of in the data path. It works with `forwardAuth` of
+  Traefik, `forward_auth` of Caddy and `auth_request` of Nginx, decides exactly as in front of
+  an application, and answers with the same pages. Checks come to a listener of their own
+  (`forward_auth.listen`), only from `trusted_proxies`, and have their own places for
+  connections. `/metrics` counts them as `allowed`, or as what they were refused for;
+  `powgate_check_connections` and its limit are new, and so are `check_open` and `check_max`
+  in `/status`. Without `forward_auth` nothing changes. What powgate cannot do there
+  (levels by upstream `404`s, caps on requests in flight and tunnels, upload timeouts) and the
+  setup of each proxy are in `docs/FORWARD-AUTH.md`; `examples/forward-auth` has the three
+  setups with Docker Compose, and CI tests them with the real proxies.
+
 ## [0.2.0] - 2026-12-27
 
 One flooding client no longer closes the gate for everybody: powgate challenges the network

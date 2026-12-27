@@ -56,6 +56,11 @@ Responsibilities:
   and submits them (§5.1). It never computes hosts, IP blocks, User-Agent digests,
   seeds or MACs; it echoes `ts`, `bits`, `rand` and `seed` unchanged.
 
+powgate can also stand beside the front proxy instead of between it and the application.
+The front proxy then asks powgate about every request before it passes the request on. The
+browser notices no difference. §7.11 says how the two talk to each other and what is
+different from the rest of this document.
+
 Time: `ts`, `exp` and `now` are unix seconds (UTC) from the server's wall clock.
 
 ## 2. Encodings
@@ -568,7 +573,8 @@ route, and every `CONNECT` request also get `400` with `{"error":"bad_request"}`
 before the route is looked up: they are neither forwarded nor counted by the
 adaptive engines. So does a path longer than 8 KiB (8192 bytes; the query does not
 count), with `414` and `{"error":"uri_too_long"}`, which bounds the work of route
-matching (§7.6). On every listener, a request head larger than 64 KiB or with more
+matching (§7.6). (With `forward_auth`, paths outside `/.powgate/` have another meaning,
+§7.11.) On every listener, a request head larger than 64 KiB or with more
 than 100 header lines gets `431 Request Header Fields Too Large`, without a body,
 before any rule of this section.
 
@@ -672,8 +678,9 @@ level, on `pass` routes and to allowlisted clients too. An upgrade request also
 needs a tunnel place (§7.8). A submission to the verify endpoint takes one of the same
 places, before its body is read (§5.3, step 2). Other requests on reserved paths (§7.1)
 and those that the gate or a limiter refuses take none: powgate answers them at once,
-without reading a body, and closes the connection if a part of it is still missing. The
-**client group** of the concurrency caps is the client IP's IP block for IPv4 (§3.3,
+without reading a body, and closes the connection if a part of it is still missing. Nor
+does a check of a front proxy (§7.11): what it lets through is not in powgate's hands.
+The **client group** of the concurrency caps is the client IP's IP block for IPv4 (§3.3,
 `cookie.ipv4_prefix`), and its network of `limits.ipv6_concurrency_prefix` bits
 (default 48) for IPv6: wider than the /64 of tokens, which one allocation holds by
 the thousands.
@@ -1044,7 +1051,7 @@ switching protection off. Vectors: `admin_host_cases`.
 | Request                         | Response                                                                           |
 |---------------------------------|------------------------------------------------------------------------------------|
 | `GET /healthz`, `HEAD /healthz` | `200`, `text/plain; charset=utf-8`, `Cache-Control: no-store`, body `ok\n`         |
-| `GET /status`, `HEAD /status`   | `200`, `application/json`, `Cache-Control: no-store`: `version`, `uptime_secs`, `mode`; `would_refuse`: `navigation` and `other`, the requests since the start that the gate would have refused if the mode had been `auto` and not `observe` (rows 6 and 7 of §7.4); the global engine (`global`) and every route engine (`routes`), see below; limiter statistics (`limiters`); and `connections`: `open` and `max` (connections of the proxy listener, `limits.max_connections`), `tunnels` and `max_tunnels`, `requests_in_flight` and `blocks_in_flight` (the requests that hold a place in flight, §7.4, and the client groups they come from). Informational; the shape may change before 1.0 |
+| `GET /status`, `HEAD /status`   | `200`, `application/json`, `Cache-Control: no-store`: `version`, `uptime_secs`, `mode`; `would_refuse`: `navigation` and `other`, the requests since the start that the gate would have refused if the mode had been `auto` and not `observe` (rows 6 and 7 of §7.4); the global engine (`global`) and every route engine (`routes`), see below; limiter statistics (`limiters`); and `connections`: `open` and `max` (connections of the proxy listener, `limits.max_connections`), `tunnels` and `max_tunnels`, `requests_in_flight` and `blocks_in_flight` (the requests that hold a place in flight, §7.4, and the client groups they come from), and only with `forward_auth` `check_open` and `check_max`, the same as `open` and `max` for the check listener (§7.11). Informational; the shape may change before 1.0 |
 | `GET /metrics`, `HEAD /metrics` | `200`, `text/plain; version=0.0.4; charset=utf-8`, `Cache-Control: no-store`: the metrics below |
 | `PUT /mode`                     | a body of at most 64 bytes, received within `timeouts.header_read`: `off`, `observe`, `auto` or `always`, case-sensitive, surrounding ASCII whitespace ignored, whatever the `Content-Type`. `204`, effective immediately but not saved (a restart uses `mode` from the configuration); a change of mode is logged at `warn`. Any other body: `400 {"error":"bad_request"}` |
 
@@ -1077,7 +1084,8 @@ of their own, and the mode.
 
 **Metrics.** `/metrics` is in the Prometheus text format, version 0.0.4. The values of the
 labels come from the fixed sets below and from the configuration, never from a request,
-and every series exists from the start. A text is served for up to 250 ms before a new
+and every series exists from the start; those about checks (§7.11) only with
+`forward_auth`. A text is served for up to 250 ms before a new
 one is rendered. The metrics may change before 1.0.
 
 | Metric | Type | Labels and meaning |
@@ -1095,6 +1103,7 @@ one is rendered. The metrics may change before 1.0.
 | `powgate_sources_tracked`, `powgate_sources_gated` | gauge | per engine: client groups that are measured by themselves, and those that had a level of their own at the last tick |
 | `powgate_untracked_events_total` | counter | per engine: events of client groups that found the table full |
 | `powgate_connections`, `powgate_connections_limit` | gauge | open connections of the proxy listener, and `limits.max_connections` |
+| `powgate_check_connections`, `powgate_check_connections_limit` | gauge | only with `forward_auth`: the same for the check listener (§7.11), which has as many places of its own |
 | `powgate_tunnels`, `powgate_tunnels_limit`, `powgate_tunnels_per_group_limit` | gauge | open tunnels (§7.8), `limits.max_tunnels` and `limits.per_block_tunnels` |
 | `powgate_requests_in_flight`, `powgate_requests_in_flight_per_group_limit` | gauge | requests that hold a place in flight (§7.4): those that are forwarded and submissions to the verify endpoint; and `limits.per_block_in_flight` |
 | `powgate_limiter_keys` | gauge | `limiter`: `per_token`, `per_block`, `verify`, `route` (all `ratelimit` routes together); keys held |
@@ -1113,10 +1122,12 @@ already gone. `outcome` is one of these:
 | `outcome` | Meaning |
 |-----------|---------|
 | `forwarded` | the upstream answered, whatever the status, and the answer was passed on; also an upgrade |
+| `allowed` | only with `forward_auth`: `200` to a check (§7.11); the front proxy passes the request on |
 | `challenged`, `challenge_required` | refused by the gate: the challenge page (row 6 of §7.4), `429 challenge_required` (row 7) |
 | `rate_limited`, `in_flight_limited` | `429 rate_limited` from a rate limiter, or because the client group had no place left for a request in flight |
 | `too_many_tunnels` | `503 too_many_tunnels` |
-| `bad_request`, `uri_too_long` | `400`, `414` (§7.1) |
+| `bad_request`, `uri_too_long` | `400`, `414` (§7.1; also of a check, §7.11) |
+| `forbidden` | only with `forward_auth`: `403` to a check of a peer that is not in `trusted_proxies` (§7.11) |
 | `request_timeout` | `408`, the client's request body was too slow (§7.8) |
 | `bad_gateway`, `gateway_timeout` | `502`, `504` (§7.8); `powgate_upstream_errors_total` has the reasons |
 | `internal_error` | `500` |
@@ -1126,6 +1137,13 @@ A request whose head powgate refuses to read (`431`, or a malformed one) has no 
 counts nowhere. The answer to a forwarded request counts when its head arrives, so a
 client that goes away in the middle of the body still counts as `forwarded`.
 
+With `forward_auth`, the checks are counted instead: each one once, as the request that it
+is about. What comes to the proxy listener for a non-reserved path, such as Nginx for the
+page of a refused request, is not counted again. As powgate does not forward anything,
+`forwarded` and every other outcome of forwarding, the metrics about the upstream and those
+about tunnels stay 0; so do the rates of upstream `404`s (`kind="not_found"`). Only
+submissions to the verify endpoint are in flight.
+
 ### 7.10 Connections and shutdown
 
 * The proxy listener holds at most `limits.max_connections` connections, upgraded
@@ -1133,7 +1151,9 @@ client that goes away in the middle of the body still counts as `forwarded`.
   kernel's accept queue until one closes. The admin listener is not counted. The metrics
   listener has a cap of its own, 32 connections, which works in the same way. It closes a
   connection after one request, and the place of a connection is free again after 100 ms
-  at the earliest, so it answers at most 320 requests per second.
+  at the earliest, so it answers at most 320 requests per second. The check listener (§7.11)
+  has `limits.max_connections` places of its own, so that those who fill the proxy listener,
+  which visitors reach through the front proxy, cannot keep the checks waiting.
 * A connection must deliver a complete request head within `timeouts.header_read`
   of being accepted, or of the first byte of a later request, and is closed after
   `timeouts.idle` without a request.
@@ -1148,6 +1168,103 @@ client that goes away in the middle of the body still counts as `forwarded`.
   finish the request it is serving for at most 10 seconds; then it closes the
   connections that are still open, such as server-sent event streams. A second
   signal ends the wait at once.
+
+### 7.11 Checks of a front proxy (forward auth)
+
+With `forward_auth` (CONFIG.md), powgate stands beside a front proxy instead of in front of
+an application. Before the front proxy passes a request on to an application, it asks
+powgate about it: it sends a **check** to `forward_auth.listen`. Only requests under
+`/.powgate/` go to `listen` directly, without a check.
+
+```text
+browser            front proxy                                powgate          application
+   | GET /page          |                                        |                  |
+   |------------------->| GET /  (X-Forwarded-Uri: /page, ...)   |                  |
+   |                    |---------- forward_auth.listen -------->|                  |
+   |                    |  200, or the answer for the browser    |                  |
+   |                    |<---------------------------------------|                  |
+   |                    | GET /page, only after 200              |                  |
+   |                    |---------------------------------------------------------->|
+   | POST /.powgate/verify                                       |                  |
+   |------------------->|--------------- listen ---------------->|                  |
+```
+
+`forward_auth.proxy` says which proxy asks. That decides which two headers describe the
+request, and which form a refusal has:
+
+| `proxy`            | Target               | Method               | Refusal                            |
+|--------------------|----------------------|----------------------|------------------------------------|
+| `traefik`, `caddy` | `X-Forwarded-Uri`    | `X-Forwarded-Method` | the answer for the client itself   |
+| `nginx`            | `X-Original-URI`     | `X-Original-Method`  | `401` with `X-Powgate-Answer`      |
+
+**The check.** These rules are evaluated in order; the first that applies decides:
+
+1. The peer is not in `trusted_proxies` (§3.1): `403` with `{"error":"forbidden"}`, whatever
+   the request is.
+2. The check does not describe a request: `400` with `{"error":"bad_request"}`. It does
+   if it has exactly one field line of each of the two headers; if the target is in origin
+   form, starts with `/`, contains no `#`, and is one that powgate accepts in a request line;
+   and if the method is a token (RFC 9110 §5.6.2).
+3. The path of the target is reserved (§7.1): `404` with `{"error":"not_found"}`.
+4. Otherwise powgate decides about the described request as in §7.4, including its length
+   (§7.1), in every mode. The client IP, the effective host and the scheme follow from the
+   headers of the check as in §3; there is no absolute-form target.
+   * The request may pass: `200` without a body, with `Cache-Control: no-store`.
+   * It is refused: for `traefik` and `caddy`, exactly the answer that the client would get
+     from powgate in front of an application: the challenge page (§7.3), a `429` in one of its
+     two forms (§7.7), or `400` or `414` (§7.1). For `nginx`, see below.
+
+Everything else in a check means nothing: its own method, target and body, an offer of an
+upgrade, and the two headers of the other kind of proxy. These may come from the client, so
+they are never a substitute for missing ones, and never a contradiction to those that count.
+
+Notes:
+
+* *A fragment* (rule 2) is no part of a request target. In front of an application powgate
+  cuts it off, and forwards what is left. A front proxy may pass it on, though: powgate would
+  judge `/hooks/` where the application gets `/hooks/#/../../admin`.
+* *Reserved paths* (rule 3) never go to an application, and to serve one here is not
+  possible, because the front proxy takes a `200` for a yes. If a front proxy asks about them
+  because it does not route them to `listen`, nobody can solve a challenge, and powgate says
+  so in its log. But they also occur in a correct setup: a front proxy that resolves
+  dot-segments before it chooses a route asks about `/.powgate/../admin`.
+* *`CONNECT`* is judged by its path like any other method, unlike in §7.1. This is how Caddy
+  describes a WebSocket over HTTP/3. It is not a navigation (§7.5).
+* A check takes no place in flight (§7.4) and no tunnel (§7.8), and the adaptive engines
+  hear nothing of the application's answer: no `404` counts.
+
+**Refusals for `nginx`.** `auth_request` only knows a 2xx, `401` and `403`, and drops the
+body. A refusal with a page therefore is `401` without a body, with `Cache-Control: no-store`
+and one more header, which describes the page. There is no `WWW-Authenticate`. `400`, `404`,
+`414` and `500` stay what they are: Nginx answers `500` then, and passes nothing on.
+
+```text
+X-Powgate-Answer = "challenge" "=" bits      ; 503 with the challenge page (§7.3)
+                 / reason "=" seconds        ; 429 (§7.7) with this Retry-After
+reason           = "challenge_required" / "rate_limited"
+```
+
+`bits` and `seconds` are canonical decimals (§2.4). `bits` is the difficulty of a level, in
+`adaptive.levels` or in those of a route; `seconds` is 1 to 3600. Example: `challenge=16`.
+Vectors: `answer_header_cases`.
+
+**`listen`.** Reserved paths are served as in §7.1. Every other path gets `404` with
+`{"error":"not_found"}`, with one exception: with `proxy: nginx`, a request from a trusted
+peer that has exactly one `X-Powgate-Answer` line with a valid value gets the answer that the
+value describes, whatever its method. A challenge is a fresh one, for the context of *this*
+request (`400` if none can be formed, §7.1); a `429` has the form that the headers of this
+request ask for. This decides nothing, and the adaptive engines, the limiters and
+`powgate_requests_total` do not hear of it.
+
+The header is not an authorization, and not signed. A client that gets to send it to `listen`
+through a trusted peer can find out which difficulties the levels have, but gets no further by
+it: `listen` leads to no application, a challenge is bound to the client that asks for it, its
+solution counts in every mode anyway, and a token with fewer bits than required does not open
+the gate (§7.4, rows 6 and 7).
+
+**Connections.** The front proxy keeps connections to the check listener open between its
+checks. Answers `200` and `401` have no body, because Nginx only uses a connection again after
+such an answer. powgate closes an idle one after `timeouts.idle`.
 
 ## 8. Security notes
 
@@ -1198,6 +1315,14 @@ client that goes away in the middle of the body still counts as `forwarded`.
   authenticating proxy would believe it from them too. List single addresses. A
   list that misses the front proxy makes all visitors one IP block, and one client
   group whose own level (§7.4) then concerns everyone.
+* **Checks.** With `forward_auth` (§7.11), everything is decided by headers, so a peer in
+  `trusted_proxies` can not only choose the client address, but also the request that powgate
+  judges. powgate cannot notice when the front proxy describes another request than the one
+  that it passes on. That happens if the front proxy keeps an `X-Forwarded-Uri` that a client
+  has sent, as Traefik does for clients that its entry point trusts;
+  [FORWARD-AUTH.md](FORWARD-AUTH.md) says how to prevent it. Requests that the front proxy
+  does not ask about are not protected. If powgate does not answer, the front proxies that the
+  guide describes pass nothing on.
 * **Concurrency.** The caps on requests in flight and tunnels (§7.4, §7.8) bound what one
   client group can hold open, at every level, on every route and at the verify endpoint.
   The cap on connections (§7.10) only bounds what all clients together can. A connection
@@ -1295,3 +1420,4 @@ are in `parameters`.
 | `admin_host_cases`          | §7.9 loopback `Host` check                                        |
 | `lang_cases`                | §7.3 language choice                                              |
 | `decision_cases`            | §7.4, every combination                                           |
+| `answer_header_cases`       | §7.11 values of `X-Powgate-Answer`, for a configuration whose levels have `level_bits` |

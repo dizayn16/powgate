@@ -1,0 +1,27 @@
+# powgate's configuration in this example. Every key is explained in docs/CONFIG.md;
+# everything that is not mentioned here has its default.
+
+# Caddy passes everything under /.powgate/ on to this address: the files of powgate's page,
+# and the solutions that browsers submit.
+listen: "0.0.0.0:8080"
+
+# Caddy asks here about every other request, before it passes the request on to the website.
+# Nobody else needs to reach this address, so compose.yaml does not publish it.
+forward_auth:
+  listen: "0.0.0.0:8081"
+  proxy: caddy
+
+# Whom powgate believes about the request and the address of its visitor. A check from anybody
+# else gets 403.
+trusted_proxies: ["10.214.2.10/32"]  # Caddy, which has this fixed address in compose.yaml
+
+# The admin API has no password, so powgate only accepts a loopback address here. "mode" in
+# compose.yaml shares powgate's network namespace.
+admin_listen: "127.0.0.1:9090"
+
+# DEMO ONLY: there is no secret, so powgate makes one up at every start and logs a warning
+# about it. A real site sets POWGATE_SECRET or secret_file.
+
+routes:
+  # For the health check in compose.yaml: a program cannot pass a browser check.
+  - { prefix: "/healthz", action: pass }

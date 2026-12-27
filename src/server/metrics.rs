@@ -19,7 +19,9 @@
 //!   without naming an outcome, and [`RequestTally::close`] is the only way to get the
 //!   response out of it.
 //!
-//! The attempts at the verify endpoint are counted by the same means.
+//! The attempts at the verify endpoint are counted by the same means. Beside a front proxy
+//! (PROTOCOL.md §7.11) it is the checks that are counted, each as the request it is about, and
+//! what comes to `listen` is not counted again.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -83,6 +85,8 @@ labels! {
     Outcome {
         /// The upstream answered, with whatever status, and powgate passed that on.
         Forwarded = "forwarded",
+        /// `200` to a check: the front proxy passes the request on.
+        Allowed = "allowed",
         /// `503` with the challenge page.
         Challenged = "challenged",
         /// `429 challenge_required`.
@@ -95,6 +99,8 @@ labels! {
         TooManyTunnels = "too_many_tunnels",
         /// `400 bad_request`.
         BadRequest = "bad_request",
+        /// `403 forbidden` to a check of a peer that is not trusted.
+        Forbidden = "forbidden",
         /// `414 uri_too_long`.
         UriTooLong = "uri_too_long",
         /// `408 request_timeout`: the client delivered its request body too slowly.
@@ -155,6 +161,14 @@ labels! {
         InvalidResponse = "invalid_response",
         /// No response head in time (`504`).
         Timeout = "timeout",
+    }
+}
+
+impl Outcome {
+    /// Whether only a check can end like this. Without `forward_auth` there are none, and
+    /// `/metrics` leaves these outcomes out.
+    pub(crate) fn only_of_checks(self) -> bool {
+        matches!(self, Outcome::Allowed | Outcome::Forbidden)
     }
 }
 
@@ -231,7 +245,8 @@ impl<L: Label> Counters<L> {
 pub(crate) struct RequestTally {
     metrics: Arc<Metrics>,
     action: Action,
-    outcome: Outcome,
+    /// `None` if the request is not to be counted.
+    outcome: Option<Outcome>,
 }
 
 impl RequestTally {
@@ -240,7 +255,7 @@ impl RequestTally {
         RequestTally {
             metrics: Arc::clone(metrics),
             action: Action::None,
-            outcome: Outcome::Aborted,
+            outcome: Some(Outcome::Aborted),
         }
     }
 
@@ -251,14 +266,21 @@ impl RequestTally {
 
     /// Counts the request as what `answer` says it is, and hands out the response.
     pub(crate) fn close(mut self, answer: Answer<Outcome>) -> Response<ResBody> {
-        self.outcome = answer.label;
+        self.outcome = Some(answer.label);
         answer.response
+    }
+
+    /// Does not count the request, because it turned out to be one for a reserved path.
+    pub(crate) fn dismiss(mut self) {
+        self.outcome = None;
     }
 }
 
 impl Drop for RequestTally {
     fn drop(&mut self) {
-        self.metrics.requests(self.action).add(self.outcome);
+        if let Some(outcome) = self.outcome {
+            self.metrics.requests(self.action).add(outcome);
+        }
     }
 }
 
@@ -306,6 +328,11 @@ impl<L: Label> Answer<L> {
     /// complete.
     pub(crate) fn hold(&mut self, slot: BlockSlot) {
         self.response.body_mut().hold(slot);
+    }
+
+    /// The response, for a request that was counted when the front proxy asked about it.
+    pub(crate) fn counted_before(self) -> Response<ResBody> {
+        self.response
     }
 }
 
@@ -413,6 +440,8 @@ mod tests {
             let response = tally.close(Answer::new(outcome, response));
             assert_eq!(response.status(), StatusCode::IM_A_TEAPOT);
         }
+        // One that is none, after all.
+        RequestTally::new(&metrics).dismiss();
         // Lost to a panic.
         let tally = RequestTally::new(&metrics);
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {

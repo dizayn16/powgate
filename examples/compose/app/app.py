@@ -1,4 +1,5 @@
-"""The website that powgate protects in this demo. Standard library only.
+"""The website that powgate protects in this demo, and in ../../forward-auth. Standard library
+only.
 
 /            the page (index.html)
 /api/pulse   JSON for the page: how many requests reached this server, second by second
@@ -56,7 +57,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         # powgate puts the visitor's address into X-Real-IP. Only powgate can connect
-        # to this server (see the networks in compose.yaml), so it can be believed.
+        # to this server (see the networks in compose.yaml), so it can be believed. The
+        # same is true for the front proxies in ../../forward-auth.
         client = self.headers.get("X-Real-IP")
         path = self.path.partition("?")[0]
         if path == "/healthz":  # not counted: it is no visitor

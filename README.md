@@ -336,6 +336,21 @@ every request reaches powgate over HTTPS (with `X-Forwarded-Proto: https` from a
 trusted proxy): over plain HTTP powgate sets the cookie without `Secure`, the
 browser rejects it, and the challenge repeats.
 
+### Beside your proxy instead
+
+If a Traefik, Caddy or Nginx already has your applications behind it, powgate can also
+stand beside it: the proxy asks powgate about every request (`forwardAuth`,
+`forward_auth`, `auth_request`), and passes it on itself. Visitors see the same challenge.
+
+But powgate then only sees the question, and not what happens next. There are no levels by
+`404`s, no caps on requests in flight and on WebSocket connections, and no timeouts for
+uploads. powgate's cookie, and headers that a visitor makes up, get to your application
+unless the proxy removes them. And requests that the proxy does not ask about are not
+protected. So the data path is the better place if you have the choice.
+
+[docs/FORWARD-AUTH.md](docs/FORWARD-AUTH.md) compares the two and has a complete setup for
+each proxy; [`examples/forward-auth`](examples/forward-auth) has them with Docker Compose.
+
 ### Observe first, then protect
 
 Only your own traffic can tell whether the default thresholds fit your site. So go live
@@ -497,6 +512,7 @@ keys are errors, so a typo never falls back to a default silently.
 | Key                                  | Controls                                                      |
 |--------------------------------------|---------------------------------------------------------------|
 | `listen`, `upstream`, `admin_listen` | where powgate listens and which application it protects       |
+| `forward_auth`                       | instead of `upstream`: which [front proxy asks](docs/FORWARD-AUTH.md) about every request, and where |
 | `metrics_listen`                     | an optional listener that serves only `/metrics` and `/healthz` |
 | `trusted_proxies`                    | whose `X-Forwarded-*` headers are believed                    |
 | `secret_file`                        | the HMAC secret (`POWGATE_SECRET` takes precedence)           |
@@ -728,7 +744,7 @@ clients and `pass` routes are not exempt.
 
 | Key                          | Default | Caps                                           | At the cap |
 |------------------------------|---------|------------------------------------------------|------------|
-| `limits.max_connections`     | 4096    | open client connections (without those of `admin_listen` and `metrics_listen`) | powgate stops accepting; new connections wait in the kernel's queue until one closes |
+| `limits.max_connections`     | 4096    | open client connections (without those of `admin_listen` and `metrics_listen`; `forward_auth.listen` has as many of its own) | powgate stops accepting; new connections wait in the kernel's queue until one closes |
 | `limits.per_block_in_flight` | 256     | forwarded requests and submitted solutions of one client group at once | `429 rate_limited` with `Retry-After: 1` |
 | `limits.max_tunnels`         | 1024    | WebSocket (upgraded) connections at once       | `503 {"error":"too_many_tunnels"}` with `Retry-After: 30` |
 | `limits.per_block_tunnels`   | 256     | WebSocket connections of one client group at once | the same `503` |
@@ -936,8 +952,9 @@ powgate is designed to process as little data as possible:
   its own levels. If you set `cookie.ipv4_prefix` to 32, the "network" is a single
   address.
 - **One full address, but never a public one.** If a peer that is not in `trusted_proxies`
-  sends `X-Forwarded-For` from a loopback, private or link-local address, powgate logs that
-  address, at most one in 10 minutes, because it is most likely your front proxy. In a
+  sends `X-Forwarded-For`, or asks for a [check](docs/FORWARD-AUTH.md), from a loopback,
+  private or link-local address, powgate logs that address, at most one in 10 minutes,
+  because it is most likely your front proxy. In a
   local network it can be the device of a user. Apart from this and the networks above,
   nothing in powgate's log points to a client at the default log level; at `debug` it also
   contains the addresses that connect to powgate, normally those of your front proxy.
@@ -963,7 +980,7 @@ problem, and the defaults differ:
 | What decides          | built in: request and upstream `404` rates of the proxied traffic, per client network, per route and for the whole site, with levels and hysteresis | policy rules on User-Agent, path, headers and expressions, with weights and thresholds; expressions can also use the system load average (the default policy ships such rules commented out) |
 | Challenge             | SHA-256 proof-of-work in 4 puzzles                            | several methods, including SHA-256 proof-of-work and a meta-refresh challenge |
 | State                 | HMAC-signed challenges and tokens, counters in memory; nothing to set up | a storage backend for temporary data: in memory by default, or bbolt, S3-compatible storage or Valkey |
-| Integration           | reverse proxy                                                 | reverse proxy, or subrequest authentication next to your proxy |
+| Integration           | reverse proxy; or [beside your proxy](docs/FORWARD-AUTH.md) (Traefik, Caddy, Nginx), with fewer protections: no levels by `404`s, no caps on requests in flight and WebSockets, no upload timeouts | reverse proxy, or subrequest authentication next to your proxy |
 | Language and license  | Rust, MIT                                                     | Go, MIT                                                       |
 | Maturity              | v0.2, experimental                                            | mature and widely deployed                                    |
 
@@ -977,7 +994,6 @@ outdated or unfair, please open an issue.)
 
 Ideas for releases after v0.2, in no particular order and without promises:
 
-- ForwardAuth / `auth_request` mode, so that powgate can run beside a proxy
 - a WebAssembly solver, and memory-hard puzzles (Argon2 or scrypt) as an option
 - triggers based on upstream latency and the rate of `5xx` responses
 - search engine address lists (Google, Bing) and reverse DNS verification

@@ -5,6 +5,8 @@
 
 use http::{HeaderMap, HeaderName};
 
+use crate::answer_header;
+
 pub(crate) const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 pub(crate) const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
 pub(crate) const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
@@ -14,6 +16,8 @@ pub(crate) const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
 pub(crate) const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
 pub(crate) const X_ORIGINAL_URL: HeaderName = HeaderName::from_static("x-original-url");
 pub(crate) const X_REWRITE_URL: HeaderName = HeaderName::from_static("x-rewrite-url");
+
+pub(crate) const X_POWGATE_ANSWER: HeaderName = HeaderName::from_static(answer_header::NAME);
 
 /// Every field line of `name`, in order.
 pub(crate) fn lines<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Vec<&'a [u8]> {

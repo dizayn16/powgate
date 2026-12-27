@@ -350,6 +350,22 @@ geliyorsa (güvenilen bir proxy'den `X-Forwarded-Proto: https` ile) kullanın: d
 HTTP'de powgate çerezi `Secure` olmadan koyar, tarayıcı onu reddeder ve challenge
 tekrarlanır.
 
+### Proxy'nizin arkasında değil, yanında
+
+Uygulamalarınız zaten bir Traefik, Caddy ya da Nginx'in arkasındaysa powgate bu proxy'nin
+yanında da durabilir: proxy her isteği powgate'e sorar (`forwardAuth`, `forward_auth`,
+`auth_request`) ve isteği uygulamaya kendisi iletir. Ziyaretçiler aynı challenge'ı görür.
+
+Ancak powgate bu durumda yalnızca soruyu görür, sonrasında olanları görmez. `404` oranına
+göre seviyeler, işlenmekte olan istekler ile WebSocket bağlantıları için üst sınırlar ve
+yüklemeler için zaman aşımları yoktur. powgate'in çerezi ve bir ziyaretçinin uydurduğu
+başlıklar, proxy bunları silmezse uygulamanıza ulaşır. Proxy'nin sormadığı istekler de
+korunmaz. Bu yüzden seçme şansınız varsa powgate'i trafiğin geçtiği yolun üzerine koyun.
+
+[docs/FORWARD-AUTH.md](docs/FORWARD-AUTH.md) (İngilizce) ikisini karşılaştırır ve her
+proxy için eksiksiz bir kurulum verir; [`examples/forward-auth`](examples/forward-auth)
+aynı kurulumları Docker Compose ile içerir.
+
 ### Önce izleyin, sonra koruyun
 
 Varsayılan eşiklerin sitenize uyup uymadığını yalnızca kendi trafiğiniz gösterebilir. Bu
@@ -522,6 +538,7 @@ dönüşmez.
 | Anahtar                              | Neyi belirler                                                  |
 |--------------------------------------|----------------------------------------------------------------|
 | `listen`, `upstream`, `admin_listen` | powgate'in nerede dinlediğini ve hangi uygulamayı koruduğunu   |
+| `forward_auth`                       | `upstream` yerine: her isteği [hangi ön proxy'nin](docs/FORWARD-AUTH.md) ve nerede soracağını |
 | `metrics_listen`                     | yalnızca `/metrics` ve `/healthz` sunan, isteğe bağlı bir dinleme adresini |
 | `trusted_proxies`                    | `X-Forwarded-*` başlıklarına kimden gelirse inanılacağını      |
 | `secret_file`                        | HMAC anahtarını (`POWGATE_SECRET` önceliklidir)                |
@@ -765,7 +782,7 @@ uygulanır: izin listesindeki istemciler ve `pass` rotaları da muaf değildir.
 
 | Anahtar                      | Varsayılan | Neyi sınırlar                                  | Sınıra ulaşınca |
 |------------------------------|------------|------------------------------------------------|-----------------|
-| `limits.max_connections`     | 4096       | açık istemci bağlantıları (`admin_listen` ve `metrics_listen` bağlantıları sayılmaz) | powgate yeni bağlantı kabul etmeyi bırakır; yeni bağlantılar biri kapanana kadar çekirdeğin kuyruğunda bekler |
+| `limits.max_connections`     | 4096       | açık istemci bağlantıları (`admin_listen` ve `metrics_listen` bağlantıları sayılmaz; `forward_auth.listen` için ayrıca aynı sayıda yer vardır) | powgate yeni bağlantı kabul etmeyi bırakır; yeni bağlantılar biri kapanana kadar çekirdeğin kuyruğunda bekler |
 | `limits.per_block_in_flight` | 256        | bir istemci grubunun aynı anda iletilmekte olan istekleri ve çözüm gönderimleri | `Retry-After: 1` ile `429 rate_limited` |
 | `limits.max_tunnels`         | 1024       | aynı anda açık WebSocket (upgrade edilmiş) bağlantıları | `Retry-After: 30` ile `503 {"error":"too_many_tunnels"}` |
 | `limits.per_block_tunnels`   | 256        | bir istemci grubunun aynı anda açık WebSocket bağlantıları | aynı `503` |
@@ -990,8 +1007,9 @@ powgate olabildiğince az veri işleyecek şekilde tasarlandı:
   `cookie.ipv4_prefix` değerini 32 yaparsanız bu "ağ" tek bir adrestir.
 - **Tam adres yalnızca tek bir durumda, o da asla genel (public) bir adres değil.**
   `trusted_proxies` listesinde olmayan bir bağlantı loopback, özel ya da link-local bir
-  adresten `X-Forwarded-For` gönderirse powgate bu adresi loglar (en fazla 10 dakikada
-  bir), çünkü bu büyük olasılıkla ön proxy'nizdir. Yerel bir ağda bir kullanıcının cihazı
+  adresten `X-Forwarded-For` gönderirse ya da powgate'e bir isteği
+  [sorarsa](docs/FORWARD-AUTH.md) powgate bu adresi loglar (en fazla 10 dakikada bir), çünkü bu büyük olasılıkla ön
+  proxy'nizdir. Yerel bir ağda bir kullanıcının cihazı
   da olabilir.
   Bunun ve yukarıdaki ağların dışında, varsayılan log seviyesinde powgate'in logunda
   istemciye işaret eden bir şey yoktur; `debug` seviyesinde powgate'e bağlanan adresler de
@@ -1019,7 +1037,7 @@ farklıdır:
 | Neye göre karar verir | yerleşik: proxy'lenen trafiğin istek ve upstream `404` hızları, istemci ağı başına, rota başına ve sitenin tamamı için, seviyeler ve histerezisle | User-Agent, yol, başlıklar ve ifadeler (expression) üzerine politika kuralları, ağırlıklar ve eşiklerle; ifadeler sistemin yük ortalamasını (load average) da kullanabilir (varsayılan politikada bu kurallar yorum satırı olarak gelir) |
 | Challenge             | 4 bulmacaya bölünmüş SHA-256 proof-of-work                    | SHA-256 proof-of-work ve meta-refresh challenge dahil birkaç yöntem |
 | Durum                 | HMAC ile imzalı challenge ve tokenlar, bellekte sayaçlar; kurulacak bir şey yok | geçici veriler için bir depolama altyapısı: varsayılan olarak bellek; ya da bbolt, S3 uyumlu depolama veya Valkey |
-| Entegrasyon           | reverse proxy                                                 | reverse proxy ya da proxy'nizin yanında subrequest kimlik doğrulaması |
+| Entegrasyon           | reverse proxy; ya da [proxy'nizin yanında](docs/FORWARD-AUTH.md) (Traefik, Caddy, Nginx), ama daha az korumayla: `404` oranına göre seviye, istek ve WebSocket üst sınırı ve yükleme zaman aşımı yok | reverse proxy ya da proxy'nizin yanında subrequest kimlik doğrulaması |
 | Dil ve lisans         | Rust, MIT                                                     | Go, MIT                                                       |
 | Olgunluk              | v0.2, deneysel                                                | olgun ve yaygın kullanımda                                    |
 
@@ -1034,8 +1052,6 @@ issue açın.)
 
 v0.2 sonrası için fikirler; belirli bir sırası yok ve söz değildir:
 
-- ForwardAuth / `auth_request` modu (powgate'in bir proxy'nin yanında
-  çalışabilmesi için)
 - WebAssembly çözücü ve seçenek olarak belleği yoğun kullanan bulmacalar (Argon2 ya
   da scrypt)
 - upstream gecikmesine ve `5xx` yanıt oranına göre tetikleme

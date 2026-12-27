@@ -83,7 +83,8 @@ warning, which is fine for local testing.
 [`fuzz/`](fuzz/) is a crate of its own with one target for each part that reads
 untrusted input: `path` (normal forms and route matching), `token` (cookies and
 tokens), `verify` (the verify body and the solution), `client_ip`
-(`X-Forwarded-For`, host and scheme) and `config`. The targets do not only look for
+(`X-Forwarded-For`, host and scheme), `answer_header` (`X-Powgate-Answer`) and `config`.
+The targets do not only look for
 panics: each compares the code with a second, plain implementation of what
 `docs/PROTOCOL.md` or `docs/CONFIG.md` promises, so a change of those rules also
 changes `fuzz/src/`.
@@ -131,6 +132,24 @@ powgate at level 0, `flood` shows what visitors see while one client group flood
 `swarm` when the gate closes under many small groups. Each takes less than a minute.
 Everything shares one machine, so compare results from the same machine only, and run
 it before and after a change that touches the request path.
+
+## Beside a front proxy
+
+What powgate answers to the checks of a front proxy ([docs/FORWARD-AUTH.md](docs/FORWARD-AUTH.md))
+is tested in `tests/server/`: `differential.rs` sends the same requests to a powgate in front
+of an application and to one beside a proxy, and `forward_auth.rs` uses stand-ins for Traefik,
+Caddy and Nginx (`front.rs`), which are written from the source code of the real ones. With
+Docker, you can run the test that CI runs with the real ones:
+
+```sh
+cd examples/forward-auth/nginx   # or caddy, or traefik
+docker compose up --build --wait
+node ../test.mjs
+docker compose --profile mode down
+```
+
+A change of `gate::decide` applies to both kinds of setup; only what happens after the
+decision is separate.
 
 ## Changing the protocol
 

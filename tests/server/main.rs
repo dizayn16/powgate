@@ -5,6 +5,9 @@
 mod admin;
 mod assets;
 mod connections;
+mod differential;
+mod forward_auth;
+mod front;
 mod gate;
 mod limits;
 mod metrics;

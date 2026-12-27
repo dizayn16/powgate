@@ -1,7 +1,7 @@
 //! The `powgate` binary: what `--check-config` prints and returns, what the log says about
-//! thresholds that a single client group reaches, about the modes that challenge nobody and
-//! about a front proxy that is missing in `trusted_proxies`; and that nothing that happens to
-//! the log can stop powgate.
+//! thresholds that a single client group reaches, about the modes that challenge nobody, about
+//! a front proxy that is missing in `trusted_proxies` and about one whose checks are not set up
+//! right; and that nothing that happens to the log can stop powgate.
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
@@ -158,10 +158,24 @@ struct Powgate {
 impl Powgate {
     /// Starts powgate with ephemeral ports on all three listeners and these other keys.
     fn start(name: &str, keys: &str) -> Powgate {
-        let config = ConfigFile::with(
+        Powgate::run(ConfigFile::with(
             name,
             &format!("admin_listen: \"127.0.0.1:0\"\nmetrics_listen: \"127.0.0.1:0\"\n{keys}"),
-        );
+        ))
+    }
+
+    /// The same beside the front proxy `proxy`.
+    fn beside(name: &str, proxy: &str, keys: &str) -> Powgate {
+        Powgate::run(ConfigFile::complete(
+            name,
+            &format!(
+                "listen: \"127.0.0.1:0\"\nadmin_listen: \"127.0.0.1:0\"\n\
+                 forward_auth: {{ listen: \"127.0.0.1:0\", proxy: {proxy} }}\n{keys}"
+            ),
+        ))
+    }
+
+    fn run(config: ConfigFile) -> Powgate {
         let mut process = config.command().stderr(Stdio::piped()).spawn().unwrap();
         let stderr = BufReader::new(process.stderr.take().unwrap());
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -207,6 +221,12 @@ impl Powgate {
         let (_, rest) = line.split_once(text).unwrap();
         let end = rest.find([',', ' ']).unwrap_or(rest.len());
         rest[..end].parse().unwrap()
+    }
+
+    /// Sends a check; `headers` are whole lines. The log names the address after the proxy.
+    fn ask(&self, proxy: &str, headers: &str) -> String {
+        let request = format!("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{headers}\r\n");
+        exchange(self.addr(&format!("checks for {proxy} on ")), &request)
     }
 
     /// Sends a request to the proxy listener; `headers` are whole lines.
@@ -347,6 +367,156 @@ fn a_front_proxy_that_is_not_trusted_is_pointed_out_once() {
     powgate.set_mode("off");
     powgate.wait_for("protection mode changed");
     assert_eq!(powgate.lines("trusted_proxies, so"), [""; 0]);
+}
+
+#[test]
+fn check_config_beside_a_front_proxy() {
+    let check = |name: &str, yaml: &str| {
+        let config = ConfigFile::complete(name, yaml);
+        let output = config.command().arg("--check-config").output().unwrap();
+        let path = config.0.display().to_string();
+        let text = |bytes| String::from_utf8(bytes).unwrap().replace(&path, "FILE");
+        (
+            output.status.code(),
+            text(output.stdout),
+            text(output.stderr),
+        )
+    };
+    let beside = "forward_auth: { listen: \"127.0.0.1:8081\", proxy: nginx }\n";
+    let ok = "FILE: configuration OK (secret from POWGATE_SECRET)\n".to_owned();
+    assert_eq!(
+        check("beside", beside),
+        (Some(0), ok.clone(), String::new())
+    );
+    // A threshold without effect is no error, but nobody may rely on it.
+    let levels = "adaptive: { levels: [{ bits: 16, rps: 200, not_found_per_sec: 30 }] }\n";
+    assert_eq!(
+        check("beside-404", &format!("{beside}{levels}")),
+        (
+            Some(0),
+            ok,
+            "FILE: warning: global: not_found_per_sec has no effect with forward_auth, because \
+             powgate does not see the answers of the application; remove it\n"
+                .to_owned()
+        )
+    );
+    for (name, yaml, error) in [
+        (
+            "beside-neither",
+            "mode: auto\n".to_owned(),
+            "upstream: is required, or forward_auth",
+        ),
+        (
+            "beside-both",
+            format!("{beside}upstream: \"http://127.0.0.1:9\"\n"),
+            "forward_auth: cannot be set together with upstream",
+        ),
+    ] {
+        let (code, stdout, stderr) = check(name, &yaml);
+        assert_eq!((code, stdout), (Some(1), String::new()));
+        let expected = format!("FILE: invalid configuration: {error}");
+        assert!(stderr.starts_with(&expected), "{stderr}");
+    }
+}
+
+/// The hints about a front proxy that is not set up right: each is a line of its own, once,
+/// and nothing in it comes from a header.
+#[test]
+fn a_front_proxy_that_is_not_set_up_right_is_pointed_out() {
+    const SECRET: &str = "198.51.100.7";
+    let powgate = Powgate::beside("beside-hints", "nginx", "mode: always\n");
+    powgate.wait_for(", only for /.powgate/ and the pages of refused requests");
+    powgate
+        .wait_for("a client group gets a protection level of its own from 50 requests/s (500 at");
+    assert_eq!(powgate.lines("404s"), [""; 0]);
+    let uri = |uri: &str| {
+        format!("X-Forwarded-For: {SECRET}\r\nX-Original-Method: GET\r\nX-Original-URI: {uri}\r\n")
+    };
+    // What a correct setup can produce as well: a refusal, a target that is none, a path that
+    // Nginx resolves to another one.
+    for (target, status) in [
+        ("/page", 401),
+        ("/page#fragment", 400),
+        ("/<page>", 400),
+        ("/.powgate/../admin", 404),
+        ("/.powgate/nope", 404),
+    ] {
+        let response = powgate.ask("nginx", &uri(target));
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{target}: {response}"
+        );
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(powgate.lines(" WARN "), [""; 0]);
+
+    let several = |headers: &str| {
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| (0..5).for_each(|_| drop(powgate.ask("nginx", headers))));
+            }
+        });
+    };
+    several(&format!(
+        "X-Forwarded-Uri: /{SECRET}\r\nX-Forwarded-Method: GET\r\n"
+    ));
+    let line = powgate.wait_for("a check of the front proxy gets 400");
+    assert!(
+        line.ends_with(
+            "WARN powgate::server::check: a check of the front proxy gets 400, because it has no \
+             X-Original-URI. With forward_auth.proxy nginx, the proxy itself has to set exactly \
+             one X-Original-URI (path and query of the request) and one X-Original-Method in every \
+             check, whatever the visitor sends"
+        ),
+        "{line}"
+    );
+    several(&uri("/.powgate/challenge.js?v=1"));
+    let line = powgate.wait_for("the front proxy asks about ");
+    assert!(
+        line.ends_with(
+            "WARN powgate::server::check: the front proxy asks about /.powgate/challenge.js, so \
+             nobody can solve a challenge. It has to pass everything under /.powgate/ on to \
+             powgate (listen), without a check"
+        ),
+        "{line}"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(powgate.lines(" WARN ").len(), 2, "{:#?}", powgate.lines(""));
+    assert_eq!(powgate.lines(SECRET), [""; 0]);
+
+    let trusted = "trusted_proxies: [\"192.0.2.1\"]\n";
+    let powgate = Powgate::beside("beside-stranger", "traefik", trusted);
+    for _ in 0..3 {
+        let response = powgate.ask("traefik", &format!("X-Forwarded-For: {SECRET}\r\n"));
+        assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+    }
+    let line = powgate.wait_for("is not in trusted_proxies");
+    assert!(
+        line.ends_with(
+            "WARN powgate::server::check: 127.0.0.1 asks for a check (forward_auth.listen) but is \
+             not in trusted_proxies, so it gets 403. If this is your front proxy, add its address \
+             to trusted_proxies: until then no request gets to an application behind it"
+        ),
+        "{line}"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(powgate.lines(" WARN ").len(), 1);
+    assert_eq!(powgate.lines(SECRET), [""; 0]);
+}
+
+#[test]
+fn a_full_check_listener_is_logged() {
+    let powgate = Powgate::beside("beside-full", "caddy", "limits: { max_connections: 2 }\n");
+    let addr = powgate.addr("checks for caddy on ");
+    let _held: Vec<TcpStream> = (0..2).map(|_| TcpStream::connect(addr).unwrap()).collect();
+    let line = powgate.wait_for("connection limit");
+    assert!(
+        line.ends_with(
+            "WARN powgate::server: connection limit of forward_auth.listen reached \
+             (limits.max_connections = 2): new connections wait until one closes"
+        ),
+        "{line}"
+    );
 }
 
 /// One group gets a level of its own with 10 requests at once, and loses it after a second

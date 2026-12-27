@@ -1,0 +1,3 @@
+bits 8
+bits 32
+value challenge=8

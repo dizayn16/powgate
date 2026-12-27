@@ -1,6 +1,7 @@
 # Keys
 "\x0alisten: "
 "\x0aupstream: "
+"\x0aforward_auth: "
 "\x0aadmin_listen: "
 "\x0ametrics_listen: "
 "\x0atrusted_proxies: "
@@ -14,6 +15,7 @@
 "\x0aroutes: "
 "\x0aallowlist: "
 "\x0atimeouts: "
+"proxy: "
 "strip_prefixes: "
 "name: "
 "ttl: "
@@ -51,6 +53,9 @@
 "/admin."
 "/..;/"
 # Values
+"traefik"
+"caddy"
+"nginx"
 "pass"
 "ratelimit"
 "challenge"

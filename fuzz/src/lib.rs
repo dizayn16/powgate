@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod answer_header;
 pub mod client_ip;
 pub mod config;
 #[cfg(test)]

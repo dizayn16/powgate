@@ -8,6 +8,7 @@ use http::header::{
 use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 
 use super::body::ResBody;
+use crate::answer_header::Reason;
 use crate::pow::Lang;
 
 /// `Content-Security-Policy` of both HTML pages (challenge `503`, blocked `429`).
@@ -35,26 +36,6 @@ const PLACEHOLDER_LANG: &str = "{{POWGATE_LANG}}";
 const PLACEHOLDER_REASON: &str = "{{POWGATE_REASON}}";
 const PLACEHOLDER_RETRY_AFTER: &str = "{{POWGATE_RETRY_AFTER}}";
 
-/// Why a `429` was sent (PROTOCOL.md §7.7).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Reason {
-    /// Decision `TooManyRequests`: no satisfying token.
-    ChallengeRequired,
-    /// A rate limiter refused the request, or its IP block has no place left for a
-    /// request in flight.
-    RateLimited,
-}
-
-impl Reason {
-    /// The `"error"` value and the `{{POWGATE_REASON}}` replacement.
-    pub(crate) fn code(self) -> &'static str {
-        match self {
-            Reason::ChallengeRequired => "challenge_required",
-            Reason::RateLimited => "rate_limited",
-        }
-    }
-}
-
 /// A JSON error response: `{"error":"<code>"}` with `Content-Type:
 /// application/json`, `Cache-Control: no-store` and `X-Content-Type-Options:
 /// nosniff`.
@@ -71,6 +52,11 @@ pub(crate) fn json_error(status: StatusCode, code: &str) -> Response<ResBody> {
 /// `400 {"error":"bad_request"}`.
 pub(crate) fn bad_request() -> Response<ResBody> {
     json_error(StatusCode::BAD_REQUEST, "bad_request")
+}
+
+/// `403 {"error":"forbidden"}`.
+pub(crate) fn forbidden() -> Response<ResBody> {
+    json_error(StatusCode::FORBIDDEN, "forbidden")
 }
 
 /// `404 {"error":"not_found"}`.
@@ -261,6 +247,20 @@ mod tests {
                 assert!(!page.contains("{{POWGATE_"), "{page}");
                 assert!(page.contains(&format!(r#"data-reason="{}""#, reason.code())));
                 assert!(page.contains("<strong>17</strong>"));
+            }
+        }
+    }
+
+    /// docs/FORWARD-AUTH.md sets a limit of 64 KiB in Traefik, which makes a `401` of every
+    /// larger answer.
+    #[test]
+    fn pages_are_much_smaller_than_what_a_front_proxy_accepts() {
+        let pages = Pages::new();
+        let challenge = "x".repeat(1000);
+        for lang in [Lang::En, Lang::Tr] {
+            assert!(pages.challenge_body(lang, &challenge).len() < 16 * 1024);
+            for reason in [Reason::ChallengeRequired, Reason::RateLimited] {
+                assert!(pages.blocked_body(lang, reason, u64::MAX).len() < 16 * 1024);
             }
         }
     }

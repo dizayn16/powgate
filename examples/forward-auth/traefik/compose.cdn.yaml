@@ -1,0 +1,11 @@
+# Only for the test, together with compose.yaml: an entry point that believes everything
+# that a visitor says in X-Forwarded-* headers, as it believes a CDN.
+#
+#   export COMPOSE_FILE=compose.yaml:compose.cdn.yaml
+#   docker compose up --wait
+#   ENTRY_POINT_BELIEVES_VISITORS=yes node ../test.mjs
+
+services:
+  traefik:
+    volumes:
+      - ./traefik.cdn.yaml:/etc/traefik/traefik.yaml:ro,z
