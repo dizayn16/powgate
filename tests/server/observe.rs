@@ -9,8 +9,8 @@ use http_body_util::Full;
 use serde_json::Value;
 
 use crate::support::{
-    Connection, Gate, Reply, api, challenge_json, distributed_load, echo_through, mint_token,
-    navigation, open_tunnel, request, send,
+    Connection, Gate, Limit, Reply, api, challenge_json, distributed_load, echo_through,
+    mint_token, navigation, open_tunnel, request,
 };
 
 const CLIENT: [(&str, &str); 2] = [("x-forwarded-for", "203.0.113.7"), ("user-agent", "ua-1")];
@@ -208,11 +208,11 @@ async fn limits_that_are_not_the_gate_hold_in_observe() {
          - { prefix: \"/api/\", action: ratelimit, per_ip_rps: 1, burst: 1 }\n",
     )
     .await;
-    assert_eq!(gate.send(api("/api/x", &CLIENT)).await.status, 200);
-    let limited = gate.send(api("/api/x", &CLIENT)).await;
+    let ask = async || gate.send(api("/api/x", &CLIENT)).await;
+    let limited = Limit::with_burst(1).refusal(ask).await;
     limited.assert_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
 
-    let slow = tokio::spawn(send(gate.addr, api("/slow?ms=1000", &CLIENT)));
+    let held = gate.hold(&CLIENT);
     gate.status_when("a request is in flight", |status| {
         status["connections"]["requests_in_flight"] == 1
     })
@@ -220,7 +220,7 @@ async fn limits_that_are_not_the_gate_hold_in_observe() {
     let limited = gate.send(api("/", &CLIENT)).await;
     limited.assert_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     assert_eq!(limited.header("retry-after"), "1");
-    assert_eq!(slow.await.unwrap().status, 200);
+    gate.complete([held]).await;
 
     let _tunnel = open_tunnel(gate.addr, "203.0.113.7").await;
     let upgrade = [
@@ -247,17 +247,17 @@ async fn limiters_for_verified_traffic_are_not_asked_in_observe() {
     assert_eq!(limiters["per_block_keys"], 0, "{limiters}");
     // In mode `auto` the second request is one too many.
     gate.set_mode("auto").await;
-    assert_eq!(gate.send(api("/", &headers)).await.status, 200);
-    let limited = gate.send(api("/", &headers)).await;
+    let ask = async || gate.send(api("/", &headers)).await;
+    let limited = Limit::with_burst(1).refusal(ask).await;
     limited.assert_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
 }
 
 #[tokio::test]
 async fn a_flooding_group_is_observed_alone() {
-    // A group gets a level of its own with its 10th request within one second.
+    // A group gets a level of its own with its 10th request at once.
     let gate = Gate::start(
-        "mode: observe\nadaptive:\n  window: 1s\n  cooldown: 1h\n  levels:\n    \
-         - { bits: 8, rps: 40 }\n",
+        "mode: observe\nadaptive:\n  window: 50s\n  cooldown: 1h\n  levels:\n    \
+         - { bits: 8, rps: 0.8 }\n",
     )
     .await;
     let mut flooder = Connection::open(gate.addr).await;
@@ -273,16 +273,22 @@ async fn a_flooding_group_is_observed_alone() {
         })
         .await;
     assert_eq!(status["global"]["level"], 0, "{status}");
-    // As in mode `auto`, nine get through, or up to nine more if a tick comes in between.
+    // As in mode `auto`, nine get through, or a few more if ticks come in between.
     let (navigation, other) = would_refuse(&gate).await;
     assert_eq!(navigation, 0, "the visitor was not concerned");
-    assert!((182..=191).contains(&other), "{other} would be refused");
+    assert!((189..=191).contains(&other), "{other} would be refused");
     assert_eq!(gate.upstream.hits(), 201);
 }
 
 #[tokio::test]
 async fn levels_fall_again_in_observe() {
-    let gate = Gate::start(&LEVEL.replace("cooldown: 1h", "cooldown: 1s")).await;
+    // 18 of the requests within three seconds raise the level, which then stays for some seconds:
+    // on a machine that is busy with something else, nobody must miss it.
+    let gate = Gate::start(
+        "mode: observe\nadaptive:\n  window: 3s\n  cooldown: 1s\n  levels:\n    \
+         - { bits: 9, rps: 6 }\n",
+    )
+    .await;
     for _ in 0..2 {
         distributed_load(&gate, "/", 60).await;
         gate.status_when("the level rises", |status| status["global"]["level"] == 1)

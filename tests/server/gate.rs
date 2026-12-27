@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use crate::support::{
-    ALWAYS, Connection, Gate, Reply, api, challenge_json, challenge_text, distributed_load,
+    ALWAYS, Connection, Gate, Limit, Reply, api, challenge_json, challenge_text, distributed_load,
     navigation, now, request, send, solve, verify_request,
 };
 use http::StatusCode;
@@ -249,19 +249,16 @@ async fn pass_and_ratelimit_routes() {
     );
 
     // `ratelimit`: forwarded while the IP block is within its burst.
-    for _ in 0..2 {
-        assert_eq!(
-            gate.send(api("/api/x", &CLIENT)).await.status,
-            StatusCode::OK
-        );
-    }
-    let reply = gate.send(api("/api/x", &CLIENT)).await;
+    let mut limit = Limit::with_burst(2);
+    let ask = async || gate.send(api("/api/x", &CLIENT)).await;
+    let reply = limit.refusal(ask).await;
     reply.assert_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     let retry_after: u64 = reply.header("retry-after").parse().unwrap();
     assert!((1..=2).contains(&retry_after), "{retry_after}");
 
     // A navigation gets the blocked page with the limiter's reason.
-    let reply = gate.send(navigation("/api/x", &CLIENT)).await;
+    let ask = async || gate.send(navigation("/api/x", &CLIENT)).await;
+    let reply = limit.refusal(ask).await;
     assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
     assert_page_headers(&reply);
     assert!(reply.text().contains(r#"data-reason="rate_limited""#));
@@ -307,10 +304,8 @@ async fn per_token_limit() {
     .await;
     let cookie = gate.obtain_token(&CLIENT).await;
     let headers = [CLIENT[0], CLIENT[1], ("cookie", cookie.as_str())];
-    for _ in 0..2 {
-        assert_eq!(gate.send(api("/", &headers)).await.status, StatusCode::OK);
-    }
-    let reply = gate.send(api("/", &headers)).await;
+    let ask = async || gate.send(api("/", &headers)).await;
+    let reply = Limit::with_burst(2).refusal(ask).await;
     reply.assert_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     assert!(reply.header("retry-after").parse::<u64>().unwrap() >= 1);
 }
@@ -332,16 +327,12 @@ async fn per_block_cap_spans_tokens() {
         let all = [headers[0], headers[1], ("cookie", cookie)];
         send(gate.addr, api("/", &all))
     };
-    assert_eq!(with(a_headers, &a).await.status, StatusCode::OK);
-    assert_eq!(with(a_headers, &a).await.status, StatusCode::OK);
-    assert_eq!(with(b_headers, &b).await.status, StatusCode::OK);
-    // The block's burst of 3 is used up, whichever token asks.
-    with(b_headers, &b)
-        .await
-        .assert_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
-    with(a_headers, &a)
-        .await
-        .assert_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    // Once the first token has used up the block's burst of 3, the second one gets nothing.
+    let mut limit = Limit::with_burst(3);
+    for (headers, token) in [(a_headers, &a), (b_headers, &b)] {
+        let reply = limit.refusal(async || with(headers, token).await).await;
+        reply.assert_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    }
 
     // Another block is not affected.
     let c_headers = [("x-forwarded-for", "198.51.100.7"), ("user-agent", "ua-c")];
@@ -365,14 +356,9 @@ async fn allowlisted_networks_skip_the_challenge_but_not_route_limits() {
         gate.send(navigation("/", &other)).await.status,
         StatusCode::SERVICE_UNAVAILABLE
     );
-    assert_eq!(
-        gate.send(api("/api/x", &CLIENT)).await.status,
-        StatusCode::OK
-    );
-    assert_eq!(
-        gate.send(api("/api/x", &CLIENT)).await.status,
-        StatusCode::TOO_MANY_REQUESTS
-    );
+    let ask = async || gate.send(api("/api/x", &CLIENT)).await;
+    let reply = Limit::with_burst(1).refusal(ask).await;
+    reply.assert_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
 }
 
 #[tokio::test]
@@ -402,14 +388,9 @@ async fn mode_off_never_challenges() {
         StatusCode::OK
     );
     // Rate-limit routes still apply.
-    assert_eq!(
-        gate.send(api("/api/x", &CLIENT)).await.status,
-        StatusCode::OK
-    );
-    assert_eq!(
-        gate.send(api("/api/x", &CLIENT)).await.status,
-        StatusCode::TOO_MANY_REQUESTS
-    );
+    let ask = async || gate.send(api("/api/x", &CLIENT)).await;
+    let reply = Limit::with_burst(1).refusal(ask).await;
+    reply.assert_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
 }
 
 /// Asserts that a visitor who has sent nothing before is challenged on `path`;

@@ -39,6 +39,9 @@ of `-`: powgate now removes it.
   `X_Request_Id`, arrive as before. See
   [GHSA-545j-6ch5-c4xq](https://github.com/dizayn16/powgate/security/advisories/GHSA-545j-6ch5-c4xq).
 
+  With `forward_auth`, requests do not come through powgate, so there the front proxy has to drop
+  such names. The setups in `docs/FORWARD-AUTH.md` do.
+
 ### Added
 
 - `forward_auth` (new, instead of `upstream`): powgate can stand beside a front proxy that

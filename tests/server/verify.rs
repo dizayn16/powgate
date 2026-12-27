@@ -1,15 +1,13 @@
 //! `POST /.powgate/verify` (PROTOCOL.md §5.3 and §5.4): every failure code, in
 //! the order of the spec.
 
-use std::time::{Duration, Instant};
-
 use http::StatusCode;
 use powgate::pow::{self, VerifyRequest};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 use crate::support::{
-    ALWAYS, Gate, challenge_json, craft_challenge, navigation, now, raw, request, solve,
+    ALWAYS, AT_ONCE, Gate, challenge_json, craft_challenge, navigation, now, raw, request, solve,
     verify_request,
 };
 
@@ -94,20 +92,19 @@ async fn large_content_length_is_refused_before_reading() {
         )
         .await
         .unwrap();
-    // No body is sent: an answer proves that powgate did not wait for one.
-    let started = Instant::now();
-    let mut response = vec![0u8; 1024];
-    let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut response))
+    // No body is sent: an answer proves that powgate did not wait for one. (It closes the
+    // connection.)
+    let mut response = Vec::new();
+    tokio::time::timeout(AT_ONCE, stream.read_to_end(&mut response))
         .await
         .expect("powgate waited for the body")
         .unwrap();
-    let response = String::from_utf8_lossy(&response[..n]).into_owned();
+    let response = String::from_utf8_lossy(&response).into_owned();
     assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
     assert!(
         response.ends_with(r#"{"error":"bad_request"}"#),
         "{response}"
     );
-    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[tokio::test]

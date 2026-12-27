@@ -9,11 +9,12 @@ use crate::support::{
     Connection, Gate, api, challenge_json, group, mint_token, navigation, request,
 };
 
-/// A group gets a level of its own with its 10th request or its 5th upstream 404
-/// within one second, a quarter of what raises the shared level. The long cooldown
+/// A group gets a level of its own with its 10th request or its 5th upstream 404 at once, a
+/// quarter of what raises the shared level. Every tick that comes in between takes a fiftieth
+/// of the count away, so it hardly matters how long the requests take. The long cooldown
 /// keeps levels up for the rest of a test.
-const CONFIG: &str = "adaptive:\n  window: 1s\n  cooldown: 1h\n  levels:\n    \
-                      - { bits: 8, rps: 40, not_found_per_sec: 20 }\n";
+const CONFIG: &str = "adaptive:\n  window: 50s\n  cooldown: 1h\n  levels:\n    \
+                      - { bits: 8, rps: 0.8, not_found_per_sec: 0.4 }\n";
 
 const FLOODER: [(&str, &str); 2] = [
     ("x-forwarded-for", "203.0.113.7"),
@@ -60,9 +61,9 @@ async fn a_flooding_group_is_gated_alone() {
     assert_undisturbed(&gate, &VISITOR).await;
 
     // The gate closes on the request that crosses the threshold, not at the next tick:
-    // nine get through, or up to nine more if a tick came in between.
+    // nine get through, or a few more if ticks came in between.
     let forwarded = flood(&gate, "/", &FLOODER, 200).await;
-    assert!((9..=18).contains(&forwarded), "{forwarded} forwarded");
+    assert!((9..=11).contains(&forwarded), "{forwarded} forwarded");
     assert_eq!(gate.upstream.hits(), 2 + forwarded);
 
     // A page of the flooding group is answered with the challenge, also for another
@@ -99,7 +100,7 @@ async fn a_scanner_is_gated_alone() {
     let gate = Gate::start(CONFIG).await;
     // The fifth 404 closes the gate, long before the tenth request.
     let forwarded = flood(&gate, "/missing", &FLOODER, 100).await;
-    assert!((5..=9).contains(&forwarded), "{forwarded} forwarded");
+    assert!((5..=6).contains(&forwarded), "{forwarded} forwarded");
     assert_undisturbed(&gate, &VISITOR).await;
     let status = gate
         .status_when("one gated source", |status| {
@@ -112,9 +113,9 @@ async fn a_scanner_is_gated_alone() {
 #[tokio::test]
 async fn status_separates_what_counts_for_everyone() {
     // A window that holds everything the test sends. The 100th request at once gates a
-    // group, or the 102nd if a tick comes in between.
+    // group, or one of the next if ticks come in between.
     let gate = Gate::start(
-        "adaptive:\n  window: 40s\n  cooldown: 1h\n  levels:\n    - { bits: 8, rps: 10 }\n",
+        "adaptive:\n  window: 200s\n  cooldown: 1h\n  levels:\n    - { bits: 8, rps: 2 }\n",
     )
     .await;
     // One of the 150 requests is for a page, so both kinds of refusal are among them.
@@ -123,7 +124,7 @@ async fn status_separates_what_counts_for_everyone() {
     let page = gate.send(navigation("/", &FLOODER)).await;
     assert_eq!(page.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(flood(&gate, "/", &VISITOR, 11).await, 11);
-    let per_sec = |n: usize| n as f64 / 40.0;
+    let per_sec = |n: usize| n as f64 / 200.0;
     let status = gate
         .status_when("everything is ticked", |status| {
             status["global"]["rps"] == per_sec(150 + 11)
@@ -152,9 +153,9 @@ async fn status_separates_what_counts_for_everyone() {
 #[tokio::test]
 async fn what_gated_groups_send_with_tokens_reaches_the_application_and_counts_for_nobody_else() {
     // A window that holds everything the test sends. A group is gated by its 100th request at
-    // once, or its 102nd if a tick comes in between; 400 together raise the shared level.
-    const CONFIG: &str = "adaptive:\n  window: 40s\n  cooldown: 1h\n  levels:\n    \
-                          - { bits: 8, rps: 10 }\n";
+    // once, or one of the next if ticks come in between; 400 together raise the shared level.
+    const CONFIG: &str = "adaptive:\n  window: 200s\n  cooldown: 1h\n  levels:\n    \
+                          - { bits: 8, rps: 2 }\n";
     const GROUPS: usize = 3;
     for (share, level) in [("", 0), ("  source_share: null\n", 1)] {
         let gate = Gate::start(&format!("{CONFIG}{share}")).await;
@@ -172,7 +173,7 @@ async fn what_gated_groups_send_with_tokens_reaches_the_application_and_counts_f
         }
         assert_eq!(with_token, GROUPS * 150, "all of it was let through");
         assert_eq!(gate.upstream.hits(), without_token + with_token);
-        let per_sec = |n: usize| n as f64 / 40.0;
+        let per_sec = |n: usize| n as f64 / 200.0;
         let status = gate
             .status_when("everything is ticked", |status| {
                 status["global"]["rps"] == per_sec(GROUPS * 260)
@@ -190,7 +191,7 @@ async fn what_gated_groups_send_with_tokens_reaches_the_application_and_counts_f
 #[tokio::test]
 async fn max_keys_bounds_the_groups_that_are_measured_separately() {
     let gate = Gate::start(
-        "adaptive:\n  window: 60s\n  cooldown: 1h\n  levels:\n    - { bits: 8, rps: 2 }\n\
+        "adaptive:\n  window: 300s\n  cooldown: 1h\n  levels:\n    - { bits: 8, rps: 0.4 }\n\
          limits:\n  max_keys: 2\n",
     )
     .await;
@@ -264,7 +265,7 @@ async fn ipv6_clients_are_one_source_per_48() {
         let headers = [("x-forwarded-for", client.as_str())];
         forwarded += flood(&gate, "/", &headers, 1).await;
     }
-    assert!((9..=18).contains(&forwarded), "{forwarded} forwarded");
+    assert!((9..=11).contains(&forwarded), "{forwarded} forwarded");
     // Its neighbour /48 is another source.
     assert_undisturbed(&gate, &[("x-forwarded-for", "2001:db8:2::1")]).await;
 }
@@ -273,13 +274,13 @@ async fn ipv6_clients_are_one_source_per_48() {
 async fn a_route_engine_gates_a_group_on_its_route_only() {
     let gate = Gate::start(&format!(
         "{CONFIG}routes:\n  - prefix: \"/search\"\n    action: challenge\n    \
-         adaptive:\n      levels:\n        - {{ bits: 9, rps: 12 }}\n"
+         adaptive:\n      levels:\n        - {{ bits: 9, rps: 0.24 }}\n"
     ))
     .await;
-    // The route's engine gates a group at its 3rd request per second there, the global
-    // one at its 10th anywhere.
+    // The route's engine gates a group at its 3rd request at once there, the global one at
+    // its 10th anywhere.
     let forwarded = flood(&gate, "/search", &FLOODER, 6).await;
-    assert!((2..=4).contains(&forwarded), "{forwarded} forwarded");
+    assert!((2..=3).contains(&forwarded), "{forwarded} forwarded");
     let page = gate.send(navigation("/search", &FLOODER)).await;
     assert_eq!(challenge_json(&page.text())["bits"], 9);
     assert_eq!(
