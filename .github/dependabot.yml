@@ -43,6 +43,10 @@ updates:
       - /examples/forward-auth/nginx
     schedule:
       interval: monthly
+    ignore:
+      # An odd minor version is the development branch of Nginx; the setups use the stable one.
+      - dependency-name: nginx
+        versions: ["~> 1.31.0", "~> 1.33.0", "~> 1.35.0"]
     groups:
       demo-images:
         update-types: [minor, patch]

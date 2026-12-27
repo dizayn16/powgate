@@ -4,7 +4,7 @@ Normally powgate stands in the data path: front proxy → powgate → applicatio
 stand beside the front proxy. Then the proxy asks powgate about every request ("forward
 auth", or `auth_request` in Nginx), and passes the request on to the application itself if
 powgate has nothing against it. Visitors see the same: nothing at all until there is an
-attack, and then the challenge.
+attack, and then the challenge. This setup needs powgate v0.3.0 or later.
 
 This guide has the complete setups for [Traefik](#traefik), [Caddy](#caddy) and
 [Nginx](#nginx), for Traefik 3.8, Caddy 2.11 and Nginx 1.30 ([older versions](#older-versions)
@@ -545,6 +545,6 @@ What the setups above need, and what it means if your version does not have it:
 | Traefik: `maxResponseBodySize` | v3.6.9, v2.11.38 | Leave it out. |
 | Traefik: `traefik.docker.allownonrunning` | v3.6.0 | Your sites answer `404` while powgate is stopped. |
 | Caddy drops headers with underscores in their names, and those with dots, which PHP reads the same way | v2.11.4, dots v2.11.5 | If your application reads `X_Original_URL` or `X.Original.URL` as `X-Original-URL`, add a `request_header` for every such spelling to `(ask-powgate)`. |
-| Nginx: `$http_x_original_url` has all lines of the header, and not only the first | v1.23.0 | Put the lines about `X-Original-URL` and `X-Rewrite-URL` in `location /` into every other location that leads to an application, too. With `fastcgi_pass`, they are `fastcgi_param HTTP_X_ORIGINAL_URL "";` and `fastcgi_param HTTP_X_REWRITE_URL "";`. |
+| Nginx: `$http_x_original_url` has all lines of the header, and not only the first | v1.23.0 | Put the lines about `X-Original-URL` and `X-Rewrite-URL` in `location /` into every other location that leads to an application, too. With `fastcgi_pass`, they are `fastcgi_param HTTP_X_ORIGINAL_URL "";` and `fastcgi_param HTTP_X_REWRITE_URL "";`. A location that has such lines of its own takes over none from the `server` block, so repeat those there. |
 
 The setup for Nginx has been tested with 1.18 and later.
