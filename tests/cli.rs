@@ -1,6 +1,7 @@
-//! The `powgate` binary: what `--check-config` prints and returns, and what the log says
-//! about thresholds that a single client group reaches, about mode `observe` and about a
-//! front proxy that is missing in `trusted_proxies`.
+//! The `powgate` binary: what `--check-config` prints and returns, what the log says about
+//! thresholds that a single client group reaches, about the modes that challenge nobody and
+//! about a front proxy that is missing in `trusted_proxies`; and that nothing that happens to
+//! the log can stop powgate.
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
@@ -19,8 +20,12 @@ impl ConfigFile {
 
     /// A configuration with these keys, whose application does not run.
     fn with(name: &str, keys: &str) -> ConfigFile {
-        let path = std::env::temp_dir().join(format!("powgate-cli-{}-{name}", std::process::id()));
         let yaml = format!("listen: \"127.0.0.1:0\"\nupstream: \"http://127.0.0.1:9\"\n{keys}");
+        ConfigFile::complete(name, &yaml)
+    }
+
+    fn complete(name: &str, yaml: &str) -> ConfigFile {
+        let path = std::env::temp_dir().join(format!("powgate-cli-{}-{name}", std::process::id()));
         std::fs::write(&path, yaml).unwrap();
         ConfigFile(path)
     }
@@ -73,6 +78,21 @@ fn check_config_warns_on_stderr_and_succeeds() {
         };
         assert_eq!(String::from_utf8(output.stderr).unwrap(), expected);
     }
+    // A route that takes every path has to do with whole pages, too.
+    let config = ConfigFile::with(
+        "low-route",
+        &format!("routes: [{{ prefix: /, action: challenge, adaptive: {LOW} }}]\n"),
+    );
+    let output = config.command().arg("--check-config").output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!(
+            "{}: warning: {}\n",
+            config.0.display(),
+            WARNING.replace("global:", "route 0 (/):")
+        )
+    );
     // A dry run protects nothing, which a check before an upgrade must not hide.
     let config = ConfigFile::with("observe", "mode: observe\n");
     let output = config.command().arg("--check-config").output().unwrap();
@@ -327,4 +347,408 @@ fn a_front_proxy_that_is_not_trusted_is_pointed_out_once() {
     powgate.set_mode("off");
     powgate.wait_for("protection mode changed");
     assert_eq!(powgate.lines("trusted_proxies, so"), [""; 0]);
+}
+
+/// One group gets a level of its own with 10 requests at once, and loses it after a second
+/// of calm.
+const QUICK: &str = "adaptive: { window: 1s, cooldown: 1s, levels: [{ bits: 8, rps: 40 }] }\n";
+
+#[test]
+fn mode_off_logs_that_nothing_is_challenged() {
+    let powgate = Powgate::start("off", &format!("mode: off\n{QUICK}"));
+    for _ in 0..20 {
+        let response = powgate.send("X-Forwarded-For: 203.0.113.7\r\n");
+        // The application does not run; the gate is not what refuses.
+        assert!(response.starts_with("HTTP/1.1 502 "), "{response}");
+    }
+    powgate.wait_for(
+        "WARN powgate::server: mode off, nothing is challenged: global: 1 client group would get \
+         a protection level of its own: 203.0.113.0/24 (",
+    );
+    // No line that means a closed gate.
+    for real in ["raised", "got a", "got protection"] {
+        assert_eq!(powgate.lines(real), [""; 0]);
+    }
+}
+
+/// Nothing that happens to the log can stop powgate, and its last lines are written before
+/// the process ends.
+#[cfg(unix)]
+mod log {
+    use std::net::TcpListener;
+    use std::process::ChildStderr;
+
+    use super::*;
+
+    /// A running powgate whose log is not collected: the test reads it when it wants to, or
+    /// not at all. Killed on drop.
+    struct Unattended {
+        process: Child,
+        proxy: SocketAddr,
+        admin: SocketAddr,
+        _config: ConfigFile,
+    }
+
+    impl Unattended {
+        /// Starts powgate. The log has been read until it names the addresses.
+        fn start(config: ConfigFile) -> (Unattended, BufReader<ChildStderr>) {
+            let mut process = config.command().stderr(Stdio::piped()).spawn().unwrap();
+            let mut log = BufReader::new(process.stderr.take().unwrap());
+            let mut addr = |text: &str| -> SocketAddr {
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(log.read_line(&mut line).unwrap(), 0, "{text:?} is missing");
+                    if let Some((_, rest)) = line.split_once(text) {
+                        let end = rest.find([',', ' ']).unwrap_or(rest.len());
+                        return rest[..end].parse().unwrap();
+                    }
+                }
+            };
+            let (proxy, admin) = (addr(" listening on "), addr("admin API on "));
+            let powgate = Unattended {
+                process,
+                proxy,
+                admin,
+                _config: config,
+            };
+            (powgate, log)
+        }
+
+        /// With the admin API and these other keys.
+        fn with(name: &str, keys: &str) -> (Unattended, BufReader<ChildStderr>) {
+            let keys = format!("admin_listen: \"127.0.0.1:0\"\n{keys}");
+            Unattended::start(ConfigFile::with(name, &keys))
+        }
+
+        /// Changes the mode `count` times, an even number, so that it is `auto` afterwards.
+        /// Every change is a line in the log.
+        fn change_mode(&self, count: usize) {
+            assert_eq!(count % 2, 0);
+            let mut stream = TcpStream::connect(self.admin).unwrap();
+            stream.set_nodelay(true).unwrap();
+            // If powgate waits for the log, the test has to fail, not to wait as well.
+            let limit = Some(Duration::from_secs(20));
+            stream.set_read_timeout(limit).unwrap();
+            let mut answers = BufReader::new(stream.try_clone().unwrap());
+            for mode in ["off", "auto"].into_iter().cycle().take(count) {
+                let length = mode.len();
+                let request = format!(
+                    "PUT /mode HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\n\r\n{mode}"
+                );
+                stream.write_all(request.as_bytes()).unwrap();
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert_ne!(answers.read_line(&mut head).unwrap(), 0, "powgate is gone");
+                }
+                assert!(head.starts_with("HTTP/1.1 204 "), "{head}");
+            }
+        }
+
+        /// How many client groups have a level of their own, as of the last tick.
+        fn gated_groups(&self) -> u64 {
+            let request = "GET /status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            let response = exchange(self.admin, request);
+            let (_, body) = response.split_once("\r\n\r\n").unwrap();
+            let status: serde_json::Value = serde_json::from_str(body).unwrap();
+            status["global"]["sources"]["gated"].as_u64().unwrap()
+        }
+
+        /// Asserts that the engines go on: a group that floods for a moment gets a level of
+        /// its own, for which there is a line in the log, and loses it again. Needs [`QUICK`].
+        fn assert_ticking(&self) {
+            let request = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+                           X-Forwarded-For: 203.0.113.7\r\n\r\n";
+            for _ in 0..30 {
+                exchange(self.proxy, request);
+            }
+            for gated in [1, 0] {
+                let started = Instant::now();
+                while self.gated_groups() != gated {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(15),
+                        "the number of gated groups does not become {gated}: no more ticks"
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+
+        fn terminate(&self) {
+            let kill = format!("kill -TERM {}", self.process.id());
+            let status = Command::new("/bin/sh").arg("-c").arg(kill).status();
+            assert!(status.unwrap().success());
+        }
+
+        /// The exit status, for which the process has a few seconds.
+        fn exit_code(mut self) -> Option<i32> {
+            exit_code(&mut self.process)
+        }
+    }
+
+    impl Drop for Unattended {
+        fn drop(&mut self) {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
+    }
+
+    /// The exit status of `process`, for which it has a few seconds.
+    fn exit_code(process: &mut Child) -> Option<i32> {
+        let started = Instant::now();
+        loop {
+            if let Some(status) = process.try_wait().unwrap() {
+                return status.code();
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(8),
+                "the process does not end"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Reads `log` from now on, to its end; hands out the lines.
+    fn read(log: impl std::io::Read + Send + 'static) -> mpsc::Receiver<String> {
+        let (lines, read) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(log).lines().map_while(Result::ok) {
+                let _ = lines.send(line);
+            }
+        });
+        read
+    }
+
+    /// The next line of a log that is being read; `None` at its end.
+    fn next_line(log: &mpsc::Receiver<String>) -> Option<String> {
+        match log.recv_timeout(Duration::from_secs(20)) {
+            Ok(line) => Some(line),
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("no more lines, but no end either"),
+        }
+    }
+
+    const MODE_CHANGED: &str = " WARN powgate::server::admin: protection mode changed from ";
+
+    /// As after journald was stopped: whoever read the log is gone, and every write fails.
+    #[test]
+    fn a_log_that_cannot_be_written_stops_nothing() {
+        let keys = format!("{QUICK}limits: {{ max_connections: 5 }}\n");
+        let (powgate, log) = Unattended::with("broken-log", &keys);
+        drop(log);
+        powgate.assert_ticking();
+        // The loop that accepts connections has something to say, too, at its limit ...
+        let held: Vec<TcpStream> = (0..5)
+            .map(|_| TcpStream::connect(powgate.proxy).unwrap())
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        powgate.change_mode(2);
+        drop(held);
+        // ... and goes on.
+        powgate.assert_ticking();
+        powgate.terminate();
+        assert_eq!(powgate.exit_code(), Some(0), "not a graceful shutdown");
+    }
+
+    /// As with a container's log driver that does not keep up: the log is still connected, but
+    /// writing to it blocks. Then its reader comes back.
+    #[test]
+    fn a_log_that_nobody_reads_stops_nothing_and_says_what_is_missing() {
+        // At 121 bytes each, more than the pipe (64 KB) and the queue (1 MB) hold.
+        const CHANGES: usize = 12_000;
+        let (powgate, log) = Unattended::with("unread-log", QUICK);
+        powgate.change_mode(CHANGES);
+        powgate.assert_ticking();
+
+        let log = read(log);
+        let mut seen = 0;
+        let missing: usize = loop {
+            let line = next_line(&log).expect("the number of missing lines");
+            if let Some((_, rest)) =
+                line.split_once(" WARN powgate::log: lines of the log missing here: ")
+            {
+                break rest.split(' ').next().unwrap().parse().unwrap();
+            }
+            seen += usize::from(line.contains(MODE_CHANGED));
+        };
+        // Every change of the mode, and the group that got a level of its own.
+        assert_eq!(seen + missing, CHANGES + 1, "{missing} missing");
+        // The log goes on where it is read again.
+        powgate.change_mode(2);
+        for _ in 0..2 {
+            let line = next_line(&log).unwrap();
+            assert!(line.contains(MODE_CHANGED), "{line}");
+        }
+        powgate.terminate();
+        assert_eq!(powgate.exit_code(), Some(0));
+    }
+
+    /// What is still to be written when powgate ends is written, if somebody reads it.
+    #[test]
+    fn the_last_lines_are_written_before_the_process_ends() {
+        // More than fits into the pipe, and less than fits into the queue.
+        const CHANGES: usize = 3_000;
+        let (powgate, log) = Unattended::with("last-lines", "");
+        powgate.change_mode(CHANGES);
+        powgate.terminate();
+        let log = read(log);
+        let lines: Vec<String> = std::iter::from_fn(|| next_line(&log)).collect();
+        let changes = lines.iter().filter(|line| line.contains(MODE_CHANGED));
+        assert_eq!(changes.count(), CHANGES);
+        let last = lines.last().unwrap();
+        assert!(
+            last.ends_with(" INFO powgate::server: shutdown complete"),
+            "{last}"
+        );
+        assert_eq!(powgate.exit_code(), Some(0));
+
+        // If nobody reads it, the process ends all the same.
+        let (powgate, _log) = Unattended::with("unread-last-lines", "");
+        powgate.change_mode(CHANGES);
+        powgate.terminate();
+        assert_eq!(powgate.exit_code(), Some(0));
+    }
+
+    #[test]
+    fn a_second_signal_ends_powgate_at_once_with_its_last_line() {
+        // An application that takes requests and does not answer them.
+        let application = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream = application.local_addr().unwrap();
+        let (powgate, log) = Unattended::start(ConfigFile::complete(
+            "second-signal",
+            &format!(
+                "listen: \"127.0.0.1:0\"\nadmin_listen: \"127.0.0.1:0\"\n\
+                 upstream: \"http://{upstream}\"\n"
+            ),
+        ));
+        let log = read(log);
+        let mut client = TcpStream::connect(powgate.proxy).unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        let _in_flight = application.accept().unwrap();
+
+        powgate.terminate();
+        while !next_line(&log)
+            .unwrap()
+            .contains("waiting up to 10 s for requests in flight")
+        {}
+        let second = Instant::now();
+        powgate.terminate();
+        let last = std::iter::from_fn(|| next_line(&log)).last().unwrap();
+        assert!(
+            last.ends_with("second shutdown signal: exiting without waiting for open connections"),
+            "{last}"
+        );
+        assert_eq!(powgate.exit_code(), Some(0));
+        assert!(
+            second.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            second.elapsed()
+        );
+    }
+
+    #[test]
+    fn an_error_at_startup_is_the_last_line_of_the_log() {
+        let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap();
+        let yaml = format!("listen: \"{addr}\"\nupstream: \"http://127.0.0.1:9\"\n");
+        let config = ConfigFile::complete("address-in-use", &yaml);
+        let mut command = config.command();
+        // Without a secret there is something in the log before that.
+        command.env_remove("POWGATE_SECRET");
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let lines: Vec<&str> = stderr.lines().collect();
+        let [warning, error] = lines[..] else {
+            panic!("{stderr}");
+        };
+        assert!(
+            warning.contains(" WARN powgate::server: no secret configured"),
+            "{stderr}"
+        );
+        let expected = format!("powgate: cannot listen on {addr}: ");
+        assert!(error.starts_with(&expected), "{stderr}");
+
+        // The same if stderr is stuck before powgate starts, as others write to it as well:
+        // nobody sees the error then, but a supervisor sees that the process has ended.
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let mut filler = writer.try_clone().unwrap();
+        let written = Arc::new(Mutex::new(0));
+        let count = Arc::clone(&written);
+        std::thread::spawn(move || {
+            while filler.write_all(&[b'\n'; 512]).is_ok() {
+                *count.lock().unwrap() += 512;
+            }
+        });
+        let mut before = 0;
+        loop {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = *written.lock().unwrap();
+            if now > 0 && now == before {
+                break;
+            }
+            before = now;
+        }
+        let mut process = command.stderr(writer).spawn().unwrap();
+        assert_eq!(exit_code(&mut process), Some(1));
+
+        // Before the start, errors are printed as ever.
+        let config = ConfigFile::new("invalid-start", "{ source_share: 2 }");
+        let output = config.command().output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let expected = format!("powgate: {}: adaptive.source_share: ", config.0.display());
+        assert!(
+            stderr.starts_with(&expected) && stderr.lines().count() == 1,
+            "{stderr}"
+        );
+    }
+
+    /// Out of file descriptors, `accept` fails ten times per second in each loop.
+    #[test]
+    fn failed_accepts_do_not_flood_the_log() {
+        let config = ConfigFile::with(
+            "descriptors",
+            "metrics_listen: \"127.0.0.1:0\"\ntimeouts: { header_read: 60s }\n",
+        );
+        let mut process = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("ulimit -n 40 && exec \"$0\" --config \"$1\"")
+            .arg(env!("CARGO_BIN_EXE_powgate"))
+            .arg(&config.0)
+            .env("POWGATE_SECRET", "a secret that only the tests use")
+            .env_remove("RUST_LOG")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let log = read(process.stderr.take().unwrap());
+        let wait_for = |text: &str| -> String {
+            loop {
+                let line = next_line(&log).expect(text);
+                if let Some((_, rest)) = line.split_once(text) {
+                    return rest.to_owned();
+                }
+            }
+        };
+        let addr = |text: &str| -> SocketAddr {
+            let rest = wait_for(text);
+            let end = rest.find([',', ' ']).unwrap_or(rest.len());
+            rest[..end].parse().unwrap()
+        };
+        let proxy = addr(" listening on ");
+        let metrics = addr("/metrics and /healthz on ");
+        // The kernel accepts them all, but powgate cannot take the last ones over.
+        let connect = |addr: SocketAddr| TcpStream::connect(addr).unwrap();
+        let _held: Vec<TcpStream> = (0..45).map(|_| connect(proxy)).collect();
+        wait_for("cannot accept a connection: Too many open files");
+        let _scraper = connect(metrics);
+        wait_for("cannot accept a connection to the metrics listener: Too many open files");
+        // They go on failing, but that was all about it for a minute.
+        std::thread::sleep(Duration::from_millis(1500));
+        process.kill().unwrap();
+        process.wait().unwrap();
+        let rest: Vec<String> = std::iter::from_fn(|| next_line(&log)).collect();
+        assert_eq!(rest, [""; 0]);
+    }
 }

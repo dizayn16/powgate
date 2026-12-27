@@ -148,6 +148,13 @@ impl Config {
                 continue;
             };
             let name = self.engine_name(route);
+            // Whether the engine measures all that a browser requests for a page. That is
+            // certain for the global one and for a route that takes every path. Of any other
+            // prefix nobody can tell from here: `/search` is one request of a page, `/shop/`
+            // may be pages with all of their files.
+            let whole_pages = route
+                .and_then(|index| self.routes.get(index))
+                .is_none_or(Route::matches_every_path);
             let window = engine.window.as_secs();
             // The lowest threshold need not be that of level 1.
             let lowest = |threshold: fn(&Level) -> Option<f64>| {
@@ -177,7 +184,7 @@ impl Config {
                     format!(
                         "every client group is challenged {first} ({numbers} = {at_once} at once)"
                     )
-                } else if at_once < REQUESTS_OF_A_PAGE && key == "rps" && route.is_none() {
+                } else if at_once < REQUESTS_OF_A_PAGE && key == "rps" && whole_pages {
                     format!(
                         "a client group is challenged by itself from {at_once} requests at once on \
                          ({numbers}), but a browser can need {REQUESTS_OF_A_PAGE} for a single page: \
@@ -508,6 +515,13 @@ impl Route {
     /// Equal to [`Route::normalized_prefix`] for a prefix without such escapes.
     pub fn decoded_prefix(&self) -> &[u8] {
         &self.decoded_prefix
+    }
+
+    /// Whether a `ratelimit` or `challenge` route with this prefix matches every path (that
+    /// no earlier route has taken): if the prefix is `/`, in whatever spelling.
+    fn matches_every_path(&self) -> bool {
+        // Every normal form of a path starts with `/`.
+        [self.normalized_prefix(), self.decoded_prefix()].contains(&&b"/"[..])
     }
 }
 
@@ -4030,7 +4044,7 @@ mod tests {
 
     #[test]
     fn client_group_notes_about_route_engines_and_first_events() {
-        // A route is seldom a whole page: 12.5 requests at once are fine there.
+        // A route is seldom about whole pages: 12.5 requests at once are fine there.
         let route = notes(
             "routes: [{prefix: /pass, action: pass}, {prefix: /search, action: challenge, \
              adaptive: {levels: [{bits: 16, rps: 5}]}}]",
@@ -4042,6 +4056,39 @@ mod tests {
              requests/s (12.5 at once) on"
         );
         assert_eq!(route.warnings, [""; 0]);
+        // One that takes every path is, however it is written.
+        for prefix in ["/", "//", "/./", "/%2F", "/%252f", "/a/..", "/%5C"] {
+            let config = |rps: u32| {
+                format!(
+                    "routes: [{{prefix: /search, action: challenge}}, {{prefix: \"{prefix}\", \
+                     action: challenge, adaptive: {{levels: [{{bits: 16, rps: {rps}}}]}}}}]"
+                )
+            };
+            let page = notes(&config(39)).warnings;
+            assert_eq!(page.len(), 1, "{prefix}: {page:?}");
+            let start = format!(
+                "route 1 ({prefix}): a client group is challenged by itself from 97.5 requests \
+                 at once on (source_share 0.25 x rps 39 x window 10 s), but a browser can need \
+                 100 for a single page: "
+            );
+            assert!(page[0].starts_with(&start), "{page:?}");
+            assert_eq!(notes(&config(40)).warnings, [""; 0], "{prefix}");
+            // The rule is about the paths that the route really takes.
+            let route = &parse(&with(&config(40))).routes[1];
+            for path in ["/", "/index.html", "/a/b?c", "/%2e%2e/x", "/\u{fc}", ""] {
+                assert!(
+                    policy::lies_under(path.as_bytes(), route),
+                    "{prefix}: {path}"
+                );
+            }
+        }
+        for prefix in ["/a", "/shop/", "/index", "/%20", "/*"] {
+            let some = notes(&format!(
+                "routes: [{{prefix: \"{prefix}\", action: challenge, \
+                 adaptive: {{levels: [{{bits: 16, rps: 5}}]}}}}]"
+            ));
+            assert_eq!(some.warnings, [""; 0], "{prefix}");
+        }
         // `null` for one route: nothing to say about it.
         let off = notes(
             "routes: [{prefix: /search, action: challenge, \

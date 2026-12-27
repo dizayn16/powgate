@@ -8,8 +8,8 @@
 //! * Is one client group a flood all by itself? Then that group gets a level **of its
 //!   own**, starting with the very request that crosses the line, and only that group
 //!   is challenged.
-//! * Is what no such level stopped too much in total? Then the engine's **shared**
-//!   level rises and everyone is challenged.
+//! * Is the traffic of all the others, who have no such level, too much in total? Then the
+//!   engine's **shared** level rises and everyone is challenged.
 //!
 //! So one client cannot put the gate in front of everyone else, while load that is
 //! spread over many groups which are each small is still seen for what it is.
@@ -146,10 +146,11 @@
 //! ## What the shared level sees
 //!
 //! **The shared level of an engine counts exactly the events after which their source
-//! still has no level of its own in that engine**: of the requests, those that no such
-//! level stopped. (An upstream status comes later than its request, which was let
-//! through; it counts if the source has no level by then.) Two other rules look simpler
-//! and fail:
+//! still has no level of its own in that engine**: of the requests, those that met no such
+//! level. (An upstream status comes later than its request, which was let through; it
+//! counts if the source has no level by then.) That is less than what reaches the upstream,
+//! because a level does not stop requests with a token; see the known effects. Two other
+//! rules look simpler and fail:
 //!
 //! * *Counting each source up to its threshold per second* misses groups that burst.
 //!   39 groups that each send 320 requests in one second of every ten never cross
@@ -187,6 +188,13 @@
 //!   everyone else sends. At `s = 0.25` and `h = 0.7` it takes three sources to raise the
 //!   shared level (five if their traffic is steady) and two to hold it (three), and
 //!   fewer if the ordinary traffic is already close to the threshold;
+//! * a source with a level of its own whose clients solve the puzzles gets through, up to
+//!   the limits for verified traffic (`limits.per_token_rps`, `limits.per_block_rps`), and
+//!   the shared level does not react to that, however many such sources there are: 40 of
+//!   them with 190 requests per second each stay at level 1, and everyone else at 0. The
+//!   engine hears of a request before its token is looked at. If it counted those with a
+//!   token, one source could raise the shared level by itself, and the higher difficulty
+//!   would hardly slow down somebody who solves puzzles anyway;
 //! * all clients of a group share its level, and a group that is merely large (a
 //!   carrier's NAT, an office) is judged like any other;
 //! * upstream statuses come after the requests that caused them. The 404s of requests

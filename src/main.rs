@@ -2,13 +2,16 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::IsTerminal as _;
+mod log;
+
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
 use powgate::config::{Config, SecretSource};
-use tracing_subscriber::EnvFilter;
+
+use self::log::Log;
 
 /// Self-hosted reverse proxy with an automatic proof-of-work gate.
 #[derive(Debug, Parser)]
@@ -29,42 +32,45 @@ fn main() -> ExitCode {
     if args.check_config {
         return check_config(&args.config);
     }
-
-    // `RUST_LOG` overrides the default filter, e.g. `RUST_LOG=powgate=debug`.
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("powgate=info"));
-    // Fails only if a subscriber is already installed, which nothing else does.
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        // Colours only on a terminal, not in journald or container logs.
-        .with_ansi(std::io::stderr().is_terminal())
-        .try_init();
-
-    let config = match Config::load(&args.config) {
-        Ok(config) => config,
+    let log = match Log::start() {
+        Ok(log) => log,
         Err(error) => {
-            eprintln!("powgate: {}: {error}", args.config.display());
+            eprintln!("powgate: cannot start the thread that writes the log: {error}");
             return ExitCode::FAILURE;
         }
     };
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("powgate: cannot start the async runtime: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    match runtime.block_on(powgate::server::run(config)) {
+    match serve(&args.config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("powgate: {error:#}");
+            // With the log, so that it comes after its last lines, and so that this does not
+            // wait either if nobody reads stderr.
+            log.line(&format!("powgate: {error}"));
             ExitCode::FAILURE
         }
     }
+}
+
+/// Runs powgate with the configuration file at `path` until a signal ends it. The error is
+/// a message for people.
+fn serve(path: &Path) -> Result<(), String> {
+    let config = Config::load(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    run_to_end(powgate::server::run(config))
+        .map_err(|error| format!("cannot start the async runtime: {error}"))?
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// Runs `future` to its end, and then waits for nothing that it has left running.
+///
+/// Dropping the runtime would do that: until every lookup of the upstream's name has come
+/// back that is still on its way, which takes many seconds if the name server does not
+/// answer. Neither the end of a shutdown nor a second signal may depend on it.
+fn run_to_end<F: Future>(future: F) -> std::io::Result<F::Output> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let output = runtime.block_on(future);
+    runtime.shutdown_background();
+    Ok(output)
 }
 
 /// `--check-config`: loads and validates the configuration, then resolves the secret
@@ -100,5 +106,34 @@ fn check_config(path: &Path) -> ExitCode {
             eprintln!("{}: {error}", path.display());
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn the_end_does_not_wait_for_a_lookup_that_hangs() {
+        // A lookup is a job on the runtime's blocking threads. This one takes as long as the
+        // test does, or 20 s if the test has to wait for it.
+        let (release, released) = channel::<()>();
+        let started = Instant::now();
+        let output = run_to_end(async {
+            let (running, runs) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = running.send(());
+                let _ = released.recv_timeout(Duration::from_secs(20));
+            });
+            runs.await.unwrap();
+            "the output"
+        });
+        assert_eq!(output.unwrap(), "the output");
+        let waited = started.elapsed();
+        drop(release);
+        assert!(waited < Duration::from_secs(10), "{waited:?}");
     }
 }

@@ -87,7 +87,8 @@
 //!   it does not share the blocking thread pool, where the lookups of the upstream's
 //!   name can keep every thread waiting. Level changes, and groups that got a level of
 //!   their own, are logged at `warn`. The thread ends when shutdown begins;
-//! * `RateLimits::cleanup` every 10 seconds, on the blocking thread pool;
+//! * `RateLimits::cleanup` every 10 seconds, on the blocking thread pool. Shutdown does not
+//!   wait for it;
 //! * the metrics listener, if there is one.
 //!
 //! # Shutdown
@@ -135,7 +136,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 
 use self::body::ResBody;
-use self::capacity::ConnectionPlace;
+use self::capacity::{ConnectionPlace, Throttle};
 use self::conn::{ConnTimer, TimedStream};
 use self::metrics::{Metrics, RequestTally, VerificationTally};
 use self::state::State;
@@ -146,12 +147,18 @@ use crate::policy;
 /// How long shutdown waits for open requests before it closes their connections.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
+/// Interval of `Adaptive::tick`: the engines count in seconds.
+const TICK_PERIOD: Duration = Duration::from_secs(1);
+
 /// Interval of `RateLimits::cleanup`.
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Pause after a failed `accept` (for example when the process is out of file
 /// descriptors), so that the accept loop does not spin.
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
+
+/// Shortest time between two warnings about failed `accept`s of the same loop.
+const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Most connections of the metrics listener at once. It may be reachable by other
 /// machines, so it needs a cap; and one of its own, so that whoever fills it takes no
@@ -327,8 +334,10 @@ impl Server {
         } = self;
         let (stage, stop) = watch::channel(Stage::Running);
         let mut background = JoinSet::new();
-        background.spawn(tick_loop(state.started, ticker, stop.clone()));
-        background.spawn(cleanup_loop(Arc::clone(&state), stop.clone()));
+        background.spawn(tick_loop(state.started, TICK_PERIOD, ticker, stop.clone()));
+        let cleaned = Arc::clone(&state);
+        let cleanup = move || cleaned.limits.cleanup();
+        background.spawn(cleanup_loop(cleanup, CLEANUP_INTERVAL, stop.clone()));
         if let Some((listener, _)) = metrics {
             background.spawn(metrics_loop(Arc::clone(&state), listener, stop.clone()));
         }
@@ -341,6 +350,7 @@ impl Server {
         // (backpressure) until a connection closes. The admin listener is not
         // counted, so that the operator can always reach it.
         let mut place: Option<OwnedSemaphorePermit> = None;
+        let mut accept_errors = AcceptErrors::new("a connection", ACCEPT_WARNING_INTERVAL);
         loop {
             if place.is_none()
                 && state.capacity.connections.available_permits() == 0
@@ -391,7 +401,7 @@ impl Server {
                     while connections.try_join_next().is_some() {}
                 }
                 Err(error) => {
-                    tracing::warn!("cannot accept a connection: {error}");
+                    accept_errors.log(&error);
                     tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
                 }
             }
@@ -477,6 +487,48 @@ async fn accept(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, S
     match listener {
         Some(listener) => listener.accept().await,
         None => std::future::pending().await,
+    }
+}
+
+/// The failed `accept`s of one loop, for the log.
+///
+/// While the process is out of file descriptors, there are ten of them per second
+/// ([`ACCEPT_ERROR_PAUSE`]), for as long as that lasts. The log gets the first one at once,
+/// and then a line with their number from time to time.
+struct AcceptErrors {
+    /// What could not be accepted.
+    what: &'static str,
+    warning: Throttle,
+    /// Those since the last line.
+    unmentioned: u64,
+}
+
+impl AcceptErrors {
+    fn new(what: &'static str, interval: Duration) -> AcceptErrors {
+        AcceptErrors {
+            what,
+            warning: Throttle::new(interval),
+            unmentioned: 0,
+        }
+    }
+
+    fn log(&mut self, error: &std::io::Error) {
+        if let Some(text) = self.text(error) {
+            tracing::warn!("{text}");
+        }
+    }
+
+    /// The log text about `error`, if it is time for one; otherwise the error is only counted.
+    fn text(&mut self, error: &std::io::Error) -> Option<String> {
+        if !self.warning.ready() {
+            self.unmentioned = self.unmentioned.saturating_add(1);
+            return None;
+        }
+        let text = format!("cannot accept {}: {error}", self.what);
+        Some(match std::mem::take(&mut self.unmentioned) {
+            0 => text,
+            more => format!("{text} ({more} more failures since the last line about it)"),
+        })
     }
 }
 
@@ -606,23 +658,37 @@ fn start_ticker(mut tick: impl FnMut() + Send + 'static) -> std::io::Result<Sync
                         .copied()
                         .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
                         .unwrap_or("unknown cause");
-                    tracing::error!(
-                        "adaptive engine tick failed (panic: {message}); the next one is due \
-                         in a second"
-                    );
+                    // Neither may a panic here, where one is not unlikely: what failed can
+                    // have been the log.
+                    let _ = catch_unwind(|| {
+                        tracing::error!(
+                            "adaptive engine tick failed (panic: {message}); the next one is \
+                             due in a second"
+                        );
+                    });
                 }
             }
         })?;
     Ok(due)
 }
 
-/// Has the engines' thread tick once per second, until shutdown begins.
-async fn tick_loop(started: Instant, ticker: SyncSender<()>, mut stop: watch::Receiver<Stage>) {
-    let period = Duration::from_secs(1);
-    // Ticks land just after each whole second of the engines' clock.
+/// Has the engines' thread tick once per `period`, until shutdown begins.
+///
+/// Ticks land just after each whole period of the engines' clock, which began at `started`,
+/// and `Skip` takes them back there after a late one. `Delay` would leave every later tick as
+/// late as that, and so let them drift towards the end of a period. There, a moment more or
+/// less decides whether the engines, which count whole seconds, see none pass between two
+/// ticks, one or two, and their rates come out too high by up to two seconds' events: enough
+/// to raise a level that the traffic does not reach.
+async fn tick_loop(
+    started: Instant,
+    period: Duration,
+    ticker: SyncSender<()>,
+    mut stop: watch::Receiver<Stage>,
+) {
     let start = tokio::time::Instant::from_std(started) + period;
     let mut interval = tokio::time::interval_at(start, period);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = interval.tick() => {}
@@ -644,47 +710,50 @@ async fn tick_loop(started: Instant, ticker: SyncSender<()>, mut stop: watch::Re
 
 /// One tick of the adaptive engines; logs what changed.
 fn tick(state: &State) {
-    let observing = state.adaptive.mode() == Mode::Observe;
+    let mode = state.adaptive.mode();
     // The time is read on the thread that ticks, so that it is never an old one.
     for (route, tick) in state.adaptive.tick(state.monotonic_secs()) {
-        log_tick(state, route, &tick, observing);
+        log_tick(state, route, &tick, mode);
     }
 }
 
-/// Starts every line about protection levels in mode `observe`. These lines also say what
-/// "would" happen instead of `raised`, `lowered` and `got`: nobody must take them for a gate
-/// that is really closed, and neither must an alert that looks for these words.
-const OBSERVING: &str = "mode observe, nothing is challenged: ";
+/// What starts every line about protection levels in the modes that challenge nobody. The
+/// engines go on in these modes, but the lines then say what "would" happen instead of
+/// `raised`, `lowered` and `got`: nobody must take them for a gate that is really closed, and
+/// neither must an alert that looks for these words.
+fn nothing_is_challenged(mode: Mode) -> Option<&'static str> {
+    match mode {
+        Mode::Off => Some("mode off, nothing is challenged: "),
+        Mode::Observe => Some("mode observe, nothing is challenged: "),
+        Mode::Auto | Mode::Always => None,
+    }
+}
 
 /// Logs what a tick changed in the global engine (`None`) or that of a route: at most
 /// one line for the level and one for the client groups.
-fn log_tick(state: &State, route: Option<usize>, tick: &Tick, observing: bool) {
+fn log_tick(state: &State, route: Option<usize>, tick: &Tick, mode: Mode) {
     let name = state.config.engine_name(route);
     let engine = match route {
         None => Some(state.adaptive.global()),
         Some(index) => state.adaptive.route_engine(index),
     };
-    let prefix = if observing { OBSERVING } else { "" };
+    let nothing = nothing_is_challenged(mode);
+    let (prefix, would) = (nothing.unwrap_or(""), nothing.is_some());
     if let (Some(change), Some(engine)) = (tick.change, engine) {
         let bits = engine.bits_at(change.to);
-        let change = level_change(change, bits, &engine.snapshot(), observing);
+        let change = level_change(change, bits, &engine.snapshot(), would);
         tracing::warn!("{prefix}{name} protection level {change}");
     }
     if tick.newly_gated.count > 0 {
-        let groups = gated_groups(&state.config, &tick.newly_gated, observing);
+        let groups = gated_groups(&state.config, &tick.newly_gated, would);
         tracing::warn!("{prefix}{name}: {groups}");
     }
 }
 
 /// The log text about a change of a shared level, to one of `bits`, with the rates in
-/// `snapshot`.
-fn level_change(
-    change: LevelChange,
-    bits: u8,
-    snapshot: &EngineSnapshot,
-    observing: bool,
-) -> String {
-    let changed = match (observing, change.to > change.from) {
+/// `snapshot`; about one that `would` happen if the mode challenged anybody.
+fn level_change(change: LevelChange, bits: u8, snapshot: &EngineSnapshot, would: bool) -> String {
+    let changed = match (would, change.to > change.from) {
         (false, true) => "raised",
         (false, false) => "lowered",
         (true, true) => "would rise",
@@ -711,9 +780,9 @@ fn level_change(
     )
 }
 
-/// The log text about client groups that got a protection level of their own: how
-/// many, and the busiest of them as networks with their rates.
-fn gated_groups(config: &Config, gated: &NewlyGated, observing: bool) -> String {
+/// The log text about client groups that got a protection level of their own, or `would` get
+/// one: how many, and the busiest of them as networks with their rates.
+fn gated_groups(config: &Config, gated: &NewlyGated, would: bool) -> String {
     let examples: Vec<String> = gated
         .examples
         .iter()
@@ -727,7 +796,7 @@ fn gated_groups(config: &Config, gated: &NewlyGated, observing: bool) -> String 
             )
         })
         .collect();
-    let got = match (observing, gated.count) {
+    let got = match (would, gated.count) {
         (false, 1) => "client group got a protection level of its own",
         (false, _) => "client groups got protection levels of their own",
         (true, 1) => "client group would get a protection level of its own",
@@ -748,6 +817,10 @@ fn gated_groups(config: &Config, gated: &NewlyGated, observing: bool) -> String 
 async fn metrics_loop(state: Arc<State>, listener: TcpListener, mut stop: watch::Receiver<Stage>) {
     let places = Arc::new(Semaphore::new(MAX_METRICS_CONNECTIONS));
     let mut connections = JoinSet::new();
+    let mut accept_errors = AcceptErrors::new(
+        "a connection to the metrics listener",
+        ACCEPT_WARNING_INTERVAL,
+    );
     loop {
         // A place first, as on the proxy listener. The semaphore is never closed.
         let accepted = async {
@@ -773,7 +846,7 @@ async fn metrics_loop(state: Arc<State>, listener: TcpListener, mut stop: watch:
                 while connections.try_join_next().is_some() {}
             }
             Err(error) => {
-                tracing::warn!("cannot accept a connection to the metrics listener: {error}");
+                accept_errors.log(&error);
                 tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
             }
         }
@@ -782,9 +855,16 @@ async fn metrics_loop(state: Arc<State>, listener: TcpListener, mut stop: watch:
     while connections.join_next().await.is_some() {}
 }
 
-/// Drops idle rate-limiter keys every [`CLEANUP_INTERVAL`].
-async fn cleanup_loop(state: Arc<State>, mut stop: watch::Receiver<Stage>) {
-    let mut interval = tokio::time::interval(CLEANUP_INTERVAL);
+/// Runs `cleanup`, which drops idle rate-limiter keys, every `interval` until shutdown begins.
+///
+/// It does not wait for one that is still running then, or for a free blocking thread: lookups
+/// of the upstream's name that hang can keep all of them busy, and shutdown waiting.
+async fn cleanup_loop(
+    cleanup: impl Fn() + Clone + Send + 'static,
+    interval: Duration,
+    mut stop: watch::Receiver<Stage>,
+) {
+    let mut interval = tokio::time::interval(interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first tick of `interval` completes immediately.
     interval.tick().await;
@@ -793,8 +873,11 @@ async fn cleanup_loop(state: Arc<State>, mut stop: watch::Receiver<Stage>) {
             _ = interval.tick() => {}
             () = stopping(&mut stop) => return,
         }
-        let state = Arc::clone(&state);
-        if let Err(error) = tokio::task::spawn_blocking(move || state.limits.cleanup()).await {
+        let cleaned = tokio::select! {
+            cleaned = tokio::task::spawn_blocking(cleanup.clone()) => cleaned,
+            () = stopping(&mut stop) => return,
+        };
+        if let Err(error) = cleaned {
             tracing::error!("rate limiter cleanup failed: {error}");
         }
     }
@@ -831,6 +914,7 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{RecvTimeoutError, channel};
 
     use super::*;
@@ -869,6 +953,152 @@ mod tests {
             calls.recv_timeout(LONG),
             Err(RecvTimeoutError::Disconnected)
         );
+    }
+
+    /// A log that panics about every line, as that of `tracing-subscriber` does if stderr
+    /// cannot be written to.
+    struct BrokenLog;
+
+    impl tracing::Subscriber for BrokenLog {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, _: &tracing::Event<'_>) {
+            panic!("this line cannot be written");
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn the_tick_thread_survives_a_log_that_panics() {
+        let (called, calls) = channel();
+        let mut count = 0;
+        let ticker = start_ticker(move || {
+            count += 1;
+            called.send(count).unwrap();
+            if count == 1 {
+                // The log of this thread only, for as long as it runs.
+                std::mem::forget(tracing::subscriber::set_default(BrokenLog));
+            }
+            tracing::warn!("a level has changed");
+        })
+        .unwrap();
+        for count in 1..=3 {
+            ticker.send(()).unwrap();
+            assert_eq!(calls.recv_timeout(Duration::from_secs(10)), Ok(count));
+        }
+    }
+
+    #[test]
+    fn ticks_come_back_to_the_whole_period_after_a_late_one() {
+        const PERIOD: Duration = Duration::from_millis(200);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        let (due, ticks) = sync_channel(1);
+        // How long after a whole period each tick comes.
+        let lateness = std::thread::spawn(move || {
+            let since_period = |()| started.elapsed().as_millis() % PERIOD.as_millis();
+            ticks.into_iter().map(since_period).collect::<Vec<_>>()
+        });
+        let (_stage, stop) = watch::channel(Stage::Running);
+        runtime.spawn(tick_loop(started, PERIOD, due, stop));
+        runtime.block_on(async {
+            // The only thread is busy when the second tick is due, and gets to it half a
+            // period late.
+            tokio::time::sleep(PERIOD * 3 / 2).await;
+            std::thread::sleep(PERIOD);
+            tokio::time::sleep(PERIOD * 6).await;
+        });
+        drop(runtime);
+        let lateness = lateness.join().unwrap();
+        // On a busy machine any of the later ticks can be late, but hardly every one.
+        let later = lateness.get(2..).unwrap_or_default();
+        assert!(later.len() >= 3, "{lateness:?} ms");
+        assert!(
+            later.iter().any(|&late| late < PERIOD.as_millis() / 4),
+            "{lateness:?} ms"
+        );
+    }
+
+    #[test]
+    fn shutdown_does_not_wait_for_a_blocking_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let cleanups = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&cleanups);
+        let cleanup = move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        };
+        // What takes the only thread away: a lookup that hangs until the test is over, or
+        // for 20 s if the test has to wait for it.
+        let (release, released) = channel::<()>();
+        let ended = runtime.block_on(async {
+            let (stage, stop) = watch::channel(Stage::Running);
+            let cleaning = tokio::spawn(cleanup_loop(cleanup, Duration::from_millis(1), stop));
+            while cleanups.load(Ordering::Relaxed) < 3 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let (running, runs) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = running.send(());
+                let _ = released.recv_timeout(Duration::from_secs(20));
+            });
+            runs.await.unwrap();
+            // Long enough for the next cleanup to be waiting for the thread.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stage.send_replace(Stage::Draining);
+            tokio::time::timeout(Duration::from_secs(10), cleaning).await
+        });
+        drop(release);
+        ended.expect("shutdown waits for the lookup").unwrap();
+    }
+
+    #[test]
+    fn failed_accepts_are_logged_from_time_to_time_with_their_number() {
+        let error = std::io::Error::other("no file descriptor left");
+        let line = "cannot accept a connection: no file descriptor left";
+        let mut errors = AcceptErrors::new("a connection", Duration::from_secs(3600));
+        assert_eq!(errors.text(&error).as_deref(), Some(line));
+        for _ in 0..600 {
+            assert_eq!(errors.text(&error), None);
+        }
+        // Once it is time again, for this one and for the next.
+        errors.warning = Throttle::new(Duration::ZERO);
+        assert_eq!(
+            errors.text(&error),
+            Some(format!(
+                "{line} (600 more failures since the last line about it)"
+            ))
+        );
+        assert_eq!(errors.text(&error).as_deref(), Some(line));
+    }
+
+    #[test]
+    fn modes_that_challenge_nobody_say_so_before_every_line() {
+        for mode in Mode::ALL {
+            // The same modes as those in which nothing is ever required.
+            let expected = matches!(mode, Mode::Off | Mode::Observe)
+                .then(|| format!("mode {mode}, nothing is challenged: "));
+            assert_eq!(nothing_is_challenged(mode), expected.as_deref());
+        }
     }
 
     #[test]

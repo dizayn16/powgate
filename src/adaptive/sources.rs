@@ -599,6 +599,39 @@ mod tests {
     }
 
     #[test]
+    fn sources_with_levels_of_their_own_do_not_add_up_however_many_there_are() {
+        // The numbers in the documentation, for the default configuration. The engine hears
+        // of a request before its token is looked at, so what such a source gets through with
+        // tokens counts for nobody else, just like what is refused.
+        const GROUPS: u64 = 40;
+        let mut e = default_engine();
+        let mut together = Engine::new(
+            &AdaptiveConfig {
+                source_share: None,
+                ..AdaptiveConfig::default()
+            },
+            MAX_SOURCES,
+            0,
+        );
+        for now in 1..=GROUPS * 10 + 50 {
+            // One more group every ten seconds, so that their beginnings do not add up either.
+            for source in 0..GROUPS.min(now.div_ceil(10)) {
+                for engine in [&mut e, &mut together] {
+                    send(engine, source.into(), 190);
+                }
+            }
+            assert_eq!(e.tick(now).change, None, "{now}");
+            together.tick(now);
+        }
+        assert_eq!(shared(&e), (0, 7600.0, 0.0));
+        assert_eq!(sources(&e), (40, 40));
+        assert!((0..GROUPS).all(|source| e.source_level(source.into()) == 1));
+        // All traffic together is far above the threshold of level 2.
+        assert_eq!(together.level(), 2);
+        assert_eq!([e.bits_at(1), together.bits_at(2)], [16, 20]);
+    }
+
+    #[test]
     fn a_gated_source_comes_down_level_by_level_and_is_forgotten() {
         let e = default_engine();
         send(&e, A, 20_000);
