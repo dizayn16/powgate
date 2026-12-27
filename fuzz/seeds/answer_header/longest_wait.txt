@@ -1,0 +1,2 @@
+bits 16
+value rate_limited=3600

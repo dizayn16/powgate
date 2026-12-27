@@ -1,4 +1,5 @@
-//! HTTP server: reverse proxy, powgate endpoints, admin endpoint and metrics.
+//! HTTP server: reverse proxy, checks for a front proxy, powgate endpoints, admin endpoint
+//! and metrics.
 //!
 //! This is the only module that knows about HTTP (`hyper`, `hyper-util`). The wire
 //! behaviour it implements is `docs/PROTOCOL.md` §5 and §7; the other modules
@@ -15,6 +16,7 @@
 //! | `visitor`  | Client IP, IP block, effective host and scheme, client context (§3)  |
 //! | `gate`     | Non-reserved requests: route, adaptive engines, decision (§7.4–§7.7) |
 //! | `forward`  | Forwarding upstream, request and response headers (§7.8)              |
+//! | `check`    | The same decision for a front proxy that asks, with `forward_auth` (§7.11) |
 //! | `upload`   | Limits until the response head: progress, upload rate, total time    |
 //! | `tunnel`   | Upgraded (WebSocket) connections and `timeouts.tunnel_idle`           |
 //! | `verify`   | `POST /.powgate/verify` (§5.3)                                        |
@@ -52,6 +54,12 @@
 //! The client group of steps 2 and 5 is the client's IPv4 block, or its IPv6 network
 //! of `limits.ipv6_concurrency_prefix` bits.
 //!
+//! With `forward_auth`, powgate does not forward anything. A front proxy describes every
+//! request in a check, which goes through steps 1 to 4 on a listener of its own
+//! (`gate::decide` is the same function), and the answer says whether the proxy may pass the
+//! request on. `listen` then only has the reserved paths, and for Nginx the pages of refused
+//! requests.
+//!
 //! Whatever the end, the request then counts once in `powgate_requests_total`, also if its
 //! client goes away in the middle (see `metrics`).
 //!
@@ -65,9 +73,9 @@
 //!
 //! * The proxy listener accepts only while fewer than `limits.max_connections`
 //!   connections are open (upgraded ones included); beyond that, new connections
-//!   wait in the kernel's accept queue. The metrics listener has 32 places of its own,
-//!   serves one request per connection and at most 320 connections per second; the admin
-//!   listener is not capped.
+//!   wait in the kernel's accept queue. The check listener has as many places of its own. The
+//!   metrics listener has 32, serves one request per connection and at most 320 connections
+//!   per second; the admin listener is not capped.
 //! * A write to a client that stays blocked for `timeouts.write_stall` closes the
 //!   connection; quiet connections (server-sent events between events) are fine.
 //! * A forwarded request body that arrives slower than `timeouts.upload_min_rate`
@@ -89,7 +97,7 @@
 //!   their own, are logged at `warn`. The thread ends when shutdown begins;
 //! * `RateLimits::cleanup` every 10 seconds, on the blocking thread pool. Shutdown does not
 //!   wait for it;
-//! * the metrics listener, if there is one.
+//! * the check listener and the metrics listener, if there are any, with an accept loop each.
 //!
 //! # Shutdown
 //!
@@ -103,6 +111,7 @@ mod admin;
 mod assets;
 mod body;
 mod capacity;
+mod check;
 mod conn;
 mod exposition;
 mod forward;
@@ -136,12 +145,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 
 use self::body::ResBody;
-use self::capacity::{ConnectionPlace, Throttle};
+use self::capacity::{ConnectionPlace, Connections, Throttle};
 use self::conn::{ConnTimer, TimedStream};
 use self::metrics::{Metrics, RequestTally, VerificationTally};
 use self::state::State;
 use crate::adaptive::{EngineSnapshot, LevelChange, Mode, NewlyGated, Tick};
-use crate::config::{Config, RouteAction, Secret, SecretSource};
+use crate::config::{Config, FrontProxy, RouteAction, Secret, SecretSource};
 use crate::policy;
 
 /// How long shutdown waits for open requests before it closes their connections.
@@ -171,8 +180,8 @@ const MAX_METRICS_CONNECTIONS: usize = 32;
 const METRICS_PLACE_TIME: Duration = Duration::from_millis(100);
 
 /// Runs powgate until the process receives SIGINT or SIGTERM: resolves the secret,
-/// binds `listen` (and `admin_listen` and `metrics_listen` if set), serves requests, and
-/// shuts down gracefully (see the module docs).
+/// binds `listen` (and `forward_auth.listen`, `admin_listen` and `metrics_listen` if set),
+/// serves requests, and shuts down gracefully (see the module docs).
 pub async fn run(config: Config) -> anyhow::Result<()> {
     let loaded = config
         .load_secret()
@@ -217,6 +226,7 @@ pub struct Server {
     state: Arc<State>,
     listener: TcpListener,
     local_addr: SocketAddr,
+    check: Option<(TcpListener, SocketAddr)>,
     admin: Option<(TcpListener, SocketAddr)>,
     metrics: Option<(TcpListener, SocketAddr)>,
     /// Makes the engines' thread tick; the thread ends when this is dropped.
@@ -225,9 +235,9 @@ pub struct Server {
 
 impl Server {
     /// Builds the shared state from `config` and `secret` (engines, limiters,
-    /// upstream client, embedded assets), binds `listen` and, if set, `admin_listen` and
-    /// `metrics_listen`, and starts the thread that ticks the engines. Port 0 binds an
-    /// ephemeral port; see [`Server::local_addr`].
+    /// upstream client, embedded assets), binds `listen` and, if set, `forward_auth.listen`,
+    /// `admin_listen` and `metrics_listen`, and starts the thread that ticks the engines.
+    /// Port 0 binds an ephemeral port; see [`Server::local_addr`].
     pub async fn bind(config: Config, secret: Secret) -> anyhow::Result<Server> {
         let state = State::new(config, secret)?;
         let listen = state.config.listen;
@@ -235,6 +245,8 @@ impl Server {
             .await
             .with_context(|| format!("cannot listen on {listen}"))?;
         let local_addr = listener.local_addr()?;
+        let check = state.config.forward_auth.map(|config| config.listen);
+        let check = bind_optional(check, "forward_auth").await?;
         let admin = bind_optional(state.config.admin_listen, "admin API").await?;
         let metrics = bind_optional(state.config.metrics_listen, "metrics").await?;
         let state = Arc::new(state);
@@ -245,6 +257,7 @@ impl Server {
             state,
             listener,
             local_addr,
+            check,
             admin,
             metrics,
             ticker,
@@ -254,6 +267,11 @@ impl Server {
     /// The address of the proxy listener.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// The address of the check listener, if `forward_auth` is set.
+    pub fn check_addr(&self) -> Option<SocketAddr> {
+        self.check.as_ref().map(|(_, addr)| *addr)
     }
 
     /// The address of the admin listener, if `admin_listen` is set.
@@ -282,12 +300,28 @@ impl Server {
             .iter()
             .map(|level| level.bits.to_string())
             .collect();
-        tracing::info!(
-            "powgate {} listening on {}, forwarding to http://{}",
-            env!("CARGO_PKG_VERSION"),
-            self.local_addr,
-            self.state.upstream,
-        );
+        let version = env!("CARGO_PKG_VERSION");
+        if let Some(upstream) = &self.state.upstream {
+            tracing::info!(
+                "powgate {version} listening on {}, forwarding to http://{}",
+                self.local_addr,
+                upstream.authority,
+            );
+        }
+        if let (Some(config), Some(addr)) = (config.forward_auth, self.check_addr()) {
+            let pages = match config.proxy {
+                FrontProxy::Nginx => " and the pages of refused requests",
+                FrontProxy::Traefik | FrontProxy::Caddy => "",
+            };
+            tracing::info!(
+                "powgate {version} listening on {}, only for /.powgate/{pages}",
+                self.local_addr,
+            );
+            tracing::info!(
+                "checks for {} on {addr}, only for peers in trusted_proxies",
+                config.proxy,
+            );
+        }
         match self.admin_addr() {
             Some(addr) => tracing::info!("admin API on {addr} (loopback only)"),
             None => tracing::info!("admin API disabled"),
@@ -327,6 +361,7 @@ impl Server {
         let Server {
             state,
             listener,
+            check,
             admin,
             metrics,
             ticker,
@@ -341,6 +376,13 @@ impl Server {
         if let Some((listener, _)) = metrics {
             background.spawn(metrics_loop(Arc::clone(&state), listener, stop.clone()));
         }
+        // What the proxy listener is for.
+        let mut proxy_role = Role::Proxy;
+        if let (Some(config), Some((listener, _))) = (state.config.forward_auth, check) {
+            proxy_role = Role::Beside(config.proxy);
+            let checks = check_loop(Arc::clone(&state), listener, config.proxy, stop.clone());
+            background.spawn(checks);
+        }
 
         let mut connections = JoinSet::new();
         let admin_listener = admin.map(|(listener, _)| listener);
@@ -352,19 +394,12 @@ impl Server {
         let mut place: Option<OwnedSemaphorePermit> = None;
         let mut accept_errors = AcceptErrors::new("a connection", ACCEPT_WARNING_INTERVAL);
         loop {
-            if place.is_none()
-                && state.capacity.connections.available_permits() == 0
-                && state.capacity.full_warning.ready()
-            {
-                tracing::warn!(
-                    "connection limit reached (limits.max_connections = {}): new \
-                     connections wait until one closes",
-                    state.capacity.max_connections()
-                );
+            if place.is_none() {
+                warn_if_full(&state.capacity.connections, "connection limit");
             }
             let (accepted, role) = tokio::select! {
                 () = shutdown.as_mut() => break,
-                acquired = Arc::clone(&state.capacity.connections).acquire_owned(),
+                acquired = Arc::clone(&state.capacity.connections.places).acquire_owned(),
                     if place.is_none() =>
                 {
                     // The semaphore is never closed; if it were, nothing could be
@@ -373,7 +408,7 @@ impl Server {
                     place = Some(acquired);
                     continue;
                 }
-                accepted = listener.accept(), if place.is_some() => (accepted, Role::Proxy),
+                accepted = listener.accept(), if place.is_some() => (accepted, proxy_role),
                 accepted = accept(admin_listener.as_ref()) => (accepted, Role::Admin),
                 // Reap finished connections so that the set does not grow.
                 Some(_) = connections.join_next(), if !connections.is_empty() => continue,
@@ -381,10 +416,10 @@ impl Server {
             match accepted {
                 Ok((stream, peer)) => {
                     let place = match role {
-                        Role::Proxy => place
+                        Role::Proxy | Role::Beside(_) => place
                             .take()
-                            .map(|permit| Arc::new(state.capacity.occupy(permit))),
-                        Role::Admin | Role::Metrics => None,
+                            .map(|permit| Arc::new(state.capacity.connections.occupy(permit))),
+                        Role::Admin | Role::Check(_) | Role::Metrics => None,
                     };
                     connections.spawn(serve_connection(
                         Arc::clone(&state),
@@ -436,10 +471,15 @@ impl Server {
     }
 }
 
-/// Which listener a connection came from.
+/// Which listener a connection came from, and what that is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Role {
+    /// `listen`, in front of an application.
     Proxy,
+    /// `listen`, beside a front proxy.
+    Beside(FrontProxy),
+    /// `forward_auth.listen`.
+    Check(FrontProxy),
     Admin,
     Metrics,
 }
@@ -448,8 +488,8 @@ enum Role {
 pub(crate) struct ConnInfo {
     pub(crate) peer: SocketAddr,
     pub(crate) stop: watch::Receiver<Stage>,
-    /// The connection's place under `limits.max_connections` (`None` on the other
-    /// listeners). An upgraded connection's tunnel keeps a share of it.
+    /// The connection's place under `limits.max_connections` (`None` on the admin and the
+    /// metrics listener). An upgraded connection's tunnel keeps a share of it.
     pub(crate) place: Option<Arc<ConnectionPlace>>,
 }
 
@@ -480,6 +520,16 @@ async fn bind_optional(
         .with_context(|| format!("cannot listen on {addr} ({name})"))?;
     let local_addr = listener.local_addr()?;
     Ok(Some((listener, local_addr)))
+}
+
+/// Logs that `connections` has no place left, at most once a minute; `limit` says of what.
+fn warn_if_full(connections: &Connections, limit: &str) {
+    if connections.places.available_permits() == 0 && connections.full_warning.ready() {
+        tracing::warn!(
+            "{limit} reached (limits.max_connections = {}): new connections wait until one closes",
+            connections.max()
+        );
+    }
 }
 
 /// `listener.accept()`, or never for an absent listener.
@@ -597,6 +647,10 @@ async fn serve_connection(state: Arc<State>, stream: TcpStream, conn: ConnInfo, 
 enum Handler {
     /// A non-reserved path of the proxy listener. The tally is running.
     Gate(RequestTally),
+    /// The same beside a front proxy: nothing, or the page of a refusal for Nginx.
+    Page(FrontProxy),
+    /// A check, whatever its path. The tally is running.
+    Check(FrontProxy, RequestTally),
     /// The verify endpoint. The tally is running.
     Verify(VerificationTally),
     /// Any other reserved path: one of the static files, or nothing.
@@ -608,13 +662,16 @@ enum Handler {
 impl Handler {
     /// The handler of a request for `path` on the listener with `role`.
     fn choose(role: Role, metrics: &Arc<Metrics>, path: &str) -> Handler {
+        let reserved = policy::is_reserved(path.as_bytes());
         match role {
-            Role::Proxy if !policy::is_reserved(path.as_bytes()) => {
-                Handler::Gate(RequestTally::new(metrics))
-            }
+            Role::Proxy if !reserved => Handler::Gate(RequestTally::new(metrics)),
+            Role::Beside(proxy) if !reserved => Handler::Page(proxy),
             // Reserved paths: never forwarded, never counted by the engines.
-            Role::Proxy if path == verify::PATH => Handler::Verify(VerificationTally::new(metrics)),
-            Role::Proxy => Handler::Asset,
+            Role::Proxy | Role::Beside(_) if path == verify::PATH => {
+                Handler::Verify(VerificationTally::new(metrics))
+            }
+            Role::Proxy | Role::Beside(_) => Handler::Asset,
+            Role::Check(proxy) => Handler::Check(proxy, RequestTally::new(metrics)),
             Role::Admin => Handler::Admin,
             Role::Metrics => Handler::Metrics,
         }
@@ -629,6 +686,8 @@ impl Handler {
         let (parts, body) = request.into_parts();
         match self {
             Handler::Gate(tally) => gate::handle(state, conn, parts, body, tally).await,
+            Handler::Page(proxy) => check::page(state, proxy, conn.peer, &parts),
+            Handler::Check(proxy, tally) => check::handle(state, proxy, conn.peer, &parts, tally),
             Handler::Verify(tally) => verify::handle(state, conn.peer, parts, body, tally).await,
             Handler::Asset => match state.assets.get(parts.uri.path()) {
                 Some(asset) => assets::serve(asset, &parts.method, &parts.headers),
@@ -810,18 +869,26 @@ fn gated_groups(config: &Config, gated: &NewlyGated, would: bool) -> String {
     format!("{} {got}: {}{more}", gated.count, examples.join(", "))
 }
 
-/// Serves the metrics listener until shutdown begins, then lets its open requests finish.
+/// Accepts connections until shutdown begins, each one as soon as there is a place for it
+/// among `places`, and has `serve` serve them; then lets the open requests finish. `what` is
+/// accepted, for the log.
 ///
-/// It has a loop of its own, so that whoever keeps connecting here does not hold up the
-/// loop that accepts visitors and the operator.
-async fn metrics_loop(state: Arc<State>, listener: TcpListener, mut stop: watch::Receiver<Stage>) {
-    let places = Arc::new(Semaphore::new(MAX_METRICS_CONNECTIONS));
+/// The listeners that visitors do not connect to have a loop of their own each, so that
+/// whoever keeps connecting to one of them does not hold up the others.
+async fn accept_loop<F>(
+    listener: TcpListener,
+    what: &'static str,
+    places: Arc<Semaphore>,
+    before_waiting: impl Fn(),
+    mut stop: watch::Receiver<Stage>,
+    serve: impl Fn(TcpStream, SocketAddr, Option<OwnedSemaphorePermit>) -> F,
+) where
+    F: Future<Output = ()> + Send + 'static,
+{
     let mut connections = JoinSet::new();
-    let mut accept_errors = AcceptErrors::new(
-        "a connection to the metrics listener",
-        ACCEPT_WARNING_INTERVAL,
-    );
+    let mut accept_errors = AcceptErrors::new(what, ACCEPT_WARNING_INTERVAL);
     loop {
+        before_waiting();
         // A place first, as on the proxy listener. The semaphore is never closed.
         let accepted = async {
             let place = Arc::clone(&places).acquire_owned().await.ok();
@@ -833,16 +900,7 @@ async fn metrics_loop(state: Arc<State>, listener: TcpListener, mut stop: watch:
         };
         match accepted {
             Ok((stream, peer)) => {
-                let conn = ConnInfo {
-                    peer,
-                    stop: stop.clone(),
-                    place: None,
-                };
-                let serving = serve_connection(Arc::clone(&state), stream, conn, Role::Metrics);
-                connections.spawn(async move {
-                    tokio::join!(serving, tokio::time::sleep(METRICS_PLACE_TIME));
-                    drop(place);
-                });
+                connections.spawn(serve(stream, peer, place));
                 while connections.try_join_next().is_some() {}
             }
             Err(error) => {
@@ -853,6 +911,47 @@ async fn metrics_loop(state: Arc<State>, listener: TcpListener, mut stop: watch:
     }
     drop(listener);
     while connections.join_next().await.is_some() {}
+}
+
+/// Serves the metrics listener, see [`accept_loop`].
+async fn metrics_loop(state: Arc<State>, listener: TcpListener, stop: watch::Receiver<Stage>) {
+    let places = Arc::new(Semaphore::new(MAX_METRICS_CONNECTIONS));
+    let what = "a connection to the metrics listener";
+    let serve = |stream, peer, place| {
+        let conn = ConnInfo {
+            peer,
+            stop: stop.clone(),
+            place: None,
+        };
+        let serving = serve_connection(Arc::clone(&state), stream, conn, Role::Metrics);
+        async move {
+            tokio::join!(serving, tokio::time::sleep(METRICS_PLACE_TIME));
+            drop(place);
+        }
+    };
+    accept_loop(listener, what, places, || {}, stop.clone(), serve).await;
+}
+
+/// Serves the check listener, see [`accept_loop`].
+async fn check_loop(
+    state: Arc<State>,
+    listener: TcpListener,
+    proxy: FrontProxy,
+    stop: watch::Receiver<Stage>,
+) {
+    let checks = &state.capacity.checks;
+    let what = "a connection to the check listener";
+    let warn = || warn_if_full(checks, "connection limit of forward_auth.listen");
+    let serve = |stream, peer, place: Option<OwnedSemaphorePermit>| {
+        let conn = ConnInfo {
+            peer,
+            stop: stop.clone(),
+            place: place.map(|permit| Arc::new(checks.occupy(permit))),
+        };
+        serve_connection(Arc::clone(&state), stream, conn, Role::Check(proxy))
+    };
+    let places = Arc::clone(&checks.places);
+    accept_loop(listener, what, places, warn, stop.clone(), serve).await;
 }
 
 /// Runs `cleanup`, which drops idle rate-limiter keys, every `interval` until shutdown begins.

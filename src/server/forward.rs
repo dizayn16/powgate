@@ -22,7 +22,7 @@ use super::headers::{
 };
 use super::metrics::{Answer, Outcome, StatusClass, UpstreamError};
 use super::respond;
-use super::state::State;
+use super::state::{State, Upstream};
 use super::tunnel::Tunnel;
 use super::upload::{self, Expired, UploadBody, UploadClock, UploadLimits};
 use super::visitor::{Visitor, target_host};
@@ -150,6 +150,7 @@ struct PendingTunnel {
 /// stalls), and `503` for an upgrade request over the tunnel caps.
 pub(crate) async fn forward(
     state: &State,
+    upstream: &Upstream,
     conn: &ConnInfo,
     mut parts: Parts,
     body: Incoming,
@@ -187,7 +188,7 @@ pub(crate) async fn forward(
 
     let mut uri = http::uri::Parts::default();
     uri.scheme = Some(UriScheme::HTTP);
-    uri.authority = Some(state.upstream.clone());
+    uri.authority = Some(upstream.authority.clone());
     uri.path_and_query = Some(target);
     let Ok(uri) = Uri::from_parts(uri) else {
         return Answer::new(Outcome::BadRequest, respond::bad_request());
@@ -200,7 +201,7 @@ pub(crate) async fn forward(
     let request = Request::from_parts(parts, body);
 
     let limits = UploadLimits::new(&state.config.timeouts);
-    let upstream = upload::response_head(state.client.request(request), &clock, &limits, abort);
+    let upstream = upload::response_head(upstream.client.request(request), &clock, &limits, abort);
     let mut response = match upstream.await {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {

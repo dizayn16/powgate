@@ -1,0 +1,47 @@
+# Traefik's dynamic configuration: which request goes where, and who is asked before.
+
+http:
+  routers:
+    app:
+      rule: "PathPrefix(`/`)"
+      # In this order, and before any middleware that changes the path or looks at answers.
+      middlewares: [forget-made-up-headers, ask-powgate]
+      service: app
+
+    # powgate's own paths: the files of its page, and the place where browsers submit their
+    # solutions. They need no check, because a visitor needs them to get through one. (With
+    # TLS, the hosts of the site belong into this rule as well: see docs/FORWARD-AUTH.md.)
+    powgate:
+      rule: "Path(`/.powgate`) || PathPrefix(`/.powgate/`)"
+      priority: 10000  # before every other router, however long its rule is
+      service: powgate
+
+  middlewares:
+    # Traefik tells powgate the path and the method of a request in these two headers. If the
+    # request has them already, and comes from an address that Traefik trusts, such as that of
+    # a CDN, they are kept: then a visitor could ask for one page and have powgate judge
+    # another. So delete them first.
+    forget-made-up-headers:
+      headers:
+        customRequestHeaders:
+          X-Forwarded-Uri: ""
+          X-Forwarded-Method: ""
+          # Some applications take these two for the URL, which powgate has not judged then.
+          X-Original-Url: ""
+          X-Rewrite-Url: ""
+
+    ask-powgate:
+      forwardAuth:
+        address: "http://powgate:8081/"  # forward_auth.listen in powgate.yaml
+        # Tell powgate what the entry point knows about the visitor.
+        trustForwardHeader: true
+        # powgate's pages have 2 KB. Traefik makes a 401 of an answer that is larger than this.
+        maxResponseBodySize: 65536
+
+  services:
+    app:
+      loadBalancer:
+        servers: [{ url: "http://app:3000" }]
+    powgate:
+      loadBalancer:
+        servers: [{ url: "http://powgate:8080" }]  # listen in powgate.yaml

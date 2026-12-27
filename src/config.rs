@@ -60,8 +60,11 @@ pub struct Config {
     /// Address of the public (proxy) listener. Default `127.0.0.1:8080`.
     /// Port 0 asks the OS for an ephemeral port (useful in tests).
     pub listen: SocketAddr,
-    /// The single upstream origin (plain HTTP). Required.
-    pub upstream: Upstream,
+    /// The single upstream origin (plain HTTP), if powgate stands in front of an
+    /// application. Exactly one of this and `forward_auth` is set.
+    pub upstream: Option<Upstream>,
+    /// How a front proxy asks about every request, if powgate stands beside one.
+    pub forward_auth: Option<ForwardAuthConfig>,
     /// Address of the admin listener (`/healthz`, `/status`, `/metrics`, `PUT /mode`), or
     /// `None` to disable it (the default). Always a loopback address.
     pub admin_listen: Option<SocketAddr>,
@@ -71,8 +74,9 @@ pub struct Config {
     /// `admin_listen`.
     pub metrics_listen: Option<SocketAddr>,
     /// Peers whose `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto`
-    /// headers are believed. Default `127.0.0.1/32` and `::1/128`. Networks are
-    /// canonical (host bits zero) and never IPv4-mapped IPv6.
+    /// headers are believed, and with `forward_auth` the only ones whose checks are
+    /// answered, so it is not empty then. Default `127.0.0.1/32` and `::1/128`. Networks
+    /// are canonical (host bits zero) and never IPv4-mapped IPv6.
     pub trusted_proxies: Vec<IpNet>,
     /// File holding the HMAC secret; only consulted when `POWGATE_SECRET` is unset.
     pub secret_file: Option<PathBuf>,
@@ -106,7 +110,8 @@ pub struct Config {
 pub struct ClientGroupNotes {
     /// One line for every adaptive engine that has a `source_share`.
     pub info: Vec<String>,
-    /// Thresholds that ordinary visitors reach, and what to change about them.
+    /// Thresholds that ordinary visitors reach or that nothing can reach, and what to change
+    /// about them.
     pub warnings: Vec<String>,
 }
 
@@ -124,9 +129,22 @@ impl Config {
         }
     }
 
+    /// Whether powgate can ask for a challenge of `bits`: whether that is the difficulty of
+    /// a level, of the global engine or of a route's.
+    pub fn asks_for(&self, bits: u8) -> bool {
+        let routes = self.routes.iter().filter_map(|route| match &route.action {
+            RouteAction::Challenge { adaptive } => adaptive.as_ref(),
+            RouteAction::Pass | RouteAction::RateLimit { .. } => None,
+        });
+        std::iter::once(&self.adaptive)
+            .chain(routes)
+            .flat_map(|engine| &engine.levels)
+            .any(|level| level.bits == bits)
+    }
+
     /// From which rates on a client group gets a protection level of its own, and
-    /// warnings if ordinary visitors get there: for the log at startup and for
-    /// `--check-config`.
+    /// warnings if ordinary visitors get there, or if a threshold has no effect beside a
+    /// front proxy: for the log at startup and for `--check-config`.
     ///
     /// The number of events "at once" is `source_share × threshold × window`: a group
     /// that was silent before is gated by the event that reaches it.
@@ -143,11 +161,20 @@ impl Config {
         // For people: no digits that only come from floating-point arithmetic.
         let rounded = |number: f64| (number * 1000.0).round() / 1000.0;
         let mut notes = ClientGroupNotes::default();
+        // Beside a front proxy, powgate only sees requests.
+        let sees_answers = self.forward_auth.is_none();
         for (route, engine) in engines {
+            let name = self.engine_name(route);
+            let counts_404s = |level: &Level| level.not_found_per_sec.is_some();
+            if !sees_answers && engine.levels.iter().any(counts_404s) {
+                notes.warnings.push(format!(
+                    "{name}: not_found_per_sec has no effect with forward_auth, because powgate \
+                     does not see the answers of the application; remove it"
+                ));
+            }
             let Some(share) = engine.source_share else {
                 continue;
             };
-            let name = self.engine_name(route);
             // Whether the engine measures all that a browser requests for a page. That is
             // certain for the global one and for a route that takes every path. Of any other
             // prefix nobody can tell from here: `/search` is one request of a page, `/shop/`
@@ -161,7 +188,7 @@ impl Config {
                 engine.levels.iter().filter_map(threshold).reduce(f64::min)
             };
             let rps = lowest(|level| level.rps);
-            let not_found = lowest(|level| level.not_found_per_sec);
+            let not_found = lowest(|level| level.not_found_per_sec).filter(|_| sees_answers);
             let mut rates = Vec::new();
             for (key, events, threshold) in [
                 ("rps", "requests", rps),
@@ -229,6 +256,50 @@ impl Upstream {
     }
 }
 
+/// `forward_auth:` block: powgate stands beside a front proxy, which asks it about every
+/// request before the request goes to the application (PROTOCOL.md §7.11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForwardAuthConfig {
+    /// Address of the listener where the front proxy asks. Different from that of every
+    /// other listener, unless its port is 0.
+    pub listen: SocketAddr,
+    /// Which front proxy asks. Required, because a header that it does not set itself may
+    /// come from a visitor.
+    pub proxy: FrontProxy,
+}
+
+/// The front proxy of `forward_auth.proxy`: it decides which headers describe the request
+/// that powgate is asked about, and which form the answer has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrontProxy {
+    /// Traefik's `forwardAuth`, and other proxies that work like it: they describe the
+    /// request in `X-Forwarded-Uri` and `X-Forwarded-Method`, and pass every answer but a
+    /// 2xx on to the client.
+    Traefik,
+    /// Caddy's `forward_auth`, which works in the same way.
+    Caddy,
+    /// Nginx's `auth_request`: `X-Original-URI` and `X-Original-Method`. It only knows 2xx,
+    /// 401 and 403, and asks for the page of a refusal with a second request.
+    Nginx,
+}
+
+impl FrontProxy {
+    /// `"traefik"`, `"caddy"` or `"nginx"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FrontProxy::Traefik => "traefik",
+            FrontProxy::Caddy => "caddy",
+            FrontProxy::Nginx => "nginx",
+        }
+    }
+}
+
+impl fmt::Display for FrontProxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// `cookie:` block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CookieConfig {
@@ -292,12 +363,13 @@ pub struct LimitsConfig {
     /// range 1..=10 000 000.
     pub max_keys: NonZeroUsize,
     /// Most connections the proxy listener serves at once (upgraded connections
-    /// included; the other listeners are not counted). At the limit powgate stops
-    /// accepting until a connection closes. Default 4096, range 1..=1 000 000.
+    /// included; the other listeners are not counted), and the check listener of
+    /// `forward_auth` as many of its own. At the limit powgate stops accepting there until
+    /// a connection closes. Default 4096, range 1..=1 000 000.
     pub max_connections: NonZeroUsize,
-    /// Most requests of one IP block in flight at once: those that are forwarded and
-    /// submissions to the verify endpoint, each until its response is complete. Default
-    /// 256, range 1..=1 000 000.
+    /// Most requests of one IP block in flight at once: those that are forwarded (none
+    /// with `forward_auth`) and submissions to the verify endpoint, each until its response
+    /// is complete. Default 256, range 1..=1 000 000.
     pub per_block_in_flight: NonZeroUsize,
     /// Most upgraded (WebSocket) connections at once. Default 1024, range
     /// 1..=1 000 000.
@@ -1001,6 +1073,7 @@ impl<T> Slot<T> {
 struct RawConfig {
     listen: Slot<String>,
     upstream: Slot<String>,
+    forward_auth: Slot<RawForwardAuth>,
     admin_listen: Slot<String>,
     metrics_listen: Slot<String>,
     trusted_proxies: Slot<Vec<String>>,
@@ -1014,6 +1087,13 @@ struct RawConfig {
     routes: Slot<Vec<RawRoute>>,
     allowlist: Slot<Vec<String>>,
     timeouts: Slot<RawTimeouts>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawForwardAuth {
+    listen: Slot<String>,
+    proxy: Slot<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1531,9 +1611,30 @@ impl RawConfig {
             Some(text) => socket_addr("listen", &text)?,
             None => DEFAULT_LISTEN,
         };
-        let upstream = match self.upstream.value("upstream")? {
-            Some(url) => upstream(&url).map_err(|message| invalid("upstream", message))?,
-            None => return Err(required("upstream")),
+        let (upstream, forward_auth) = match (
+            self.upstream.value("upstream")?,
+            self.forward_auth.value("forward_auth")?,
+        ) {
+            (Some(url), None) => {
+                let upstream = upstream(&url).map_err(|message| invalid("upstream", message))?;
+                (Some(upstream), None)
+            }
+            (None, Some(raw)) => (None, Some(forward_auth(raw)?)),
+            (None, None) => {
+                return Err(invalid(
+                    "upstream",
+                    "is required, or forward_auth instead if powgate stands beside a front \
+                     proxy that asks it about every request",
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(invalid(
+                    "forward_auth",
+                    "cannot be set together with upstream: powgate either forwards requests to \
+                     an application (upstream) or answers the questions of a front proxy \
+                     (forward_auth)",
+                ));
+            }
         };
         let admin_listen = match self.admin_listen.nullable() {
             Some(text) => {
@@ -1565,10 +1666,29 @@ impl RawConfig {
             }
             None => None,
         };
+        if let Some(ForwardAuthConfig { listen: addr, .. }) = forward_auth {
+            for (key, other) in [
+                ("listen", Some(listen)),
+                ("admin_listen", admin_listen),
+                ("metrics_listen", metrics_listen),
+            ] {
+                if other == Some(addr) && addr.port() != 0 {
+                    let message = format!("must differ from {key}");
+                    return Err(invalid("forward_auth.listen", message));
+                }
+            }
+        }
         let trusted_proxies = match self.trusted_proxies.value("trusted_proxies")? {
             Some(list) => networks("trusted_proxies", list, MAX_TRUSTED_PROXIES)?,
             None => default_trusted_proxies(),
         };
+        if forward_auth.is_some() && trusted_proxies.is_empty() {
+            return Err(invalid(
+                "trusted_proxies",
+                "must not be empty with forward_auth: powgate only answers the checks of peers \
+                 in this list, so nothing could reach the application",
+            ));
+        }
         let secret_file = self.secret_file.nullable().map(PathBuf::from);
         let mode = match self.mode.value("mode")? {
             Some(text) => text
@@ -1588,9 +1708,11 @@ impl RawConfig {
             ));
         }
         let limits = limits(self.limits)?;
-        let adaptive = global_adaptive(self.adaptive)?;
+        // Beside a front proxy, powgate only sees requests.
+        let sees_answers = forward_auth.is_none();
+        let adaptive = global_adaptive(self.adaptive, sees_answers)?;
         let path_normalization = path_normalization(self.path_normalization)?;
-        let routes = routes(self.routes, &adaptive, &path_normalization)?;
+        let routes = routes(self.routes, &adaptive, &path_normalization, sees_answers)?;
         let allowlist = match self.allowlist.value("allowlist")? {
             Some(list) => networks("allowlist", list, MAX_ALLOWLIST)?,
             None => Vec::new(),
@@ -1599,6 +1721,7 @@ impl RawConfig {
         Ok(Config {
             listen,
             upstream,
+            forward_auth,
             admin_listen,
             metrics_listen,
             trusted_proxies,
@@ -1614,6 +1737,19 @@ impl RawConfig {
             timeouts,
         })
     }
+}
+
+fn forward_auth(raw: RawForwardAuth) -> Result<ForwardAuthConfig, ConfigError> {
+    let key = "forward_auth.listen";
+    let listen = raw.listen.value(key)?.ok_or_else(|| required(key))?;
+    let listen = socket_addr(key, &listen)?;
+    let key = "forward_auth.proxy";
+    let proxy = raw.proxy.value(key)?.ok_or_else(|| required(key))?;
+    let proxy = [FrontProxy::Traefik, FrontProxy::Caddy, FrontProxy::Nginx]
+        .into_iter()
+        .find(|known| known.as_str() == proxy)
+        .ok_or_else(|| invalid(key, format!("{proxy:?} must be traefik, caddy or nginx")))?;
+    Ok(ForwardAuthConfig { listen, proxy })
 }
 
 fn cookie(slot: Slot<RawCookie>) -> Result<CookieConfig, ConfigError> {
@@ -1745,8 +1881,18 @@ fn limits(slot: Slot<RawLimits>) -> Result<LimitsConfig, ConfigError> {
     Ok(limits)
 }
 
-fn global_adaptive(slot: Slot<RawAdaptive>) -> Result<AdaptiveConfig, ConfigError> {
-    let defaults = AdaptiveConfig::default();
+/// The global `adaptive:` block. Where powgate does not see the answers of the application,
+/// the default levels have no `not_found_per_sec`, which would have no effect.
+fn global_adaptive(
+    slot: Slot<RawAdaptive>,
+    sees_answers: bool,
+) -> Result<AdaptiveConfig, ConfigError> {
+    let mut defaults = AdaptiveConfig::default();
+    if !sees_answers {
+        for level in &mut defaults.levels {
+            level.not_found_per_sec = None;
+        }
+    }
     let Some(raw) = slot.value("adaptive")? else {
         return Ok(defaults);
     };
@@ -1778,7 +1924,7 @@ fn global_adaptive(slot: Slot<RawAdaptive>) -> Result<AdaptiveConfig, ConfigErro
         None => defaults.max_bits,
     };
     let levels = match raw.levels.value("adaptive.levels")? {
-        Some(raw_levels) => levels("adaptive.levels", raw_levels, max_bits)?,
+        Some(raw_levels) => levels("adaptive.levels", raw_levels, max_bits, sees_answers)?,
         None => {
             let highest = defaults.levels.iter().map(|l| l.bits).max().unwrap_or(0);
             if highest > max_bits {
@@ -1808,6 +1954,7 @@ fn route_adaptive(
     key: &str,
     raw: RawRouteAdaptive,
     global: &AdaptiveConfig,
+    sees_answers: bool,
 ) -> Result<AdaptiveConfig, ConfigError> {
     if !raw.max_bits.is_absent() {
         return Err(invalid(
@@ -1840,7 +1987,7 @@ fn route_adaptive(
     )?;
     let levels_key = child(key, "levels");
     let levels = match raw.levels.value(&levels_key)? {
-        Some(raw_levels) => levels(&levels_key, raw_levels, global.max_bits)?,
+        Some(raw_levels) => levels(&levels_key, raw_levels, global.max_bits, sees_answers)?,
         None => return Err(required(&levels_key)),
     };
     Ok(AdaptiveConfig {
@@ -1854,8 +2001,14 @@ fn route_adaptive(
 }
 
 /// A `levels` list: 1 to 8 entries, `bits` strictly increasing and at most
-/// `max_bits`, each with at least one threshold.
-fn levels(key: &str, raw: Vec<RawLevel>, max_bits: u8) -> Result<Vec<Level>, ConfigError> {
+/// `max_bits`, each with at least one threshold; with an `rps` if powgate does not see the
+/// answers of the application, as it never hears of a `404` then.
+fn levels(
+    key: &str,
+    raw: Vec<RawLevel>,
+    max_bits: u8,
+    sees_answers: bool,
+) -> Result<Vec<Level>, ConfigError> {
     if !(1..=MAX_LEVELS).contains(&raw.len()) {
         return Err(invalid(
             key,
@@ -1905,6 +2058,13 @@ fn levels(key: &str, raw: Vec<RawLevel>, max_bits: u8) -> Result<Vec<Level>, Con
             .value(&nf_key)?
             .map(|v| threshold(&nf_key, v))
             .transpose()?;
+        if rps.is_none() && !sees_answers {
+            return Err(invalid(
+                &level_key,
+                "needs rps: with forward_auth, powgate does not see the answers of the \
+                 application, so a level that has only not_found_per_sec could never rise",
+            ));
+        }
         if rps.is_none() && not_found_per_sec.is_none() {
             return Err(invalid(
                 &level_key,
@@ -1977,6 +2137,7 @@ fn routes(
     slot: Slot<Vec<RawRoute>>,
     global: &AdaptiveConfig,
     normalization: &PathNormalizationConfig,
+    sees_answers: bool,
 ) -> Result<Vec<Route>, ConfigError> {
     let Some(raw_routes) = slot.value("routes")? else {
         return Ok(Vec::new());
@@ -2063,7 +2224,7 @@ fn routes(
                 only_with(per_ip_rps.is_some(), &rps_key, "ratelimit")?;
                 only_with(burst.is_some(), &burst_key, "ratelimit")?;
                 let adaptive = adaptive
-                    .map(|raw| route_adaptive(&adaptive_key, raw, global))
+                    .map(|raw| route_adaptive(&adaptive_key, raw, global, sees_answers))
                     .transpose()?;
                 RouteAction::Challenge { adaptive }
             }
@@ -2398,11 +2559,12 @@ mod tests {
         assert_eq!(config.listen, DEFAULT_LISTEN);
         assert_eq!(
             config.upstream,
-            Upstream {
+            Some(Upstream {
                 host: "127.0.0.1".into(),
                 port: 3000
-            }
+            })
         );
+        assert_eq!(config.forward_auth, None);
         assert_eq!(config.admin_listen, Some("127.0.0.1:9090".parse().unwrap()));
         assert_eq!(config.metrics_listen, None);
         assert_eq!(config.trusted_proxies, default_trusted_proxies());
@@ -3099,6 +3261,248 @@ mod tests {
         ] {
             parse(&with(listeners));
         }
+    }
+
+    /// A minimal valid document for a powgate beside a front proxy, followed by `extra`.
+    fn beside(extra: &str) -> String {
+        format!("forward_auth: {{listen: 127.0.0.1:8081, proxy: traefik}}\n{extra}")
+    }
+
+    /// The text of the error for `yaml`.
+    #[track_caller]
+    fn error(yaml: &str) -> String {
+        match Config::from_yaml_str(yaml) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("{yaml:?} was accepted"),
+        }
+    }
+
+    #[test]
+    fn powgate_stands_in_front_of_an_application_or_beside_a_front_proxy() {
+        let config = parse(UPSTREAM);
+        assert!(config.upstream.is_some() && config.forward_auth.is_none());
+        let config = parse(&beside(""));
+        assert!(config.upstream.is_none() && config.forward_auth.is_some());
+
+        // Both errors name both keys.
+        assert_eq!(
+            error("mode: auto\n"),
+            "upstream: is required, or forward_auth instead if powgate stands beside a front proxy \
+             that asks it about every request"
+        );
+        for yaml in [with(&beside("")), beside(UPSTREAM)] {
+            assert_eq!(
+                error(&yaml),
+                "forward_auth: cannot be set together with upstream: powgate either forwards \
+                 requests to an application (upstream) or answers the questions of a front proxy \
+                 (forward_auth)"
+            );
+        }
+        // A key without a value is a mistake, not a decision for the other one.
+        rejects("forward_auth: ~\n", "forward_auth");
+        rejects(&with("forward_auth:\n"), "forward_auth");
+        rejects(&beside("upstream: ~\n"), "upstream");
+        rejects_yaml("forward_auth: traefik\n", "");
+    }
+
+    #[test]
+    fn forward_auth_block() {
+        for (name, proxy) in [
+            ("traefik", FrontProxy::Traefik),
+            ("caddy", FrontProxy::Caddy),
+            ("nginx", FrontProxy::Nginx),
+        ] {
+            let yaml = format!("forward_auth: {{listen: \"[::1]:81\", proxy: {name}}}\n");
+            let expected = ForwardAuthConfig {
+                listen: "[::1]:81".parse().unwrap(),
+                proxy,
+            };
+            assert_eq!(parse(&yaml).forward_auth, Some(expected));
+            assert_eq!(proxy.to_string(), name);
+        }
+        // Neither key has a default.
+        for (block, expected) in [
+            ("{}", "forward_auth.listen: is required"),
+            ("{proxy: nginx}", "forward_auth.listen: is required"),
+            ("{listen: 127.0.0.1:81}", "forward_auth.proxy: is required"),
+            (
+                "{listen: powgate:81, proxy: nginx}",
+                "forward_auth.listen: \"powgate:81\" is not IP:port (host names are not accepted; \
+                 IPv6 goes in brackets)",
+            ),
+            (
+                "{listen: 127.0.0.1:81, proxy: apache}",
+                "forward_auth.proxy: \"apache\" must be traefik, caddy or nginx",
+            ),
+            (
+                "{listen: 127.0.0.1:81, proxy: Nginx}",
+                "forward_auth.proxy: \"Nginx\" must be traefik, caddy or nginx",
+            ),
+        ] {
+            assert_eq!(error(&format!("forward_auth: {block}\n")), expected);
+        }
+        rejects(
+            "forward_auth: {listen: ~, proxy: nginx}",
+            "forward_auth.listen",
+        );
+        rejects(
+            "forward_auth: {listen: 127.0.0.1:81, proxy: ~}",
+            "forward_auth.proxy",
+        );
+        rejects_yaml(
+            "forward_auth: {listen: 127.0.0.1:81, proxy: nginx, headers: original}",
+            "unknown field",
+        );
+    }
+
+    #[test]
+    fn the_check_listener_has_an_address_of_its_own() {
+        for (listeners, other) in [
+            ("listen: 127.0.0.1:8081", "listen"),
+            ("admin_listen: 127.0.0.1:8081", "admin_listen"),
+            ("metrics_listen: 127.0.0.1:8081", "metrics_listen"),
+        ] {
+            let expected = format!("forward_auth.listen: must differ from {other}");
+            assert_eq!(error(&beside(listeners)), expected);
+        }
+        // The default of `listen` is an address like any other.
+        assert_eq!(
+            error("forward_auth: {listen: 127.0.0.1:8080, proxy: caddy}"),
+            "forward_auth.listen: must differ from listen"
+        );
+        for fine in [
+            beside("listen: 127.0.0.2:8081\nadmin_listen: 127.0.0.1:9090"),
+            "listen: 127.0.0.1:0\nadmin_listen: 127.0.0.1:0\nmetrics_listen: 127.0.0.1:0\n\
+             forward_auth: {listen: 127.0.0.1:0, proxy: nginx}"
+                .to_owned(),
+        ] {
+            parse(&fine);
+        }
+    }
+
+    #[test]
+    fn beside_a_front_proxy_somebody_has_to_be_trusted() {
+        assert_eq!(
+            error(&beside("trusted_proxies: []")),
+            "trusted_proxies: must not be empty with forward_auth: powgate only answers the checks \
+             of peers in this list, so nothing could reach the application"
+        );
+        assert_eq!(
+            parse(&beside("")).trusted_proxies,
+            default_trusted_proxies()
+        );
+        // In front of an application, an empty list is a decision like any other.
+        assert!(
+            parse(&with("trusted_proxies: []"))
+                .trusted_proxies
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn beside_a_front_proxy_every_level_needs_an_rps() {
+        const REASON: &str = "needs rps: with forward_auth, powgate does not see the answers of the \
+                              application, so a level that has only not_found_per_sec could never \
+                              rise";
+        let only_404s = "[{bits: 16, rps: 9}, {bits: 18, not_found_per_sec: 1}]";
+        let global = format!("adaptive: {{levels: {only_404s}}}");
+        let route = format!(
+            "routes: [{{prefix: /a, action: challenge, adaptive: {{levels: {only_404s}}}}}]"
+        );
+        for (yaml, key) in [
+            (&global, "adaptive.levels[1]"),
+            (&route, "routes[0].adaptive.levels[1]"),
+        ] {
+            assert_eq!(error(&beside(yaml)), format!("{key}: {REASON}"));
+            // In front of the application such a level is fine.
+            parse(&with(yaml));
+        }
+        // Without any threshold it is wrong everywhere, and here it would not help to add a
+        // `not_found_per_sec`.
+        let nothing = "adaptive: {levels: [{bits: 16}]}";
+        assert_eq!(
+            error(&beside(nothing)),
+            format!("adaptive.levels[0]: {REASON}")
+        );
+        assert_eq!(
+            error(&with(nothing)),
+            "adaptive.levels[0]: needs at least one of rps and not_found_per_sec"
+        );
+    }
+
+    #[test]
+    fn beside_a_front_proxy_nothing_is_said_or_done_about_404s() {
+        // The default levels do without them ...
+        for yaml in [
+            beside(""),
+            beside("adaptive: {}"),
+            beside("adaptive: {window: 10s}"),
+        ] {
+            let config = parse(&yaml);
+            let without_404s: Vec<Level> = AdaptiveConfig::default()
+                .levels
+                .into_iter()
+                .map(|level| Level {
+                    not_found_per_sec: None,
+                    ..level
+                })
+                .collect();
+            assert_eq!(config.adaptive.levels, without_404s);
+            let notes = config.client_group_notes();
+            assert_eq!(
+                notes.info,
+                [
+                    "global: a client group gets a protection level of its own from 50 requests/s \
+                  (500 at once) on"
+                ]
+            );
+            assert_eq!(notes.warnings, [""; 0]);
+        }
+        // ... and whoever sets such a threshold hears that it has no effect, whether client
+        // groups are measured or not.
+        const NO_EFFECT: &str = "not_found_per_sec has no effect with forward_auth, because powgate \
+                                 does not see the answers of the application; remove it";
+        let levels = "levels: [{bits: 16, rps: 200, not_found_per_sec: 0.1}]";
+        for share in ["", "source_share: ~, "] {
+            let engine = format!("{{{share}{levels}}}");
+            let yaml = format!(
+                "adaptive: {engine}\n\
+                 routes: [{{prefix: /a, action: challenge, adaptive: {engine}}}]\n"
+            );
+            let notes = parse(&beside(&yaml)).client_group_notes();
+            assert_eq!(
+                notes.warnings,
+                [
+                    format!("global: {NO_EFFECT}"),
+                    format!("route 0 (/a): {NO_EFFECT}"),
+                ]
+            );
+            assert!(
+                !notes.info.iter().any(|line| line.contains("404")),
+                "{notes:?}"
+            );
+            // In front of the application the very same threshold has too much of an effect.
+            let notes = parse(&with(&yaml)).client_group_notes();
+            assert_eq!(notes.warnings.len(), if share.is_empty() { 2 } else { 0 });
+            assert!(!notes.warnings.iter().any(|line| line.contains("no effect")));
+        }
+    }
+
+    #[test]
+    fn asks_for_the_bits_of_every_level_and_no_others() {
+        let config = parse(&with(
+            "adaptive: {levels: [{bits: 12, rps: 1}, {bits: 14, rps: 2}]}\n\
+             routes:\n\
+             - {prefix: /hooks/, action: pass}\n\
+             - {prefix: /api/, action: ratelimit, per_ip_rps: 16}\n\
+             - {prefix: /blog, action: challenge}\n\
+             - {prefix: /a, action: challenge, adaptive: {levels: [{bits: 9, rps: 1}]}}\n\
+             - {prefix: /b, action: challenge, adaptive: {levels: [{bits: 21, rps: 1}]}}\n",
+        ));
+        let asked: Vec<u8> = (0..=u8::MAX)
+            .filter(|&bits| config.asks_for(bits))
+            .collect();
+        assert_eq!(asked, [9, 12, 14, 21]);
     }
 
     #[test]

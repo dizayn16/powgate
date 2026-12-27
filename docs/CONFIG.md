@@ -11,7 +11,8 @@ listed here.
   `serde-saphyr` (3.x).
 * **Unknown keys are errors**, at every level, so typos cannot silently fall back to
   defaults. Duplicate keys are errors too.
-* Every key is optional except `upstream`. To use a default, leave the key out.
+* Every key is optional, except that exactly one of `upstream` and
+  [`forward_auth`](#forward_auth) must be set. To use a default, leave the key out.
 * `null` (written `null`, `~` or as an empty value) is accepted only for
   `admin_listen`, `metrics_listen`, `secret_file`, `limits.per_block_rps`,
   `limits.per_block_burst`, `source_share` (in `adaptive` and in a route's `adaptive`
@@ -43,11 +44,12 @@ listed here.
 
 | Key               | Type                     | Default                          | Validation | Meaning |
 |-------------------|--------------------------|----------------------------------|------------|---------|
-| `listen`          | socket address           | `"127.0.0.1:8080"`               | port 0 allowed (ephemeral port, for tests) | Address of the proxy listener. The front proxy (Caddy, Nginx) connects here. |
-| `upstream`        | string (URL)             | **required**                     | `http://host[:port]` with an optional trailing `/`; scheme case-insensitive; `host` is a DNS name or IPv4 address (`[A-Za-z0-9.-]`, 1 to 253 characters) or a bracketed IPv6 literal; port 1–65535, default 80; no user info, no path other than `/`, no query, no fragment. `https://` is not supported yet. | The application. powgate forwards to it over plain HTTP/1.1. |
+| `listen`          | socket address           | `"127.0.0.1:8080"`               | port 0 allowed (ephemeral port, for tests) | Address of the proxy listener. The front proxy (Caddy, Nginx) connects here. With `forward_auth`, it only serves the reserved paths `/.powgate/...` and, for Nginx, the pages of refused requests; everything else gets `404`. |
+| `upstream`        | string (URL)             | **required**, or `forward_auth`  | not together with `forward_auth`; `http://host[:port]` with an optional trailing `/`; scheme case-insensitive; `host` is a DNS name or IPv4 address (`[A-Za-z0-9.-]`, 1 to 253 characters) or a bracketed IPv6 literal; port 1–65535, default 80; no user info, no path other than `/`, no query, no fragment. `https://` is not supported yet. | The application. powgate forwards to it over plain HTTP/1.1. |
+| `forward_auth`    | mapping                  | absent                           | not together with `upstream`; see [`forward_auth`](#forward_auth) | powgate stands beside a front proxy, which asks it about every request, instead of in front of an application. [FORWARD-AUTH.md](FORWARD-AUTH.md) says when to do that, and how. |
 | `admin_listen`    | socket address or null   | null (disabled)                  | must be a loopback address (`127.0.0.0/8` or `::1`); must differ from `listen` unless both use port 0 | Admin API (PROTOCOL.md §7.9): `GET`/`HEAD` `/healthz`, `/status` and `/metrics`, `PUT /mode`. It has no authentication, hence loopback only, and its `Host` check stops only DNS rebinding from web pages: every local process can use it, and so can a server-side request forgery (SSRF) bug in another service on the machine. Leave it unset where that is not acceptable. Its connections do not count against `limits.max_connections`. |
 | `metrics_listen`  | socket address or null   | null (disabled)                  | any address; must differ from `listen` and `admin_listen` unless its port is 0 | A listener that serves only `GET`/`HEAD` of `/metrics` (Prometheus text format) and `/healthz` (PROTOCOL.md §7.9), for a Prometheus or a probe that cannot reach the loopback address of `admin_listen`, such as one in another container. It works with and without `admin_listen`. **There is no authentication and no `Host` check: whoever can connect can read your request rates, route prefixes and the mode. Bind it to a private network and never publish it to the internet.** It serves one request per connection, and at most 32 connections at once and 320 per second; these do not count against `limits.max_connections`, so nobody can take places away from visitors here. The `timeouts` apply as to every connection. |
-| `trusted_proxies` | list of networks         | `["127.0.0.1/32", "::1/128"]`    | at most 1024 entries; may be empty | Peers whose `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` are believed (see PROTOCOL.md §3), and the only peers whose forwarding, client-IP and identity headers reach the application: every other `X-Forwarded-*` header (such as `X-Forwarded-Port`, or `X-Forwarded-User` from an authenticating proxy), every `X-Original-*` header, `X-Host`, and client-IP headers such as `True-Client-IP` are removed from requests of other peers (PROTOCOL.md §7.8). With an empty list these headers are ignored or removed, and every client is identified by its TCP address. List the front proxy's own addresses (`/32`, `/128`), never a network that other hosts or containers can connect from: they could fake any client address and, with an `allowlist`, bypass the gate. If the front proxy's address is missing, every visitor counts as the proxy: one IP block that shares every per-block limit and cap, and one client group that is challenged as a whole at a fraction of the thresholds (see [`adaptive`](#adaptive), `source_share`). To point this out, powgate logs a warning, at most once in 10 minutes, when a peer that is not in the list sends `X-Forwarded-For` and has an address that is not public (loopback, private, shared `100.64.0.0/10`, link-local or IPv6 unique local); it names the peer. Peers with public addresses are never named: any client can send the header. |
+| `trusted_proxies` | list of networks         | `["127.0.0.1/32", "::1/128"]`    | at most 1024 entries; may be empty, except with `forward_auth` | Peers whose `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` are believed (see PROTOCOL.md §3), and the only peers whose forwarding, client-IP and identity headers reach the application: every other `X-Forwarded-*` header (such as `X-Forwarded-Port`, or `X-Forwarded-User` from an authenticating proxy), every `X-Original-*` header, `X-Host`, and client-IP headers such as `True-Client-IP` are removed from requests of other peers (PROTOCOL.md §7.8). With an empty list these headers are ignored or removed, and every client is identified by its TCP address. List the front proxy's own addresses (`/32`, `/128`), never a network that other hosts or containers can connect from: they could fake any client address and, with an `allowlist`, bypass the gate. If the front proxy's address is missing, every visitor counts as the proxy: one IP block that shares every per-block limit and cap, and one client group that is challenged as a whole at a fraction of the thresholds (see [`adaptive`](#adaptive), `source_share`). To point this out, powgate logs a warning, at most once in 10 minutes, when a peer that is not in the list sends `X-Forwarded-For` and has an address that is not public (loopback, private, shared `100.64.0.0/10`, link-local or IPv6 unique local); it names the peer. Peers with public addresses are never named: any client can send the header. With `forward_auth`, these are also the only peers whose checks are answered; any other gets `403`, and the same kind of warning if its address is not public. |
 | `secret_file`     | string (path) or null    | null                             | checked when the secret is loaded (see [Secret](#secret)) | File holding the HMAC secret. Ignored when `POWGATE_SECRET` is set. |
 | `mode`            | `off` \| `observe` \| `auto` \| `always` | `auto`           | exactly one of these lowercase words (unquoted `off` works) | Initial protection mode; the admin API can change it at runtime. `off`: never challenge (`ratelimit` routes and the concurrency caps still apply). The engines go on measuring, and what the log says about their levels starts with `mode off, nothing is challenged:`. `observe`: a dry run of `auto` that challenges nobody, but counts what `auto` would refuse; see [Mode `observe`](#mode-observe). `auto`: the adaptive levels decide. `always`: the effective level is at least 1 everywhere. |
 | `cookie`          | mapping                  | see below                        |            |         |
@@ -58,6 +60,35 @@ listed here.
 | `routes`          | list of mappings         | `[]`                             | at most 256 entries; see [Routes](#routes) | Route table, first match wins. |
 | `allowlist`       | list of networks         | `[]`                             | at most 10 000 entries | Client networks that are never challenged (for example a search engine's published ranges). The adaptive engines do not measure their requests, so they never raise a protection level either. `ratelimit` routes still apply their per-IP limits to them, and the concurrency caps of [`limits`](#limits) apply as to everyone. Matched against the resolved client IP. |
 | `timeouts`        | mapping                  | see below                        |            |         |
+
+### `forward_auth`
+
+Instead of `upstream`: a front proxy asks powgate about every request before it passes the
+request on to an application (PROTOCOL.md §7.11). The complete setups for Traefik, Caddy and
+Nginx are in [FORWARD-AUTH.md](FORWARD-AUTH.md). Both keys are required.
+
+| Key      | Type                             | Validation | Meaning |
+|----------|----------------------------------|------------|---------|
+| `listen` | socket address                   | must differ from `listen`, `admin_listen` and `metrics_listen` unless its port is 0 | Address of the check listener, where the front proxy asks. Only peers in `trusted_proxies` get an answer other than `403`. Nobody but the front proxy has to reach it, so do not publish it. It has `limits.max_connections` places of its own. |
+| `proxy`  | `traefik` \| `caddy` \| `nginx` | exactly one of these lowercase words | Which front proxy asks. `traefik` and `caddy`: `X-Forwarded-Uri` and `X-Forwarded-Method` describe the request, and a refusal is the answer that the client gets. `nginx`: the headers are `X-Original-URI` and `X-Original-Method`, and a refusal is a `401` that describes the page, which Nginx then fetches from `listen`. |
+
+`traefik` also fits other proxies that work like it: they send a request with the headers of
+the client, set the two headers themselves whatever the client has sent, pass the request on
+only after a 2xx, and otherwise hand status, headers and body of the answer to the client.
+
+**What is different with `forward_auth`.** powgate sees requests, but neither the
+application's answers nor what happens to a request after the check. So these keys are
+accepted and have no effect:
+
+* `timeouts.upstream`, `timeouts.upload_min_rate`, `timeouts.upload` and
+  `timeouts.tunnel_idle`;
+* `limits.max_tunnels` and `limits.per_block_tunnels`;
+* `not_found_per_sec` in a level that also has an `rps`. powgate says so in a warning, at
+  startup and with `--check-config`. A level that has only `not_found_per_sec` could never
+  rise, and is an error. The default levels have no `not_found_per_sec` here.
+
+`limits.per_block_in_flight` only bounds submissions to the verify endpoint, and
+`trusted_proxies` must not be empty.
 
 ### `cookie`
 
@@ -84,10 +115,10 @@ listed here.
 | `per_block_burst`       | integer or null | `600` | 1–1 000 000; must be absent or `null` when `per_block_rps` is `null`, and must not be `null` otherwise | Burst of the per-IP-block cap. |
 | `verify_per_ip_per_min` | integer | `300`   | 1–1 000 000 | Solution submissions per IP block per minute (also the burst). Verifying is cheap; a low value can lock out a carrier's CGNAT range during an attack. |
 | `max_keys`              | integer | `100000` | 1–10 000 000 | Most keys (tokens or IP blocks) one limiter holds, and most client groups one adaptive engine measures separately; see below. |
-| `max_connections`       | integer | `4096`  | 1–1 000 000 | Most client connections the proxy listener holds at once, upgraded (WebSocket) connections included. At the cap powgate stops accepting: new connections wait in the kernel's accept queue until one closes, and powgate logs a warning (at most once a minute). The admin and metrics listeners are not counted. |
-| `per_block_in_flight`   | integer | `256`   | 1–1 000 000 | Most requests of one client group in flight at once (see `ipv6_concurrency_prefix`): forwarded requests and submissions to the verify endpoint together, each until its response is complete. Beyond it a request gets `429 rate_limited` with `Retry-After: 1` (PROTOCOL.md §7.4). |
-| `max_tunnels`           | integer | `1024`  | 1–1 000 000 | Most upgraded (WebSocket) connections at once. Beyond it an upgrade request gets `503` with `{"error":"too_many_tunnels"}` and `Retry-After: 30` (PROTOCOL.md §7.8). |
-| `per_block_tunnels`     | integer | `256`   | 1–1 000 000 | Most upgraded connections of one client group at once; beyond it, the same `503`. |
+| `max_connections`       | integer | `4096`  | 1–1 000 000 | Most client connections the proxy listener holds at once, upgraded (WebSocket) connections included. At the cap powgate stops accepting: new connections wait in the kernel's accept queue until one closes, and powgate logs a warning (at most once a minute). The admin and metrics listeners are not counted. The check listener of `forward_auth` has as many places of its own; as the front proxy keeps idle connections to it, the number must be larger than that of its pool (with Nginx, `keepalive` × worker processes). |
+| `per_block_in_flight`   | integer | `256`   | 1–1 000 000 | Most requests of one client group in flight at once (see `ipv6_concurrency_prefix`): forwarded requests and submissions to the verify endpoint together, each until its response is complete. Beyond it a request gets `429 rate_limited` with `Retry-After: 1` (PROTOCOL.md §7.4). With `forward_auth`: only the submissions. |
+| `max_tunnels`           | integer | `1024`  | 1–1 000 000 | Most upgraded (WebSocket) connections at once. Beyond it an upgrade request gets `503` with `{"error":"too_many_tunnels"}` and `Retry-After: 30` (PROTOCOL.md §7.8). No effect with `forward_auth`. |
+| `per_block_tunnels`     | integer | `256`   | 1–1 000 000 | Most upgraded connections of one client group at once; beyond it, the same `503`. No effect with `forward_auth`. |
 | `ipv6_concurrency_prefix` | integer | `48`  | 32–64       | Prefix length at which IPv6 clients form one **client group** for `per_block_in_flight`, `per_block_tunnels` and `adaptive.source_share`; an IPv4 client's group is its `cookie.ipv4_prefix` block. Tokens, client contexts and the rate limiters keep `cookie.ipv6_prefix`. A /48 holds 65 536 /64s, so caps per /64 would let one allocation take every place, and pose as thousands of small clients to the adaptive engines. In exchange, a carrier that gives many customers /64s from one /48 makes them share that /48's places and its protection level: raise the two caps, or set 56 or 64. |
 
 Where per-IP-block rate limits apply: `ratelimit` routes (`per_ip_rps`), the verify
@@ -155,9 +186,11 @@ Each entry of `levels`:
 |---------------------|---------|------------|---------|
 | `bits`              | integer | 8 ≤ bits ≤ `max_bits` | Total proof-of-work difficulty at this level: about `2^bits` SHA-256 hashes, split into 4 puzzles. Required. |
 | `rps`               | number  | finite, > 0 | Requests per second (window average) that trigger this level. |
-| `not_found_per_sec` | number  | finite, > 0 | Upstream `404` responses per second (window average) that trigger this level. |
+| `not_found_per_sec` | number  | finite, > 0 | Upstream `404` responses per second (window average) that trigger this level. No effect with `forward_auth`. |
 
-Every level needs at least one of `rps` and `not_found_per_sec`. Default:
+Every level needs at least one of `rps` and `not_found_per_sec`, and with `forward_auth` an
+`rps`, because powgate does not see the application's answers there. Default (with
+`forward_auth`, without `not_found_per_sec`):
 
 ```yaml
 levels:
@@ -401,12 +434,12 @@ webhooks, health checks) should be `pass` routes.
 | Key           | Type     | Default | Validation | Meaning |
 |---------------|----------|---------|------------|---------|
 | `header_read` | duration | `10s`   | 1s–5m      | Maximum time to receive a complete request head once a request has started (slow-header protection), and then the body of a submission to the verify endpoint or of `PUT /mode`. |
-| `upstream`    | duration | `60s`   | 1s–1h      | Progress timeout towards the upstream. The deadline is this long after the latest progress: sending the request (connecting included), each piece of the request body passed on, and the end of the body; after the body it covers the wait for the response head. If the deadline passes while powgate waits for the client's next piece of body, the client is the slow side: `408` with `{"error":"request_timeout"}`. Otherwise the upstream is: `504` with `{"error":"gateway_timeout"}`. A slow upload that keeps moving is not cut by this timeout, only by `upload_min_rate` and `upload`. Response bodies, including server-sent events, are streamed and not limited. |
-| `upload_min_rate` | integer or null | `1024` | 1–1 000 000 000 bytes per second, or `null` to turn the check off | Slowest average rate at which a client may deliver a request body that powgate forwards. Only the time powgate spends waiting for the client counts, not time in which the upstream does not read yet. Once the client has kept powgate waiting for 10 seconds in all (a fixed grace period), it must have delivered at least this many bytes for every second of that waiting; otherwise `408` with `{"error":"request_timeout"}`, the upstream request is abandoned and the connection is closed. A fast start buys time for later, but every gap is still limited by `upstream`. |
-| `upload`      | duration or null | null (no limit) | 1s–24h | Longest time a forwarded request body may take to arrive in full, counted from forwarding. When it runs out, `408` if powgate is waiting for the client at that moment, `504` if the upstream is the side not reading. |
-| `idle`        | duration | `5m`    | 1s–1h      | Maximum idle time of a client connection between requests. Keep it longer than the front proxy's upstream keep-alive timeout (Nginx 60s, Caddy 2m), so powgate is never the side that closes a connection the proxy is about to reuse. |
+| `upstream`    | duration | `60s`   | 1s–1h      | Progress timeout towards the upstream. The deadline is this long after the latest progress: sending the request (connecting included), each piece of the request body passed on, and the end of the body; after the body it covers the wait for the response head. If the deadline passes while powgate waits for the client's next piece of body, the client is the slow side: `408` with `{"error":"request_timeout"}`. Otherwise the upstream is: `504` with `{"error":"gateway_timeout"}`. A slow upload that keeps moving is not cut by this timeout, only by `upload_min_rate` and `upload`. Response bodies, including server-sent events, are streamed and not limited. No effect with `forward_auth`. |
+| `upload_min_rate` | integer or null | `1024` | 1–1 000 000 000 bytes per second, or `null` to turn the check off | Slowest average rate at which a client may deliver a request body that powgate forwards. Only the time powgate spends waiting for the client counts, not time in which the upstream does not read yet. Once the client has kept powgate waiting for 10 seconds in all (a fixed grace period), it must have delivered at least this many bytes for every second of that waiting; otherwise `408` with `{"error":"request_timeout"}`, the upstream request is abandoned and the connection is closed. A fast start buys time for later, but every gap is still limited by `upstream`. No effect with `forward_auth`. |
+| `upload`      | duration or null | null (no limit) | 1s–24h | Longest time a forwarded request body may take to arrive in full, counted from forwarding. When it runs out, `408` if powgate is waiting for the client at that moment, `504` if the upstream is the side not reading. No effect with `forward_auth`. |
+| `idle`        | duration | `5m`    | 1s–1h      | Maximum idle time of a client connection between requests. Keep it longer than the front proxy's upstream keep-alive timeout (Nginx 60s, Traefik 90s, Caddy 2m), so powgate is never the side that closes a connection the proxy is about to reuse. The same goes for the connections on which a front proxy asks (`forward_auth`). |
 | `write_stall` | duration | `30s`   | 1s–1h      | How long a write to a client may stay blocked (the client does not read what powgate has for it) before the connection is closed; this holds on every connection, upgraded ones included. A connection with nothing to send never stalls, however quiet it is, so server-sent events between events are not affected. On Linux, powgate sets `TCP_NOTSENT_LOWAT` (16 KiB) on client sockets, so that a write blocks only once the client has stopped reading; without it, a reader slower than about 45 KB/s could be cut behind a streaming front proxy while the kernel's large send buffer drained. macOS and other BSD-derived systems learn of a slow reader's progress only from zero-window probes at least 5 s apart, so a very small `write_stall` can cut slow readers there; the default is fine. |
-| `tunnel_idle` | duration | `10m`   | 1s–24h     | How long an upgraded (WebSocket) connection may carry no bytes in either direction before it is closed. |
+| `tunnel_idle` | duration | `10m`   | 1s–24h     | How long an upgraded (WebSocket) connection may carry no bytes in either direction before it is closed. No effect with `forward_auth`. |
 
 ## Secret
 
@@ -434,12 +467,17 @@ solve one new challenge.
 
 ## Cross-key rules
 
+* Exactly one of `upstream` and `forward_auth` is set.
 * `cookie.ttl` > `challenge.ttl`.
 * `adaptive.levels[*].bits` and every route's `adaptive.levels[*].bits` ≤
   `adaptive.max_bits`.
 * `admin_listen` ≠ `listen` (unless both use port 0).
 * `metrics_listen` ≠ `listen` and `metrics_listen` ≠ `admin_listen` (unless its port is
   0).
+* `forward_auth.listen` ≠ `listen`, `admin_listen` and `metrics_listen` (unless its port is
+  0).
+* With `forward_auth`, `trusted_proxies` is not empty, and every level, global or of a
+  route, has an `rps`.
 * Route prefixes: no route may start with the prefix of an earlier route, which is
   tried first; list the more specific route first. After a `pass` route this only
   counts at a segment boundary, as for its matching: after `/oauth/callback`, the

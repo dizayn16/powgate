@@ -37,6 +37,7 @@ MAX_VERIFY_BODY_LEN = 2048
 MAX_JSON_INT = 2**53 - 1
 MAX_TOKEN_LEN = 59
 MAX_COOKIES_CHECKED = 8
+MAX_RETRY_AFTER = 3600
 
 # Server configuration assumed by the vectors (the documented defaults).
 CHALLENGE_TTL = 300
@@ -46,6 +47,7 @@ COOKIE_NAME = "powgate"
 KID = "k1"
 IPV4_PREFIX = 24
 IPV6_PREFIX = 64
+LEVEL_BITS = [16, 20]
 
 TS = 1767225600  # 2026-01-01T00:00:00Z
 RAND_SEED_VECTOR = bytes.fromhex("00112233445566778899aabbccddeeff")
@@ -822,6 +824,21 @@ def negotiate_lang(accept_language):
     return "tr" if primary.lower() == b"tr" else "en"
 
 
+def parse_answer_header(value, level_bits):
+    """The answer that a value of X-Powgate-Answer describes (PROTOCOL.md section
+    7.11), or None if it is not valid."""
+    m = re.fullmatch(rb"([a-z_]+)=(0|[1-9][0-9]*)", value)
+    if m is None:
+        return None
+    name, number = m.group(1).decode("ascii"), int(m.group(2))
+    if name == "challenge":
+        return {"challenge": number} if number in level_bits else None
+    if name in ("challenge_required", "rate_limited"):
+        if 1 <= number <= MAX_RETRY_AFTER:
+            return {"reason": name, "retry_after": number}
+    return None
+
+
 def decide(allowlisted, route, requirement, token, navigation):
     action = "challenge" if route == "default" else route["action"]
     if action == "pass":
@@ -860,6 +877,7 @@ def section_parameters():
         "max_json_int": MAX_JSON_INT,
         "max_token_len": MAX_TOKEN_LEN,
         "max_cookies_checked": MAX_COOKIES_CHECKED,
+        "max_retry_after_secs": MAX_RETRY_AFTER,
         "config": {
             "challenge_ttl_secs": CHALLENGE_TTL,
             "max_bits": MAX_BITS,
@@ -868,6 +886,7 @@ def section_parameters():
             "kid": KID,
             "ipv4_prefix": IPV4_PREFIX,
             "ipv6_prefix": IPV6_PREFIX,
+            "level_bits": LEVEL_BITS,
         },
     }
 
@@ -2074,6 +2093,94 @@ def section_lang():
     return out
 
 
+def section_answer_header():
+    """X-Powgate-Answer, for a configuration whose levels have LEVEL_BITS."""
+    challenge = {"challenge": 16}
+
+    def limited(reason, seconds):
+        return {"reason": reason, "retry_after": seconds}
+
+    cases = [
+        (b"challenge=16", challenge),
+        (b"challenge=20", {"challenge": 20}),
+        (b"challenge_required=30", limited("challenge_required", 30)),
+        (b"challenge_required=1", limited("challenge_required", 1)),
+        (b"rate_limited=1", limited("rate_limited", 1)),
+        (b"rate_limited=59", limited("rate_limited", 59)),
+        (b"rate_limited=3600", limited("rate_limited", 3600)),
+        # Bits that no level has.
+        (b"challenge=0", None),
+        (b"challenge=8", None),
+        (b"challenge=15", None),
+        (b"challenge=17", None),
+        (b"challenge=19", None),
+        (b"challenge=21", None),
+        (b"challenge=22", None),
+        (b"challenge=255", None),
+        # 16 + 256: not a number of 8 bits.
+        (b"challenge=272", None),
+        (b"challenge=18446744073709551632", None),
+        # No time to wait, and longer ones than any limiter says.
+        (b"rate_limited=0", None),
+        (b"challenge_required=0", None),
+        (b"rate_limited=3601", None),
+        (b"rate_limited=18446744073709551617", None),
+        # Not canonical decimal.
+        (b"challenge=016", None),
+        (b"challenge=+16", None),
+        (b"challenge=-16", None),
+        (b"challenge=16.0", None),
+        (b"challenge=1_6", None),
+        (b"challenge=0x10", None),
+        (b"challenge=1e1", None),
+        (b"rate_limited=01", None),
+        (b"challenge=\xd9\xa1\xd9\xa6", None),  # Arabic-Indic digits
+        # Something is missing.
+        (b"", None),
+        (b"=", None),
+        (b"=16", None),
+        (b"challenge", None),
+        (b"challenge=", None),
+        (b"rate_limited", None),
+        (b"rate_limited=", None),
+        (b"16", None),
+        # Another name.
+        (b"Challenge=16", None),
+        (b"CHALLENGE=16", None),
+        (b"challenge_=16", None),
+        (b"challenge_require=30", None),
+        (b"challenge_requiredd=30", None),
+        (b"rate-limited=1", None),
+        (b"ratelimited=1", None),
+        (b"rate_limited_=1", None),
+        (b"allowed=1", None),
+        (b"bad_request=1", None),
+        (b"pass=1", None),
+        # Something more.
+        (b" challenge=16", None),
+        (b"challenge=16 ", None),
+        (b"challenge =16", None),
+        (b"challenge= 16", None),
+        (b"challenge=\t16", None),
+        (b"challenge=16;", None),
+        (b"challenge=16,", None),
+        (b"challenge=16, challenge=16", None),
+        (b"challenge=16,challenge=20", None),
+        (b"challenge=16;lang=tr", None),
+        (b"challenge==16", None),
+        (b"challenge=16=16", None),
+        (b"challenge=16\x00", None),
+        (b"challenge=16\xff", None),
+        (b"\"challenge=16\"", None),
+        (b"rate_limited=1 rate_limited=1", None),
+    ]
+    out = []
+    for value, expected in cases:
+        assert parse_answer_header(value, LEVEL_BITS) == expected, value
+        out.append({"value": text_or_hex(value), "expected": expected})
+    return out
+
+
 def section_decisions():
     routes = [
         ("default", "default"),
@@ -2173,6 +2280,7 @@ def build():
         "admin_host_cases": section_admin_host(),
         "lang_cases": section_lang(),
         "decision_cases": section_decisions(),
+        "answer_header_cases": section_answer_header(),
     }
 
 

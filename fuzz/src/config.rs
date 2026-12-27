@@ -6,6 +6,8 @@
 //!
 //! * every value of an accepted configuration is in its documented range, and the
 //!   cross-key rules hold, the reachability of the routes included;
+//! * it says either which application powgate forwards to or which front proxy asks, and
+//!   beside a front proxy it has nothing that could never work there;
 //! * an accepted document is rejected once it gets an unknown key, a repeated key or
 //!   a second document;
 //! * a rejected value is reported with the path of a documented key;
@@ -30,9 +32,10 @@ const DAY: u64 = 24 * HOUR;
 const MILLION: u32 = 1_000_000;
 
 /// The keys of the top level.
-const KEYS: [&str; 15] = [
+const KEYS: [&str; 16] = [
     "listen",
     "upstream",
+    "forward_auth",
     "admin_listen",
     "metrics_listen",
     "trusted_proxies",
@@ -61,6 +64,9 @@ pub fn check(data: &[u8], reached: Reached) {
     match Config::from_yaml_str(yaml) {
         Ok(config) => {
             reached("document: accepted");
+            if config.forward_auth.is_some() {
+                reached("document: beside a front proxy");
+            }
             ranges(&config);
             // Two seeds have every value at its limit, and are known by their cookie
             // name. If a limit gets stricter than documented, they are rejected and no
@@ -72,8 +78,10 @@ pub fn check(data: &[u8], reached: Reached) {
             }
             routes(&config, reached);
             assert_eq!(Config::from_yaml_str(yaml).ok(), Some(config));
+            // Each of the last two is either there already or excluded by the other.
             for more in [
                 "unknown_key: 1",
+                "forward_auth: { listen: \"127.0.0.1:1\", proxy: caddy }",
                 "upstream: \"http://127.0.0.1:3000\"",
                 "---\nupstream: \"http://127.0.0.1:3000\"",
             ] {
@@ -184,19 +192,44 @@ fn assert_whole_seconds(key: &str, value: Duration, min: u64, max: u64) {
 
 /// The validation column of CONFIG.md, and the cross-key rules without the routes.
 fn ranges(config: &Config) {
-    let host = &config.upstream.host;
-    if host.contains(':') {
-        assert!(host.parse::<Ipv6Addr>().is_ok(), "upstream host {host:?}");
-    } else {
-        let characters = host
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
-        assert!(
-            characters && (1..=253).contains(&host.len()),
-            "upstream host {host:?}"
-        );
+    assert_ne!(config.upstream.is_some(), config.forward_auth.is_some());
+    if let Some(upstream) = &config.upstream {
+        let host = &upstream.host;
+        if host.contains(':') {
+            assert!(host.parse::<Ipv6Addr>().is_ok(), "upstream host {host:?}");
+        } else {
+            let characters = host
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
+            assert!(
+                characters && (1..=253).contains(&host.len()),
+                "upstream host {host:?}"
+            );
+        }
+        assert_ne!(upstream.port, 0);
     }
-    assert_ne!(config.upstream.port, 0);
+    if let Some(forward_auth) = config.forward_auth {
+        let check = Some(forward_auth.listen);
+        let taken = [
+            Some(config.listen),
+            config.admin_listen,
+            config.metrics_listen,
+        ];
+        let zero = forward_auth.listen.port() == 0;
+        assert!(zero || !taken.contains(&check), "{forward_auth:?}");
+        assert!(!config.trusted_proxies.is_empty(), "nobody may ask");
+        let engines = config
+            .routes
+            .iter()
+            .filter_map(|route| match &route.action {
+                RouteAction::Challenge { adaptive } => adaptive.as_ref(),
+                _ => None,
+            });
+        for engine in engines.chain([&config.adaptive]) {
+            let reachable = engine.levels.iter().all(|level| level.rps.is_some());
+            assert!(reachable, "a level that waits for 404s: {engine:?}");
+        }
+    }
     if let Some(admin) = config.admin_listen {
         assert!(admin.ip().is_loopback(), "admin_listen {admin}");
         assert!(admin != config.listen || admin.port() == 0);

@@ -26,7 +26,7 @@ use powgate::server::Server;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Mutex, Notify, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::scrape::Scrape;
@@ -312,14 +312,19 @@ impl Echo {
     }
 }
 
-/// An in-process powgate in front of a dummy upstream.
+/// An in-process powgate in front of a dummy upstream, or beside a front proxy (see
+/// [`beside`]).
 pub struct Gate {
     pub addr: SocketAddr,
+    /// Only with `forward_auth`.
+    pub check: Option<SocketAddr>,
     pub admin: SocketAddr,
     /// Only with `metrics_listen`, see [`METRICS`].
     pub metrics: Option<SocketAddr>,
     pub upstream: Upstream,
     pub secret: Secret,
+    /// The connection of [`Gate::ask`].
+    asking: Mutex<Option<Connection>>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<anyhow::Result<()>>>,
 }
@@ -330,6 +335,14 @@ pub struct Gate {
 pub fn yaml(upstream: SocketAddr, extra: &str) -> String {
     format!(
         "listen: \"127.0.0.1:0\"\nupstream: \"http://{upstream}\"\n\
+         admin_listen: \"127.0.0.1:0\"\ntrusted_proxies: [\"127.0.0.1/32\"]\n{extra}"
+    )
+}
+
+/// The same for a powgate beside the front proxy `proxy`.
+pub fn beside(proxy: &str, extra: &str) -> String {
+    format!(
+        "listen: \"127.0.0.1:0\"\nforward_auth: {{ listen: \"127.0.0.1:0\", proxy: {proxy} }}\n\
          admin_listen: \"127.0.0.1:0\"\ntrusted_proxies: [\"127.0.0.1/32\"]\n{extra}"
     )
 }
@@ -369,12 +382,23 @@ impl Gate {
         Gate::start_config(upstream, &config).await
     }
 
+    /// powgate beside `proxy`, with `beside(proxy, extra)`, and a dummy application that
+    /// only a stand-in for that proxy knows.
+    pub async fn start_beside(proxy: &str, extra: &str) -> Gate {
+        Gate::start_config(Upstream::start().await, &beside(proxy, extra)).await
+    }
+
     /// powgate with a complete YAML configuration.
     pub async fn start_config(upstream: Upstream, config: &str) -> Gate {
+        Gate::start_with(upstream, config, Secret::generate().unwrap()).await
+    }
+
+    /// The same with this secret: instances with the same one accept each other's tokens.
+    pub async fn start_with(upstream: Upstream, config: &str, secret: Secret) -> Gate {
         let config = Config::from_yaml_str(config).unwrap();
-        let secret = Secret::generate().unwrap();
         let server = Server::bind(config, secret.clone()).await.unwrap();
         let addr = server.local_addr();
+        let check = server.check_addr();
         let admin = server.admin_addr().unwrap();
         let metrics = server.metrics_addr();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -383,10 +407,12 @@ impl Gate {
         }));
         Gate {
             addr,
+            check,
             admin,
             metrics,
             upstream,
             secret,
+            asking: Mutex::new(None),
             stop: Some(stop),
             task: Some(task),
         }
@@ -406,6 +432,16 @@ impl Gate {
 
     pub async fn admin(&self, request: Request<Full<Bytes>>) -> Reply {
         send(self.admin, request).await
+    }
+
+    /// Sends a check, see [`check`], on a connection that is kept for the next one, as every
+    /// front proxy does it.
+    pub async fn ask(&self, check: Request<Full<Bytes>>) -> Reply {
+        let mut kept = self.asking.lock().await;
+        if kept.is_none() {
+            *kept = Some(Connection::open(self.check.unwrap()).await);
+        }
+        kept.as_mut().unwrap().send(check).await
     }
 
     /// The `/status` document of the admin API.
@@ -598,6 +634,27 @@ pub fn api(target: &str, headers: &[(&str, &str)]) -> Request<Full<Bytes>> {
     let mut all = vec![("accept", "application/json")];
     all.extend_from_slice(headers);
     request("GET", target, &all, "")
+}
+
+/// The names of the headers in which `proxy` describes a request: URI and method.
+pub fn description(proxy: &str) -> [&'static str; 2] {
+    match proxy {
+        "nginx" => ["x-original-uri", "x-original-method"],
+        _ => ["x-forwarded-uri", "x-forwarded-method"],
+    }
+}
+
+/// The question of `proxy` about a request with these headers.
+pub fn check(
+    proxy: &str,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+) -> Request<Full<Bytes>> {
+    let [uri_name, method_name] = description(proxy);
+    let mut all = vec![(uri_name, target), (method_name, method)];
+    all.extend_from_slice(headers);
+    request("GET", "/check", &all, "")
 }
 
 /// `POST /.powgate/verify` with `Content-Type: application/json`.

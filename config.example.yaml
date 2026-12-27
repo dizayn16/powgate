@@ -4,8 +4,16 @@
 # Proxy listener; the TLS front proxy (Caddy/Nginx) connects here.
 listen: "127.0.0.1:8080"
 
-# The application (required). Plain http:// only.
+# The application. Plain http:// only. Required, unless forward_auth is set.
 upstream: "http://127.0.0.1:3000"
+
+# Instead of upstream: powgate stands beside a front proxy that asks about every request on
+# this address, and passes the request on itself. listen then only has /.powgate/... and,
+# for Nginx, the pages of refused requests. docs/FORWARD-AUTH.md has the setup of the proxy.
+# Default: not set.
+# forward_auth:
+#   listen: "127.0.0.1:8081"
+#   proxy: traefik   # traefik, caddy or nginx
 
 # Admin API: GET/HEAD /healthz, /status and /metrics, PUT /mode. No authentication,
 # so it must be a loopback address; every local process can use it.

@@ -80,6 +80,13 @@ impl Assets {
     }
 }
 
+impl Asset {
+    /// Where it is served.
+    pub(crate) fn path(&self) -> &'static str {
+        self.path
+    }
+}
+
 /// `"` + 16 lowercase hex digits (the first 8 bytes of SHA-256) + `"`.
 fn entity_tag(content: &[u8]) -> String {
     let digest = Sha256::digest(content);

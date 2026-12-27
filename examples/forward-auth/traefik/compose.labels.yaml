@@ -1,0 +1,24 @@
+# Only for the test, together with compose.yaml: Traefik learns everything from the labels of
+# the containers. Those of powgate are the ones in docs/FORWARD-AUTH.md, which
+# ../site/prepare.mjs puts into a third file.
+#
+#   node ../site/prepare.mjs traefik
+#   export COMPOSE_FILE=compose.yaml:compose.labels.yaml:../site/generated/labels.yaml
+#   docker compose up --detach
+#   SITE=https://example.com:8080 SERVER=127.0.0.1 node ../test.mjs
+
+services:
+  traefik:
+    user: "0:0"  # only root may read Docker's socket
+    volumes:
+      - ./traefik.labels.yaml:/etc/traefik/traefik.yaml:ro,z
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    healthcheck:
+      disable: true  # it asks over HTTP
+
+  app:
+    labels:
+      - "traefik.http.routers.app.rule=Host(`example.com`)"
+      - "traefik.http.routers.app.tls=true"
+      - "traefik.http.routers.app.middlewares=powgate"
+      - "traefik.http.services.app.loadbalancer.server.port=3000"

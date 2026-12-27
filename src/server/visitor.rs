@@ -71,7 +71,13 @@ impl Visitor {
     /// Never true for a public peer: any client can send the header, and the hint names
     /// the peer in the log ([`missed_proxy_hint`]).
     pub(crate) fn may_be_missed_proxy(&self, headers: &HeaderMap) -> bool {
-        !self.peer_trusted && !is_public(self.peer) && headers.contains_key(&X_FORWARDED_FOR)
+        self.may_be_missed_asker() && headers.contains_key(&X_FORWARDED_FOR)
+    }
+
+    /// The same for a peer that asks for a check, which nobody but a front proxy has a
+    /// reason to do, whatever it sends ([`missed_asker_hint`]).
+    pub(crate) fn may_be_missed_asker(&self) -> bool {
+        !self.peer_trusted && !is_public(self.peer)
     }
 
     /// The client context (§3.3); fails for an effective host over 1024 bytes.
@@ -118,6 +124,15 @@ pub(crate) fn missed_proxy_hint(peer: IpAddr) -> String {
         "{peer} sends X-Forwarded-For but is not in trusted_proxies, so the header is \
          ignored. If this is your front proxy, add its address to trusted_proxies: until \
          then all visitors count as one client, share its limits and are challenged together"
+    )
+}
+
+/// The log text about a peer for which [`Visitor::may_be_missed_asker`] holds.
+pub(crate) fn missed_asker_hint(peer: IpAddr) -> String {
+    format!(
+        "{peer} asks for a check (forward_auth.listen) but is not in trusted_proxies, so it \
+         gets 403. If this is your front proxy, add its address to trusted_proxies: until then \
+         no request gets to an application behind it"
     )
 }
 
@@ -221,6 +236,11 @@ mod tests {
         for public in ["198.51.100.7", "2001:db8::7", "::ffff:198.51.100.7"] {
             assert!(!visitor(public, false).may_be_missed_proxy(&forwarded));
         }
+
+        // Whoever asks for a check needs no header to look like one.
+        assert!(visitor("172.18.0.1", false).may_be_missed_asker());
+        assert!(!visitor("172.18.0.1", true).may_be_missed_asker());
+        assert!(!visitor("198.51.100.7", false).may_be_missed_asker());
 
         let hint = missed_proxy_hint("172.18.0.1".parse().unwrap());
         assert!(

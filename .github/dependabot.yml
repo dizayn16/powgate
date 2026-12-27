@@ -33,10 +33,14 @@ updates:
       pinned-actions-minor-and-patch:
         update-types: [minor, patch]
 
-  # Images of the demo in examples/compose. It only ever runs on people's own computers,
-  # so a look once per month is enough.
+  # Images of the demo in examples/compose and of the setups in examples/forward-auth. They
+  # only ever run on people's own computers, so a look once per month is enough.
   - package-ecosystem: docker-compose
-    directory: /examples/compose
+    directories:
+      - /examples/compose
+      - /examples/forward-auth/traefik
+      - /examples/forward-auth/caddy
+      - /examples/forward-auth/nginx
     schedule:
       interval: monthly
     groups:

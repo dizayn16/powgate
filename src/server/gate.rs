@@ -1,9 +1,11 @@
-//! Requests on non-reserved paths (PROTOCOL.md §7.4 to §7.7): classify, decide,
-//! then forward, rate-limit, challenge or refuse, and count what became of them.
+//! Requests on non-reserved paths (PROTOCOL.md §7.4 to §7.7). [`decide`] classifies a
+//! request, asks the limiter it is subject to, and says what is to become of it; the caller
+//! acts on that. In front of the application the caller is [`handle`], which forwards the
+//! request or answers it with [`refuse`], and counts what became of it.
 
 use http::header::{ACCEPT, ACCEPT_LANGUAGE, COOKIE};
 use http::request::Parts;
-use http::{HeaderMap, Method, Response};
+use http::{HeaderMap, Method, Response, Uri};
 use hyper::body::Incoming;
 
 use super::ConnInfo;
@@ -11,16 +13,71 @@ use super::body::ResBody;
 use super::forward::{self, Forwarding};
 use super::headers::{SEC_FETCH_MODE, first, lines};
 use super::metrics::{Answer, Metrics, Outcome, RequestTally, WouldRefuse};
-use super::respond::{self, CHALLENGE_RETRY_AFTER_SECS, IN_FLIGHT_RETRY_AFTER_SECS, Reason};
+use super::respond::{self, CHALLENGE_RETRY_AFTER_SECS, IN_FLIGHT_RETRY_AFTER_SECS};
 use super::state::{State, unix_now};
 use super::visitor::{Visitor, missed_proxy_hint};
 use crate::adaptive::{Demand, Event};
+use crate::answer_header::Reason;
 use crate::clientip::ClientContext;
 use crate::config::ActionKind;
-use crate::policy::{self, Decision, Facts};
+use crate::policy::{self, Decision, Facts, RouteMatch};
 use crate::pow::{Challenge, Lang};
 use crate::ratelimit::Admission;
 use crate::token::{self, TokenStatus};
+
+/// The request that is to be decided about.
+pub(crate) struct Subject<'a> {
+    pub(crate) method: &'a Method,
+    /// Its target: the path is what is judged, and the host counts if there is no `Host`.
+    pub(crate) uri: &'a Uri,
+    pub(crate) headers: &'a HeaderMap,
+}
+
+/// What is to become of a request.
+pub(crate) enum Verdict {
+    /// It may go to the application.
+    Pass(Passage),
+    /// powgate answers it itself, see [`refuse`].
+    Refuse(Refusal),
+}
+
+/// What the way to the application needs to know of the decision.
+pub(crate) struct Passage {
+    pub(crate) route: RouteMatch,
+    /// Whether the adaptive engines hear of the request: not of an allowlisted client's.
+    pub(crate) recorded: bool,
+}
+
+/// Why powgate answers a request itself, with everything that the answer depends on besides
+/// the headers of the request.
+pub(crate) enum Refusal {
+    /// `400`: no client context can be formed, or the target has no path.
+    BadRequest,
+    /// `414`: the path is longer than [`policy::MAX_PATH_LEN`].
+    UriTooLong,
+    /// `503` with a challenge of `bits` for `context` (row 6 of §7.4).
+    Challenge { bits: u8, context: ClientContext },
+    /// `429`: row 7 of §7.4, or a rate limiter has refused the request.
+    TooManyRequests { reason: Reason, retry_after: u64 },
+    /// `500`, which should never happen.
+    InternalError,
+}
+
+impl Refusal {
+    /// What a request that is refused like this counts as.
+    pub(crate) fn outcome(&self) -> Outcome {
+        match self {
+            Refusal::BadRequest => Outcome::BadRequest,
+            Refusal::UriTooLong => Outcome::UriTooLong,
+            Refusal::Challenge { .. } => Outcome::Challenged,
+            Refusal::TooManyRequests { reason, .. } => match reason {
+                Reason::ChallengeRequired => Outcome::ChallengeRequired,
+                Reason::RateLimited => Outcome::RateLimited,
+            },
+            Refusal::InternalError => Outcome::InternalError,
+        }
+    }
+}
 
 /// Answers a request; `tally` counts it, also when this future is dropped halfway because
 /// the client went away.
@@ -46,18 +103,62 @@ async fn answer(
     // asterisk form and CONNECT's authority form have no path to judge.
     let target = match forward::origin_target(&parts.uri) {
         Some(target) if parts.method != Method::CONNECT => target,
-        _ => return Answer::new(Outcome::BadRequest, respond::bad_request()),
+        _ => return refuse(state, &parts.headers, Refusal::BadRequest),
     };
-    // Bounds the work of route matching, which normalizes the path in several ways.
-    if parts.uri.path().len() > policy::MAX_PATH_LEN {
-        return Answer::new(Outcome::UriTooLong, respond::uri_too_long());
-    }
-
     let visitor = Visitor::identify(state, conn.peer, &parts.headers);
-    if visitor.may_be_missed_proxy(&parts.headers) && state.proxy_hint.ready() {
+    let subject = Subject {
+        method: &parts.method,
+        uri: &parts.uri,
+        headers: &parts.headers,
+    };
+    let passage = match decide(state, &visitor, &subject, tally) {
+        Verdict::Pass(passage) => passage,
+        Verdict::Refuse(refusal) => return refuse(state, &parts.headers, refusal),
+    };
+    // A place among the IP block's requests in flight, held until the response is
+    // complete (by the response body).
+    let Some(slot) = state.capacity.in_flight(visitor.concurrency_key) else {
+        tracing::debug!("refused: the IP block has too many requests in flight");
+        return too_many_requests(
+            state,
+            &parts.headers,
+            Outcome::InFlightLimited,
+            Reason::RateLimited,
+            IN_FLIGHT_RETRY_AFTER_SECS,
+        );
+    };
+    let Some(upstream) = &state.upstream else {
+        // Only beside a front proxy, where `listen` has no handler that gets here.
+        return refuse(state, &parts.headers, Refusal::InternalError);
+    };
+    let forwarding = Forwarding::new(visitor, passage.route, passage.recorded, &parts);
+    let forwarded = forward::forward(state, upstream, conn, parts, body, target, forwarding);
+    let mut answer = forwarded.await;
+    answer.hold(slot);
+    answer
+}
+
+/// Decides about a request of `visitor` (the rows of §7.4), and tells `tally` its route.
+///
+/// This is all that happens to a request up to its answer or its way to the application: it
+/// is recorded for the adaptive engines, a limiter that has a say spends its quota, and a
+/// refusal of the gate is recorded as well. So it must be called exactly once per request.
+pub(crate) fn decide(
+    state: &State,
+    visitor: &Visitor,
+    request: &Subject<'_>,
+    tally: &mut RequestTally,
+) -> Verdict {
+    let headers = request.headers;
+    let path = request.uri.path();
+    // Bounds the work of route matching, which normalizes the path in several ways.
+    if path.len() > policy::MAX_PATH_LEN {
+        return Verdict::Refuse(Refusal::UriTooLong);
+    }
+    if visitor.may_be_missed_proxy(headers) && state.proxy_hint.ready() {
         tracing::warn!("{}", missed_proxy_hint(visitor.peer));
     }
-    let route = policy::match_route(parts.uri.path().as_bytes(), &state.config.routes);
+    let route = policy::match_route(path.as_bytes(), &state.config.routes);
     tally.matched(route.action());
     // The allowlist only matters on a challenge route (row 3 of §7.4).
     let allowlisted =
@@ -74,33 +175,31 @@ async fn answer(
     };
 
     // The context and the token only matter while the gate is closed for this request
-    // (rows 5 to 7); elsewhere `decide` ignores them, so they are not computed.
+    // (rows 5 to 7); elsewhere `policy::decide` ignores them, so they are not computed.
     let mut context: Option<ClientContext> = None;
     let mut token = TokenStatus::Missing;
     let mut navigation = false;
     if demand.requirement.is_active() {
-        match visitor.context(&parts.headers, &parts.uri) {
+        match visitor.context(headers, request.uri) {
             Ok(ctx) => {
                 token = token::evaluate(
                     &state.key,
-                    &lines(&parts.headers, &COOKIE),
+                    &lines(headers, &COOKIE),
                     &state.config.cookie.name,
                     &ctx,
                     unix_now(),
                 );
                 context = Some(ctx);
             }
-            Err(_) if demand.enforced => {
-                return Answer::new(Outcome::BadRequest, respond::bad_request());
-            }
+            Err(_) if demand.enforced => return Verdict::Refuse(Refusal::BadRequest),
             // Mode `observe` does not refuse this either. No token is valid without a
             // context, so it is one of the requests that mode `auto` would refuse.
             Err(_) => {}
         }
         navigation = policy::is_navigation(
-            parts.method.as_str().as_bytes(),
-            first(&parts.headers, &SEC_FETCH_MODE),
-            &lines(&parts.headers, &ACCEPT),
+            request.method.as_str().as_bytes(),
+            first(headers, &SEC_FETCH_MODE),
+            &lines(headers, &ACCEPT),
         );
     }
 
@@ -115,6 +214,11 @@ async fn answer(
     if !demand.enforced {
         decision = observe(&state.metrics, decision);
     }
+    let gated = || {
+        state
+            .adaptive
+            .record(route, Event::Challenged, visitor.concurrency_key);
+    };
     let admission = match decision {
         Decision::Pass => Admission::Admitted,
         Decision::RateLimitIp { route } => state.limits.check_route(route, visitor.block.key()),
@@ -122,55 +226,46 @@ async fn answer(
             state.limits.check_verified(token_id, visitor.block.key())
         }
         Decision::Challenge { bits } => {
-            state
-                .adaptive
-                .record(route, Event::Challenged, visitor.concurrency_key);
-            // `decide` only challenges on a gated route for a client that is not
+            gated();
+            // `policy::decide` only challenges on a gated route for a client that is not
             // allowlisted, which is exactly when the context was formed above.
-            let Some(ctx) = context else {
-                return Answer::new(Outcome::InternalError, respond::internal_error());
-            };
-            return challenge(state, &parts.headers, &ctx, bits);
+            return Verdict::Refuse(match context {
+                Some(context) => Refusal::Challenge { bits, context },
+                None => Refusal::InternalError,
+            });
         }
         Decision::TooManyRequests => {
-            state
-                .adaptive
-                .record(route, Event::Challenged, visitor.concurrency_key);
-            return too_many_requests(
-                state,
-                &parts.headers,
-                Outcome::ChallengeRequired,
-                Reason::ChallengeRequired,
-                CHALLENGE_RETRY_AFTER_SECS,
-            );
+            gated();
+            return Verdict::Refuse(Refusal::TooManyRequests {
+                reason: Reason::ChallengeRequired,
+                retry_after: CHALLENGE_RETRY_AFTER_SECS,
+            });
         }
     };
     match admission {
-        Admission::Admitted => {
-            // A place among the IP block's requests in flight, held until the
-            // response is complete (by the response body).
-            let Some(slot) = state.capacity.in_flight(visitor.concurrency_key) else {
-                tracing::debug!("refused: the IP block has too many requests in flight");
-                return too_many_requests(
-                    state,
-                    &parts.headers,
-                    Outcome::InFlightLimited,
-                    Reason::RateLimited,
-                    IN_FLIGHT_RETRY_AFTER_SECS,
-                );
-            };
-            let forwarding = Forwarding::new(visitor, route, !allowlisted, &parts);
-            let mut answer = forward::forward(state, conn, parts, body, target, forwarding).await;
-            answer.hold(slot);
-            answer
-        }
-        Admission::Limited { retry_after_secs } => too_many_requests(
-            state,
-            &parts.headers,
-            Outcome::RateLimited,
-            Reason::RateLimited,
-            retry_after_secs,
-        ),
+        Admission::Admitted => Verdict::Pass(Passage {
+            route,
+            recorded: !allowlisted,
+        }),
+        Admission::Limited { retry_after_secs } => Verdict::Refuse(Refusal::TooManyRequests {
+            reason: Reason::RateLimited,
+            retry_after: retry_after_secs,
+        }),
+    }
+}
+
+/// The answer to a request with these headers that is refused.
+pub(crate) fn refuse(state: &State, headers: &HeaderMap, refusal: Refusal) -> Answer<Outcome> {
+    let outcome = refusal.outcome();
+    match refusal {
+        Refusal::BadRequest => Answer::new(outcome, respond::bad_request()),
+        Refusal::UriTooLong => Answer::new(outcome, respond::uri_too_long()),
+        Refusal::Challenge { bits, context } => challenge(state, headers, &context, bits),
+        Refusal::TooManyRequests {
+            reason,
+            retry_after,
+        } => too_many_requests(state, headers, outcome, reason, retry_after),
+        Refusal::InternalError => Answer::new(outcome, respond::internal_error()),
     }
 }
 

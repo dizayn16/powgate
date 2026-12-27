@@ -1,7 +1,7 @@
-//! Concurrency caps: inbound connections (`limits.max_connections`), requests in flight
-//! per IP block (`limits.per_block_in_flight`: those that are forwarded, and submissions
-//! to the verify endpoint) and upgraded connections (`limits.max_tunnels`,
-//! `limits.per_block_tunnels`).
+//! Concurrency caps: inbound connections (`limits.max_connections`, for `listen` and for
+//! `forward_auth.listen` each), requests in flight per IP block
+//! (`limits.per_block_in_flight`: those that are forwarded, and submissions to the verify
+//! endpoint) and upgraded connections (`limits.max_tunnels`, `limits.per_block_tunnels`).
 //!
 //! Every cap hands out a guard that releases its place when dropped, so a place is
 //! held exactly as long as whatever owns the guard (a connection task, a response
@@ -110,21 +110,62 @@ impl Drop for ConnectionPlace {
     }
 }
 
+/// The `limits.max_connections` places of one listener.
+#[derive(Debug)]
+pub(crate) struct Connections {
+    /// The accept loop takes a place before it accepts, so a permit can be held by no
+    /// connection yet.
+    pub(crate) places: Arc<Semaphore>,
+    max: usize,
+    /// Accepted connections holding a place.
+    open: Arc<AtomicUsize>,
+    /// Limits the "connection limit reached" warning.
+    pub(crate) full_warning: Throttle,
+}
+
+impl Connections {
+    fn new(max: usize) -> Connections {
+        Connections {
+            places: Arc::new(Semaphore::new(max)),
+            max,
+            open: Arc::new(AtomicUsize::new(0)),
+            full_warning: Throttle::new(Duration::from_secs(60)),
+        }
+    }
+
+    /// Turns the permit taken before an accept into the accepted connection's
+    /// place.
+    pub(crate) fn occupy(&self, permit: OwnedSemaphorePermit) -> ConnectionPlace {
+        self.open.fetch_add(1, Ordering::Relaxed);
+        ConnectionPlace {
+            _permit: permit,
+            open: Arc::clone(&self.open),
+        }
+    }
+
+    /// Accepted connections (upgraded ones included).
+    pub(crate) fn open(&self) -> usize {
+        self.open.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn max(&self) -> usize {
+        self.max
+    }
+}
+
 /// Every concurrency cap of the server.
 #[derive(Debug)]
 pub(crate) struct Capacity {
-    /// `limits.max_connections` places of the proxy listener. The accept loop takes
-    /// one before it accepts, so a permit can be held by no connection yet.
-    pub(crate) connections: Arc<Semaphore>,
-    max_connections: usize,
-    /// Accepted connections holding a place.
-    open_connections: Arc<AtomicUsize>,
+    /// The connections of the proxy listener (`listen`).
+    pub(crate) connections: Connections,
+    /// Those of the check listener (`forward_auth.listen`). They have places of their own:
+    /// visitors reach `listen` through the front proxy, and if they took the places away from
+    /// the checks, no request would get to any application behind that proxy.
+    pub(crate) checks: Connections,
     tunnels: Arc<Semaphore>,
     max_tunnels: usize,
     block_tunnels: Arc<BlockCounter>,
     block_in_flight: Arc<BlockCounter>,
-    /// Limits the "connection limit reached" warning.
-    pub(crate) full_warning: Throttle,
 }
 
 impl Capacity {
@@ -132,14 +173,12 @@ impl Capacity {
         let max_connections = limits.max_connections.get();
         let max_tunnels = limits.max_tunnels.get();
         Capacity {
-            connections: Arc::new(Semaphore::new(max_connections)),
-            max_connections,
-            open_connections: Arc::new(AtomicUsize::new(0)),
+            connections: Connections::new(max_connections),
+            checks: Connections::new(max_connections),
             tunnels: Arc::new(Semaphore::new(max_tunnels)),
             max_tunnels,
             block_tunnels: BlockCounter::new(limits.per_block_tunnels.get()),
             block_in_flight: BlockCounter::new(limits.per_block_in_flight.get()),
-            full_warning: Throttle::new(Duration::from_secs(60)),
         }
     }
 
@@ -158,25 +197,6 @@ impl Capacity {
             _global: global,
             _block: block,
         })
-    }
-
-    /// Turns the permit taken before an accept into the accepted connection's
-    /// place.
-    pub(crate) fn occupy(&self, permit: OwnedSemaphorePermit) -> ConnectionPlace {
-        self.open_connections.fetch_add(1, Ordering::Relaxed);
-        ConnectionPlace {
-            _permit: permit,
-            open: Arc::clone(&self.open_connections),
-        }
-    }
-
-    /// Accepted connections of the proxy listener (upgraded ones included).
-    pub(crate) fn open_connections(&self) -> usize {
-        self.open_connections.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn max_connections(&self) -> usize {
-        self.max_connections
     }
 
     pub(crate) fn open_tunnels(&self) -> usize {

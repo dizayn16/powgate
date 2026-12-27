@@ -1,14 +1,17 @@
 name: Examples
 
 # Runs the demo in examples/compose the way its README describes it, and checks what the
-# README promises. Only changes that can break the demo start this workflow, so it must
-# not be a required check: pull requests without such a change would wait for it forever.
+# README promises; and the setups for the real front proxies, those in examples/forward-auth
+# and those in docs/FORWARD-AUTH.md, which are taken from there.
+# Only changes that can break one of them start this workflow, so it must not be a required
+# check: pull requests without such a change would wait for it forever.
 
 on:
   push:
     branches: [main]
     paths:
       - "examples/**"
+      - "docs/FORWARD-AUTH.md"
       - "src/**"
       - "assets/**"
       - "Dockerfile"
@@ -19,6 +22,7 @@ on:
   pull_request:
     paths:
       - "examples/**"
+      - "docs/FORWARD-AUTH.md"
       - "src/**"
       - "assets/**"
       - "Dockerfile"
@@ -267,3 +271,246 @@ jobs:
         run: >
           docker compose --profile attack --profile watch --profile metrics
           down --volumes --remove-orphans
+
+  # powgate beside a front proxy (docs/FORWARD-AUTH.md). The tests in tests/server only have
+  # stand-ins for the proxies; whether these do what the guide says, only this job can show.
+  forward-auth:
+    name: Forward auth (${{ matrix.proxy }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        proxy: [traefik, caddy, nginx]
+    defaults:
+      run:
+        shell: bash
+        working-directory: examples/forward-auth/${{ matrix.proxy }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+
+      - name: The Compose file is valid
+        run: |
+          docker compose version
+          docker compose --profile mode config --quiet
+
+      - name: Build
+        run: |
+          docker compose --profile mode pull --ignore-buildable --quiet
+          docker compose build
+
+      # Returns when the health check of the proxy has reached the website.
+      - name: Start
+        run: |
+          docker compose up --wait --wait-timeout 120
+          if docker compose logs caddy 2> /dev/null | grep 'not formatted'; then
+            echo "::error file=examples/forward-auth/caddy/Caddyfile::run \"caddy fmt\" on it"
+            exit 1
+          fi
+
+      - name: Visitors
+        run: node ../test.mjs
+
+      # The trap that the guide warns of: here Traefik takes the test for a CDN, and believes
+      # what it says in X-Forwarded-* headers.
+      - name: Visitors of a Traefik behind a CDN
+        if: matrix.proxy == 'traefik'
+        env:
+          COMPOSE_FILE: compose.yaml:compose.cdn.yaml
+          ENTRY_POINT_BELIEVES_VISITORS: "yes"
+        run: |
+          docker compose --profile mode config --quiet
+          docker compose up --wait --wait-timeout 60
+          node ../test.mjs
+
+      # A warning of powgate about the front proxy would mean that the setup is wrong. Two others
+      # belong here: there is no secret, and the test changes the mode.
+      - name: powgate has nothing to say about the setup
+        run: |
+          log="$RUNNER_TEMP/powgate.log"
+          docker compose logs --no-color --no-log-prefix powgate > "$log"
+          grep --quiet ' WARN .*no secret configured' "$log"
+          if grep ' WARN ' "$log" \
+            | grep --invert-match --extended-regexp 'no secret configured|protection mode changed'; then
+            echo "::error::powgate warns about the setup"
+            exit 1
+          fi
+
+      # Whoever could ask powgate could pose as any visitor. So its listeners are not published,
+      # and even a container next to it gets 403, whatever it says.
+      - name: Nobody but the front proxy can ask powgate
+        run: |
+          powgate="$(docker compose ps --quiet powgate)"
+          published="$(docker port "$powgate")"
+          if [ -n "$published" ]; then
+            echo "::error::powgate can be reached from outside: $published"
+            exit 1
+          fi
+          network="$(docker inspect --format '{{range $name, $network := .NetworkSettings.Networks}}{{$name}}{{end}}' "$powgate")"
+          image="$(docker compose --profile mode config --format json | jq --raw-output .services.mode.image)"
+          status="$(docker run --rm --network "$network" "$image" \
+            --silent --show-error --max-time 10 --output /dev/null --write-out '%{http_code}' \
+            --header 'X-Forwarded-Uri: /healthz' --header 'X-Forwarded-Method: GET' \
+            --header 'X-Original-URI: /healthz' --header 'X-Original-Method: GET' \
+            --header 'X-Forwarded-For: 10.214.2.10' http://powgate:8081/)"
+          echo "A stranger in the network $network gets $status"
+          test "$status" = 403
+          # powgate says who it was, in case that is a front proxy that has been forgotten.
+          docker compose logs --no-color --no-log-prefix powgate > "$RUNNER_TEMP/powgate.log"
+          grep 'asks for a check (forward_auth.listen) but is not in trusted_proxies' "$RUNNER_TEMP/powgate.log"
+
+      # What visitors notice when somebody updates powgate. The guide promises that nothing gets
+      # through while it is stopped, not even on a pass route, and names the status. Afterwards
+      # the proxy has to find the new container, at another address unless it has a fixed one:
+      # Docker would give it the old one again, so the website takes that in the meantime.
+      - name: powgate stops, and comes back in a new container
+        env:
+          STATUS: ${{ matrix.proxy == 'caddy' && '502' || '500' }}
+          MOVES: ${{ matrix.proxy == 'nginx' && 'no' || 'yes' }}
+          NETWORK: powgate-beside-${{ matrix.proxy }}_gate
+        run: |
+          answer="$RUNNER_TEMP/answer.txt"
+          # Prints the status of a page, and who has answered.
+          ask() {
+            : > "$answer"
+            status="$(curl --silent --show-error --max-time 10 --output "$answer" \
+              --write-out '%{http_code}' "http://localhost:8080$1")"
+            if grep --quiet --extended-regexp 'powgate demo|"demo"' "$answer"; then
+              echo "$status from the website"
+            else
+              echo "$status from the proxy"
+            fi
+          }
+          # Both paths must get the answer $1, at the latest after $2 seconds.
+          both() {
+            for path in / /healthz; do
+              SECONDS=0
+              got="$(ask "$path")"
+              while [ "$got" != "$1" ] && [ "$SECONDS" -lt "$2" ]; do
+                sleep 0.5
+                got="$(ask "$path")"
+              done
+              echo "$path: $got, after $SECONDS seconds"
+              test "$got" = "$1"
+            done
+          }
+          address() {
+            docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
+              "$(docker compose ps --quiet powgate)"
+          }
+
+          both "200 from the website" 0
+          before="$(address)"
+          docker compose stop powgate
+          both "$STATUS from the proxy" 0
+
+          docker network connect "$NETWORK" "$(docker compose ps --quiet app)"
+          docker compose up --wait --force-recreate --no-deps powgate
+          after="$(address)"
+          echo "powgate was at $before, and is at $after now"
+          # Without a new address, the answers would say nothing about a proxy that keeps the old one.
+          if [ "$before" = "$after" ]; then moves=no; else moves=yes; fi
+          test "$moves" = "$MOVES"
+          both "200 from the website" 10
+          # Its other listener, to which the proxy passes on what is under /.powgate/.
+          curl --silent --show-error --fail --max-time 10 --output "$answer" \
+            --write-out '/.powgate/challenge.js: %{http_code}\n' http://localhost:8080/.powgate/challenge.js
+
+      - name: Logs
+        if: always()
+        run: docker compose logs --no-color
+
+      # While powgate is stopped, Traefik must not forget what its labels say. If there is no
+      # container any more, it does as soon as it looks again, which it does when another
+      # container starts. Then it says 404.
+      - name: Traefik with the labels of the guide
+        if: matrix.proxy == 'traefik'
+        env:
+          COMPOSE_FILE: compose.yaml:compose.labels.yaml:../site/generated/labels.yaml
+          SITE: https://example.com:8080
+          SERVER: 127.0.0.1
+        run: |
+          node ../site/prepare.mjs traefik
+          docker compose --profile mode config --quiet
+          docker compose up --detach
+          wait_for() {
+            for _ in $(seq 60); do
+              status="$(curl --silent --insecure --max-time 5 --output /dev/null --write-out '%{http_code}' \
+                --connect-to example.com:8080:127.0.0.1:8080 "$SITE/healthz" || true)"
+              if [ "$status" = "$1" ]; then return; fi
+              sleep 0.5
+            done
+            echo "::error::$SITE/healthz answers with $status, and not with $1"
+            docker compose logs --no-color
+            return 1
+          }
+          wait_for 200
+          node ../test.mjs
+          docker compose stop powgate
+          wait_for 500
+          node ../site/test.mjs stopped
+          docker compose rm --force powgate
+          docker compose restart --no-deps app
+          sleep 5
+          wait_for 404
+
+      - name: Stop and clean up
+        if: always()
+        run: docker compose --profile mode down --volumes --remove-orphans
+
+      # From here on, it is the setup of the guide itself, as a real site has it: over TLS, and
+      # with error pages, rewrites and other things around it that could lead around powgate.
+      - name: The setup of the guide
+        id: guide
+        working-directory: examples/forward-auth/site
+        env:
+          PROXY: ${{ matrix.proxy }}
+        run: |
+          node prepare.mjs "$PROXY"
+          docker compose --profile mode config --quiet
+          docker compose up --build --detach
+          curl --silent --show-error --fail --insecure --output /dev/null \
+            --retry 30 --retry-delay 1 --retry-all-errors \
+            --connect-to example.com:8443:127.0.0.1:8443 https://example.com:8443/healthz
+
+      - name: Visitors of the setup of the guide
+        working-directory: examples/forward-auth/site
+        env:
+          SITE: https://example.com:8443
+          SERVER: 127.0.0.1
+        run: |
+          node ../test.mjs
+          node test.mjs
+          docker compose logs --no-color --no-log-prefix powgate > "$RUNNER_TEMP/powgate.log"
+          if grep ' WARN ' "$RUNNER_TEMP/powgate.log" \
+            | grep --invert-match --extended-regexp 'no secret configured|protection mode changed'; then
+            echo "::error::powgate warns about the setup of the guide"
+            exit 1
+          fi
+
+      - name: The setup of the guide, with a powgate that hangs or is stopped
+        working-directory: examples/forward-auth/site
+        env:
+          SITE: https://example.com:8443
+          SERVER: 127.0.0.1
+        run: |
+          docker compose pause powgate
+          node test.mjs frozen
+          docker compose unpause powgate
+          docker compose stop powgate
+          node test.mjs stopped
+
+      - name: Logs of the setup of the guide
+        if: always() && steps.guide.outcome != 'skipped'
+        working-directory: examples/forward-auth/site
+        run: docker compose logs --no-color
+
+      - name: Stop and clean up the setup of the guide
+        if: always() && steps.guide.outcome != 'skipped'
+        working-directory: examples/forward-auth/site
+        run: docker compose --profile mode down --volumes --remove-orphans

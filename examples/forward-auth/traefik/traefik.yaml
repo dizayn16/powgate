@@ -1,0 +1,17 @@
+# Traefik's static configuration: where it listens, and where the rest is.
+
+entryPoints:
+  web:
+    # Plain HTTP, because this example never leaves your computer.
+    address: ":8080"
+    http:
+      # Some applications read X_Original_URL as X-Original-URL, which dynamic.yaml deletes.
+      aliasHeadersStrategy: delete
+    # Behind a CDN or another proxy, add its networks here, and to trusted_proxies in
+    # powgate.yaml as well. Otherwise all visitors have its address.
+    # forwardedHeaders:
+    #   trustedIPs: ["192.0.2.0/24"]
+
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yaml

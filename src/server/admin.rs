@@ -23,7 +23,7 @@ const MAX_MODE_BODY_LEN: usize = 64;
 pub(crate) async fn handle(state: &State, parts: Parts, body: Incoming) -> Response<ResBody> {
     // DNS rebinding guard, before anything else.
     if !policy::is_loopback_host(first(&parts.headers, &HOST)) {
-        return respond::json_error(StatusCode::FORBIDDEN, "forbidden");
+        return respond::forbidden();
     }
     let read_only = parts.method == Method::GET || parts.method == Method::HEAD;
     match parts.uri.path() {
@@ -86,7 +86,7 @@ fn status(state: &State) -> Response<ResBody> {
     let limits = state.limits.stats();
     let capacity = &state.capacity;
     let (requests_in_flight, blocks_in_flight) = capacity.in_flight_stats();
-    let body = json!({
+    let mut body = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_secs": state.started.elapsed().as_secs(),
         "mode": snapshot.mode.as_str(),
@@ -105,14 +105,20 @@ fn status(state: &State) -> Response<ResBody> {
             "overflow_hits": limits.overflow_hits,
         },
         "connections": {
-            "open": capacity.open_connections(),
-            "max": capacity.max_connections(),
+            "open": capacity.connections.open(),
+            "max": capacity.connections.max(),
             "tunnels": capacity.open_tunnels(),
             "max_tunnels": capacity.max_tunnels(),
             "requests_in_flight": requests_in_flight,
             "blocks_in_flight": blocks_in_flight,
         },
     });
+    if state.config.forward_auth.is_some()
+        && let Some(Value::Object(connections)) = body.get_mut("connections")
+    {
+        connections.insert("check_open".to_owned(), json!(capacity.checks.open()));
+        connections.insert("check_max".to_owned(), json!(capacity.checks.max()));
+    }
     let mut response = Response::new(ResBody::full(body.to_string()));
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));

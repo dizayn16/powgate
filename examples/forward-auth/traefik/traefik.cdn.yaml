@@ -1,0 +1,13 @@
+# Only for the test, see compose.cdn.yaml. NEVER use this: everybody is taken for a CDN.
+
+entryPoints:
+  web:
+    address: ":8080"
+    http:
+      aliasHeadersStrategy: delete
+    forwardedHeaders:
+      trustedIPs: ["0.0.0.0/0", "::/0"]
+
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yaml

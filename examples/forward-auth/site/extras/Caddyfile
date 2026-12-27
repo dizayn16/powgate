@@ -1,0 +1,8 @@
+# Certificates that are only good for this test.
+{
+	local_certs
+	skip_install_trust
+	log {
+		level WARN
+	}
+}

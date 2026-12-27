@@ -1,7 +1,9 @@
 //! powgate: a reverse proxy that turns on a browser proof-of-work gate by itself
 //! when traffic looks like an attack, and stays fully transparent otherwise.
 //!
-//! Topology: `Internet -> Caddy/Nginx (TLS) -> powgate -> application`.
+//! Topology: `Internet -> Caddy/Nginx (TLS) -> powgate -> application`. Or, with
+//! `forward_auth`, beside the front proxy, which asks powgate about every request and passes
+//! it on to the application itself (docs/FORWARD-AUTH.md).
 //!
 //! # Module map
 //!
@@ -14,6 +16,7 @@
 //! | [`adaptive`]  | Load/anomaly driven protection level with hysteresis                   |
 //! | [`ratelimit`] | Keyed rate limiters (per token, per IP block) with bounded memory      |
 //! | [`policy`]    | Route matching, navigation detection and the pure [`policy::decide`]   |
+//! | [`answer_header`] | `X-Powgate-Answer`: a refusal in a few bytes, for Nginx            |
 //! | [`server`]    | HTTP glue: proxying, challenge/verify endpoints, admin endpoint, metrics |
 //!
 //! Every module except [`server`] is HTTP-framework-agnostic: it works on plain
@@ -30,6 +33,7 @@
 #![warn(clippy::unwrap_used)]
 
 pub mod adaptive;
+pub mod answer_header;
 pub mod clientip;
 pub mod config;
 pub mod policy;

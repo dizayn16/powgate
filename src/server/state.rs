@@ -19,7 +19,7 @@ use super::respond::Pages;
 use super::upload::UploadBody;
 use crate::adaptive::Adaptive;
 use crate::clientip::IpSet;
-use crate::config::{Config, Secret};
+use crate::config::{self, Config, Secret};
 use crate::ratelimit::RateLimits;
 use crate::token::{Kid, TokenKey};
 
@@ -37,12 +37,37 @@ const MAX_BUF_SIZE: usize = 64 * 1024;
 /// Most header lines of a request head (hyper's default, set explicitly).
 const MAX_HEADERS: usize = 100;
 
-/// Shortest time between two hints that `trusted_proxies` may miss the front proxy.
-/// Without the entry, every request is a reason for one.
+/// Shortest time between two hints of the same kind about the setup of the front proxy, such
+/// as that `trusted_proxies` may miss it. Until it is put right, every request is a reason
+/// for one.
 const PROXY_HINT_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
-/// The upstream HTTP client: HTTP/1.1 over plain TCP, pooled.
-pub(crate) type UpstreamClient = Client<HttpConnector, UploadBody>;
+/// The way to the application.
+pub(crate) struct Upstream {
+    /// The HTTP client: HTTP/1.1 over plain TCP, pooled.
+    pub(crate) client: Client<HttpConnector, UploadBody>,
+    /// `host:port`, for request URIs.
+    pub(crate) authority: Authority,
+}
+
+impl Upstream {
+    fn new(config: &config::Upstream) -> anyhow::Result<Upstream> {
+        let mut connector = HttpConnector::new();
+        connector.set_nodelay(true);
+        let client = Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(UPSTREAM_POOL_IDLE)
+            // The client's `Host` is forwarded as received (PROTOCOL.md §7.8).
+            .set_host(false)
+            .http1_max_buf_size(MAX_BUF_SIZE)
+            .build(connector);
+        Ok(Upstream {
+            client,
+            authority: Authority::try_from(config.authority())
+                .context("invalid upstream address")?,
+        })
+    }
+}
 
 /// Shared server state.
 pub(crate) struct State {
@@ -64,9 +89,12 @@ pub(crate) struct State {
     pub(crate) exposition: Exposition,
     /// Limits the hint about a front proxy that `trusted_proxies` misses.
     pub(crate) proxy_hint: Throttle,
-    pub(crate) client: UpstreamClient,
-    /// `host:port` of the upstream, for request URIs.
-    pub(crate) upstream: Authority,
+    /// Limits the hint about checks that do not describe their request.
+    pub(crate) check_hint: Throttle,
+    /// Limits the hint about a front proxy that keeps powgate's own paths for itself.
+    pub(crate) reserved_hint: Throttle,
+    /// `None` beside a front proxy, which passes the requests on itself.
+    pub(crate) upstream: Option<Upstream>,
     pub(crate) assets: Assets,
     pub(crate) pages: Pages,
     /// Settings of every inbound HTTP/1.1 connection.
@@ -79,8 +107,7 @@ pub(crate) struct State {
 
 impl State {
     pub(crate) fn new(config: Config, secret: Secret) -> anyhow::Result<State> {
-        let upstream =
-            Authority::try_from(config.upstream.authority()).context("invalid upstream address")?;
+        let upstream = config.upstream.as_ref().map(Upstream::new).transpose()?;
         let started = Instant::now();
         // Monotonic seconds start at 0 here; see `State::monotonic_secs`.
         let adaptive = Adaptive::new(
@@ -91,16 +118,6 @@ impl State {
             0,
         );
         let limits = RateLimits::new(&config.limits, &config.routes);
-
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        let client = Client::builder(TokioExecutor::new())
-            .pool_timer(TokioTimer::new())
-            .pool_idle_timeout(UPSTREAM_POOL_IDLE)
-            // The client's `Host` is forwarded as received (PROTOCOL.md §7.8).
-            .set_host(false)
-            .http1_max_buf_size(MAX_BUF_SIZE)
-            .build(connector);
 
         let mut http = http1::Builder::new();
         http.timer(TokioTimer::new())
@@ -126,7 +143,8 @@ impl State {
             metrics: Arc::new(Metrics::new()),
             exposition: Exposition::new(),
             proxy_hint: Throttle::new(PROXY_HINT_INTERVAL),
-            client,
+            check_hint: Throttle::new(PROXY_HINT_INTERVAL),
+            reserved_hint: Throttle::new(PROXY_HINT_INTERVAL),
             upstream,
             assets: Assets::new()?,
             pages: Pages::new(),

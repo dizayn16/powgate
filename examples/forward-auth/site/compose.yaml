@@ -1,0 +1,59 @@
+# Only for the test: the setups of docs/FORWARD-AUTH.md, as they are there. The smaller ones
+# next to this directory are for trying out.
+#
+#   node prepare.mjs nginx                 or caddy, or traefik
+#   docker compose up --build --detach
+#   export SITE=https://example.com:8443 SERVER=127.0.0.1
+#   node ../test.mjs && node test.mjs
+#   docker compose --profile mode down
+#
+# The proxy, powgate and the application share one network namespace, like programs on one
+# server: the snippets of the guide say 127.0.0.1.
+
+name: powgate-site
+
+# No container needs to write to its disk or to have any privilege.
+x-locked-down: &locked-down
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  proxy:
+    <<: *locked-down
+    image: ${PROXY_IMAGE:?run prepare.mjs first}
+    user: "65532:65532"
+    environment:  # for Caddy, which wants to keep its certificates
+      XDG_CONFIG_HOME: /tmp/config
+      XDG_DATA_HOME: /tmp/data
+    ports:
+      - "127.0.0.1:${SITE_PORT:-8443}:443"
+    volumes:
+      - ./generated/etc:/etc/${PROXY}:ro,z
+      - ./generated/letsencrypt:/etc/letsencrypt:ro,z
+      - ./generated/www:/var/www:ro,z
+    tmpfs: [/tmp]
+
+  powgate:
+    <<: *locked-down
+    build: ../../..
+    network_mode: "service:proxy"
+    volumes:
+      - ./generated/powgate.yaml:/etc/powgate/config.yaml:ro,z
+
+  app:
+    <<: *locked-down
+    image: ${APP_IMAGE:?run prepare.mjs first}
+    user: "65532:65532"
+    command: ["python3", "/site/app.py"]
+    network_mode: "service:proxy"
+    volumes:
+      - ../../compose/app:/demo:ro,z
+      - ./app.py:/site/app.py:ro,z
+
+  mode:
+    <<: *locked-down
+    image: ${CURL_IMAGE:?run prepare.mjs first}
+    profiles: [mode]
+    network_mode: "service:proxy"
+    entrypoint: ["curl", "-sS", "--fail", "-X", "PUT", "http://127.0.0.1:9090/mode", "--data"]

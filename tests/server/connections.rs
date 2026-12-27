@@ -1,14 +1,17 @@
 //! Connection handling: `timeouts.header_read`, `timeouts.idle`, graceful shutdown.
 
+use std::io::ErrorKind;
 use std::time::{Duration, Instant};
 
 use http::StatusCode;
 use http_body_util::BodyExt as _;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 
-use crate::support::{Gate, api, assert_nobody_listens, request, send, time_until_closed};
+use crate::support::{
+    Gate, HOST, METRICS, api, assert_nobody_listens, read_head, request, send, time_until_closed,
+};
 
 const TIMEOUTS: &str = "timeouts:\n  header_read: 1s\n  idle: 3s\n";
 
@@ -124,6 +127,71 @@ async fn shutdown_lets_requests_in_flight_finish() {
     }
 }
 
+/// As soon as shutdown begins, nobody can connect any more, although powgate still waits for a
+/// request. The check and the metrics listener have accept loops of their own, which have to
+/// hear of it.
+#[tokio::test]
+async fn shutdown_closes_every_listener_at_once() {
+    let mut gate = Gate::start_beside("nginx", METRICS).await;
+    // A connection to every listener, whose end here stays open, keeps the port taken, as in
+    // `assert_nobody_listens`. For that, powgate has to have accepted it, which an answer
+    // shows. It changes nothing else: it is idle, and powgate closes it when shutdown begins
+    // or, on the metrics listener, already after that answer.
+    let mut held = Vec::new();
+    for (listener, addr) in [
+        ("listen", gate.addr),
+        ("forward_auth.listen", gate.check.unwrap()),
+        ("admin_listen", gate.admin),
+        ("metrics_listen", gate.metrics.unwrap()),
+    ] {
+        let mut connection = TcpStream::connect(addr).await.unwrap();
+        let request = b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        connection.write_all(request).await.unwrap();
+        read_head(&mut connection).await;
+        held.push((listener, addr, connection));
+    }
+    // powgate waits up to 10 s for the body of a submission.
+    let mut submission = TcpStream::connect(gate.addr).await.unwrap();
+    let head = format!(
+        "POST /.powgate/verify HTTP/1.1\r\nHost: {HOST}\r\nContent-Type: application/json\r\n\
+         Content-Length: 2\r\n\r\n"
+    );
+    submission.write_all(head.as_bytes()).await.unwrap();
+    gate.status_when("powgate waits for the body", |status| {
+        status["connections"]["requests_in_flight"] == 1
+    })
+    .await;
+
+    let server = gate.begin_shutdown();
+    // It takes a second to try that often. Counting tries instead of seconds gives powgate, which
+    // shares this thread, its turns on a machine that is busy with something else.
+    let mut tries = 0;
+    for (listener, addr, _) in &held {
+        while TcpStream::connect(addr).await.is_ok() {
+            tries += 1;
+            assert!(tries < 100, "{listener} is still open");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The port was taken all the time, so no parallel test has answered or will.
+        let error = TcpSocket::new_v4().unwrap().bind(*addr).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AddrInUse, "{listener}");
+    }
+    assert!(
+        !server.is_finished(),
+        "powgate did not wait for the submission"
+    );
+
+    // Which still gets its answer.
+    submission.write_all(b"{}").await.unwrap();
+    let head = read_head(&mut submission).await;
+    assert!(head.starts_with("HTTP/1.1 400 "), "{head}");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 #[tokio::test]
 async fn shutdown_closes_upgraded_connections() {
     let mut gate = Gate::start("").await;
@@ -135,7 +203,7 @@ async fn shutdown_closes_upgraded_connections() {
         )
         .await
         .unwrap();
-    let head = crate::support::read_head(&mut stream).await;
+    let head = read_head(&mut stream).await;
     assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
 
     let server = gate.begin_shutdown();

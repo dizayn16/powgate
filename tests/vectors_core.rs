@@ -1,5 +1,5 @@
 //! Checks every section of `docs/vectors/vectors.json` that belongs to the `config`,
-//! `clientip`, `token` and `pow` modules against the real implementations.
+//! `clientip`, `token`, `pow` and `answer_header` modules against the real implementations.
 //!
 //! `tests/protocol_vectors.rs` cross-checks the same file against a second, minimal
 //! implementation of the byte layouts; this file drives the public API of the
@@ -10,6 +10,7 @@ use std::net::IpAddr;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use powgate::answer_header::{self, AnswerHeader, Reason};
 use powgate::clientip::{self, ClientContext, IpBlock, IpSet, Scheme};
 use powgate::config::{self, Secret};
 use powgate::pow::{self, Challenge, Lang, Solved, VerifyError, VerifyParams, VerifyRequest};
@@ -42,6 +43,7 @@ const CORE_SECTIONS: &[&str] = &[
     "effective_host_cases",
     "effective_scheme_cases",
     "lang_cases",
+    "answer_header_cases",
 ];
 
 /// Sections that `policy` (path normal form, route matching, navigation, admin
@@ -204,6 +206,10 @@ fn parameters_match_the_constants() {
         u64_of(p, "max_cookies_checked"),
         token::MAX_COOKIES_CHECKED as u64
     );
+    assert_eq!(
+        u64_of(p, "max_retry_after_secs"),
+        answer_header::MAX_RETRY_AFTER_SECS
+    );
 
     // The vectors assume the documented defaults.
     let c = config_of(&v);
@@ -220,6 +226,8 @@ fn parameters_match_the_constants() {
     assert_eq!(Kid::default().as_str(), token::DEFAULT_KID);
     assert_eq!(u8_of(c, "ipv4_prefix"), defaults.cookie.ipv4_prefix);
     assert_eq!(u8_of(c, "ipv6_prefix"), defaults.cookie.ipv6_prefix);
+    let level_bits: Vec<u8> = defaults.adaptive.levels.iter().map(|l| l.bits).collect();
+    assert_eq!(c["level_bits"], serde_json::json!(level_bits));
 }
 
 #[test]
@@ -694,5 +702,33 @@ fn lang_cases() {
             str_of(case, "expected"),
             "{case}"
         );
+    }
+}
+
+#[test]
+fn answer_header_cases() {
+    let v = vectors();
+    let level_bits = array(config_of(&v), "level_bits");
+    let asks_for = |bits: u8| level_bits.contains(&bits.into());
+    for case in array(&v, "answer_header_cases") {
+        let value = bytes_of(&case["value"]);
+        let expected = match &case["expected"] {
+            Value::Null => None,
+            answer if answer.get("challenge").is_some() => Some(AnswerHeader::Challenge {
+                bits: u8_of(answer, "challenge"),
+            }),
+            answer => Some(AnswerHeader::TooManyRequests {
+                reason: match str_of(answer, "reason") {
+                    "challenge_required" => Reason::ChallengeRequired,
+                    "rate_limited" => Reason::RateLimited,
+                    other => panic!("reason {other:?}"),
+                },
+                retry_after: u64_of(answer, "retry_after"),
+            }),
+        };
+        assert_eq!(AnswerHeader::parse(&value, asks_for), expected, "{case}");
+        if let Some(answer) = expected {
+            assert_eq!(answer.to_string().into_bytes(), value, "{case}");
+        }
     }
 }

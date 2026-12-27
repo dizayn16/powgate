@@ -1,0 +1,83 @@
+# A small website behind Traefik, which asks powgate about every request (forwardAuth).
+# docs/FORWARD-AUTH.md explains the setup.
+#
+#   docker compose up                      start the website: http://localhost:8080
+#   docker compose run --rm mode always    close the gate, as if there were an attack
+#   docker compose run --rm mode auto      and back to normal
+#   docker compose down                    stop everything and remove the containers
+#
+#   your browser ------- Traefik ------- app
+#                           |
+#                        powgate
+#
+# (The website is the one of examples/compose. The two attacks that it talks about are only
+# there.)
+
+name: powgate-beside-traefik
+
+# No container needs to write to its disk or to have any privilege.
+x-locked-down: &locked-down
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  traefik:
+    <<: *locked-down
+    image: traefik:v3.8.3
+    user: "65532:65532"  # nobody in particular; the image would use root
+    ports:
+      # The only way to the website, and only from this computer.
+      - "127.0.0.1:${DEMO_PORT:-8080}:8080"
+    volumes:
+      # "z" lets the container read the files on systems with SELinux, such as Fedora.
+      - ./traefik.yaml:/etc/traefik/traefik.yaml:ro,z
+      - ./dynamic.yaml:/etc/traefik/dynamic.yaml:ro,z
+    networks:
+      visitors:
+      gate:
+        ipv4_address: 10.214.2.10  # powgate.yaml trusts this address
+      app:
+    depends_on: [powgate, app]
+    healthcheck:
+      # From Traefik to the website and back. powgate is asked about this, too.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  powgate:
+    <<: *locked-down
+    build: ../../..  # the Dockerfile of this repository; its image does not use root
+    volumes:
+      - ./powgate.yaml:/etc/powgate/config.yaml:ro,z
+    networks: [gate]
+
+  app:
+    <<: *locked-down
+    image: python:3.15.3-alpine3.25
+    user: "65532:65532"
+    command: ["python3", "/demo/app.py"]
+    volumes:
+      - ../../compose/app:/demo:ro,z
+    networks: [app]
+
+  # Changes powgate's mode through its admin API, which only answers inside powgate's own
+  # network namespace. It runs when you ask for it, see above.
+  mode:
+    <<: *locked-down
+    image: curlimages/curl:8.24.0  # does not use root
+    profiles: [mode]
+    network_mode: "service:powgate"
+    entrypoint: ["curl", "-sS", "--fail", "-X", "PUT", "http://127.0.0.1:9090/mode", "--data"]
+
+networks:
+  visitors:
+  # Traefik asks powgate here. Whoever is in this network could try to ask as well, so nobody
+  # else is. "internal" networks have no way out, and Docker publishes no ports there.
+  gate:
+    internal: true
+    ipam:
+      config: [{ subnet: 10.214.2.0/24 }]
+  app:
+    internal: true

@@ -51,6 +51,8 @@ In scope, for example:
   `pass` and `ratelimit` routes reach other paths (dot-segments, encoded slashes,
   backslashes);
 - a request header that grants access or bypasses a rate limit;
+- with `forward_auth`, a request that gets past the gate or past powgate's rate limits,
+  although the front proxy is set up as in `docs/FORWARD-AUTH.md`;
 - crashes, panics, unbounded memory growth or excessive CPU use caused by request
   data (cookies, verify bodies, headers, paths);
 - request smuggling or header handling mistakes in the proxy, including WebSocket
