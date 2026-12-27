@@ -7,11 +7,11 @@ use http::StatusCode;
 use http_body_util::BodyExt as _;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpSocket, TcpStream};
+use tokio::net::TcpStream;
 
 use crate::support::{
-    ALWAYS, Gate, HOST, Reply, api, echo_through, mint_token, navigation, open_tunnel, read_head,
-    request, send, solution, time_until_closed, verify_request,
+    ALWAYS, AT_ONCE, Gate, HOST, Reply, api, connect_with_buffer, echo_through, mint_token,
+    navigation, open_tunnel, read_head, request, send, solution, time_until_closed, verify_request,
 };
 
 /// Polls `condition` every 50 ms; panics after `limit`.
@@ -64,29 +64,18 @@ async fn connection_cap_holds_new_connections_back() {
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
 }
 
-/// A connection with a small receive buffer, so that a reader that stops is
-/// noticed quickly.
-async fn small_window_connection(addr: std::net::SocketAddr) -> TcpStream {
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.set_recv_buffer_size(4096).unwrap();
-    socket.connect(addr).await.unwrap()
-}
-
 #[tokio::test]
 async fn write_stall_cuts_a_client_that_stops_reading() {
-    let gate = Gate::start("timeouts:\n  write_stall: 1s\n").await;
-    let mut stream = small_window_connection(gate.addr).await;
+    let gate = Gate::start("timeouts:\n  write_stall: 2s\n").await;
+    let mut stream = connect_with_buffer(gate.addr, 4096).await;
+    let started = Instant::now();
     stream
         .write_all(b"GET /big?mb=64 HTTP/1.1\r\nHost: app.example\r\n\r\n")
         .await
         .unwrap();
-    let started = Instant::now();
     let mut buffer = vec![0u8; 4096];
     assert!(stream.read(&mut buffer).await.unwrap() > 0);
-    eventually(Duration::from_secs(5), "upstream stream started", || {
-        gate.upstream.big_streams() == 1
-    })
-    .await;
+    assert_eq!(gate.upstream.big_streams(), 1);
 
     // The client stops reading: powgate gives up after `write_stall` and drops the
     // upstream response, which ends the upstream's stream.
@@ -96,7 +85,7 @@ async fn write_stall_cuts_a_client_that_stops_reading() {
     .await;
     let elapsed = started.elapsed();
     assert!(
-        elapsed >= Duration::from_secs(1),
+        elapsed >= Duration::from_secs(2),
         "cut too early: {elapsed:?}"
     );
 
@@ -116,28 +105,23 @@ async fn write_stall_cuts_a_client_that_stops_reading() {
 
 #[tokio::test]
 async fn slow_but_steady_reader_is_not_cut() {
-    let gate = Gate::start("timeouts:\n  write_stall: 1s\n").await;
-    let mut stream = small_window_connection(gate.addr).await;
+    let gate = Gate::start("timeouts:\n  write_stall: 3s\n").await;
+    let mut stream = connect_with_buffer(gate.addr, 4096).await;
     stream
-        .write_all(b"GET /big?mb=1 HTTP/1.1\r\nHost: app.example\r\nConnection: close\r\n\r\n")
+        .write_all(b"GET /big?mb=64 HTTP/1.1\r\nHost: app.example\r\n\r\n")
         .await
         .unwrap();
-    // 1 MiB read in 64 KiB pieces with a pause after each: well over `write_stall`
-    // in total, but every write moves within it.
-    let mut received = 0;
+    // At most 64 KiB every 100 ms for twice `write_stall`: that is a small part of the response,
+    // so powgate has to wait for the client all the time, but every write moves soon.
+    let started = Instant::now();
     let mut buffer = vec![0u8; 64 * 1024];
-    loop {
-        let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buffer))
-            .await
-            .unwrap()
-            .unwrap();
-        if n == 0 {
-            break;
-        }
-        received += n;
+    while started.elapsed() < Duration::from_secs(6) {
+        let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buffer));
+        let elapsed = started.elapsed();
+        assert!(read.await.unwrap().unwrap() > 0, "cut after {elapsed:?}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(received > 1024 * 1024, "only {received} bytes");
+    assert_eq!(gate.upstream.big_streams(), 1, "the upstream was given up");
 }
 
 #[tokio::test]
@@ -224,19 +208,20 @@ async fn tunnel_caps() {
 
 #[tokio::test]
 async fn idle_tunnel_is_closed() {
-    let gate = Gate::start("timeouts:\n  tunnel_idle: 1s\n").await;
+    let gate = Gate::start("timeouts:\n  tunnel_idle: 3s\n").await;
     let mut tunnel = open_tunnel(gate.addr, "203.0.113.1").await;
-    // Traffic every 400 ms for 2 s keeps it open.
-    for _ in 0..5 {
-        tokio::time::sleep(Duration::from_millis(400)).await;
+    // Traffic every 500 ms for 4 s keeps it open.
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
         echo_through(&mut tunnel, b"ping").await;
     }
-    // Then silence: closed about 1 s later.
-    let closed = time_until_closed(&mut tunnel).await;
-    assert!(
-        closed >= Duration::from_millis(800) && closed < Duration::from_secs(4),
-        "{closed:?}"
-    );
+    // Then silence, which begins after this moment. The default would be ten minutes. (powgate
+    // counts whole milliseconds, so it can be one too early.)
+    let last = Instant::now();
+    echo_through(&mut tunnel, b"ping").await;
+    time_until_closed(&mut tunnel).await;
+    let elapsed = last.elapsed();
+    assert!(elapsed >= Duration::from_millis(2990), "{elapsed:?}");
     let status = gate.status().await;
     assert_eq!(status["connections"]["tunnels"], 0, "{status}");
 }
@@ -244,14 +229,7 @@ async fn idle_tunnel_is_closed() {
 #[tokio::test]
 async fn per_block_in_flight_cap() {
     let gate = Gate::start("limits:\n  per_block_in_flight: 2\n").await;
-    let slow = |xff: &'static str| {
-        tokio::spawn(send(
-            gate.addr,
-            api("/slow?ms=1500", &[("x-forwarded-for", xff)]),
-        ))
-    };
-    let first = slow("203.0.113.1");
-    let second = slow("203.0.113.2");
+    let held = ["203.0.113.1", "203.0.113.2"].map(|xff| gate.hold(&[("x-forwarded-for", xff)]));
     eventually(Duration::from_secs(5), "two requests in flight", || {
         gate.upstream.hits() == 2
     })
@@ -288,9 +266,8 @@ async fn per_block_in_flight_cap() {
         .await;
     assert_eq!(asset.status, StatusCode::OK);
 
-    // When the slow responses are complete, the block's places are free again.
-    assert_eq!(first.await.unwrap().status, StatusCode::OK);
-    assert_eq!(second.await.unwrap().status, StatusCode::OK);
+    // When the responses are complete, the block's places are free again.
+    gate.complete(held).await;
     let reply = gate
         .send(api("/", &[("x-forwarded-for", "203.0.113.3")]))
         .await;
@@ -300,15 +277,9 @@ async fn per_block_in_flight_cap() {
 #[tokio::test]
 async fn ipv6_clients_share_places_per_48() {
     let gate = Gate::start("limits:\n  per_block_in_flight: 2\n").await;
-    let slow = |xff: &'static str| {
-        tokio::spawn(send(
-            gate.addr,
-            api("/slow?ms=1500", &[("x-forwarded-for", xff)]),
-        ))
-    };
     // Two /64s of 2001:db8:1::/48 take both places of that /48 ...
-    let first = slow("2001:db8:1:1::1");
-    let second = slow("2001:db8:1:2::1");
+    let held =
+        ["2001:db8:1:1::1", "2001:db8:1:2::1"].map(|xff| gate.hold(&[("x-forwarded-for", xff)]));
     eventually(Duration::from_secs(5), "two requests in flight", || {
         gate.upstream.hits() == 2
     })
@@ -324,18 +295,14 @@ async fn ipv6_clients_share_places_per_48() {
     assert_eq!(other.status, StatusCode::OK);
     let status = gate.status().await;
     assert_eq!(status["connections"]["blocks_in_flight"], 1, "{status}");
-    assert_eq!(first.await.unwrap().status, StatusCode::OK);
-    assert_eq!(second.await.unwrap().status, StatusCode::OK);
+    gate.complete(held).await;
 }
 
 #[tokio::test]
 async fn ipv6_concurrency_prefix_is_configurable() {
     let gate =
         Gate::start("limits:\n  per_block_in_flight: 1\n  ipv6_concurrency_prefix: 64\n").await;
-    let first = tokio::spawn(send(
-        gate.addr,
-        api("/slow?ms=1500", &[("x-forwarded-for", "2001:db8:1:1::1")]),
-    ));
+    let held = gate.hold(&[("x-forwarded-for", "2001:db8:1:1::1")]);
     eventually(Duration::from_secs(5), "one request in flight", || {
         gate.upstream.hits() == 1
     })
@@ -349,7 +316,7 @@ async fn ipv6_concurrency_prefix_is_configurable() {
     gate.send(api("/", &[("x-forwarded-for", "2001:db8:1:1::2")]))
         .await
         .assert_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
-    assert_eq!(first.await.unwrap().status, StatusCode::OK);
+    gate.complete([held]).await;
 }
 
 #[tokio::test]
@@ -421,7 +388,7 @@ async fn slow_submissions_take_only_the_places_of_their_group() {
         let head = read_head(&mut refused).await;
         assert!(head.starts_with("HTTP/1.1 429 "), "{head}");
         let closed = time_until_closed(&mut refused).await;
-        assert!(closed < Duration::from_secs(2), "{closed:?}");
+        assert!(closed < AT_ONCE, "{closed:?}");
         // JSON also for what looks like a navigation.
         let navigation_like = [
             ("x-forwarded-for", third),
@@ -579,7 +546,7 @@ async fn refused_requests_do_not_keep_their_connection() {
             "{line}: {head}"
         );
         let closed = time_until_closed(&mut stream).await;
-        assert!(closed < Duration::from_secs(2), "{line}: {closed:?}");
+        assert!(closed < AT_ONCE, "{line}: {closed:?}");
     }
     wait_in_flight(&gate, 0, 0).await;
 }

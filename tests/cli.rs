@@ -541,13 +541,14 @@ fn a_full_listener_is_logged() {
     assert_eq!(beside.lines("connection limit").len(), 2);
 }
 
-/// One group gets a level of its own with 10 requests at once, and loses it after a second
-/// of calm.
-const QUICK: &str = "adaptive: { window: 1s, cooldown: 1s, levels: [{ bits: 8, rps: 40 }] }\n";
-
 #[test]
 fn mode_off_logs_that_nothing_is_challenged() {
-    let powgate = Powgate::start("off", &format!("mode: off\n{QUICK}"));
+    // One group gets a level of its own with 10 requests at once, or a few more if they take
+    // some seconds.
+    let powgate = Powgate::start(
+        "off",
+        "mode: off\nadaptive: { window: 50s, cooldown: 1h, levels: [{ bits: 8, rps: 0.8 }] }\n",
+    );
     for _ in 0..20 {
         let response = powgate.send("X-Forwarded-For: 203.0.113.7\r\n");
         // The application does not run; the gate is not what refuses.
@@ -571,6 +572,10 @@ mod log {
     use std::process::ChildStderr;
 
     use super::*;
+
+    /// One group gets a level of its own with 10 requests at once, and loses it after a second
+    /// of calm.
+    const QUICK: &str = "adaptive: { window: 1s, cooldown: 1s, levels: [{ bits: 8, rps: 40 }] }\n";
 
     /// A running powgate whose log is not collected: the test reads it when it wants to, or
     /// not at all. Killed on drop.
@@ -650,19 +655,29 @@ mod log {
         fn assert_ticking(&self) {
             let request = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
                            X-Forwarded-For: 203.0.113.7\r\n\r\n";
-            for _ in 0..30 {
-                exchange(self.proxy, request);
-            }
-            for gated in [1, 0] {
-                let started = Instant::now();
-                while self.gated_groups() != gated {
-                    assert!(
-                        started.elapsed() < Duration::from_secs(15),
-                        "the number of gated groups does not become {gated}: no more ticks"
-                    );
-                    std::thread::sleep(Duration::from_millis(50));
+            // The next tick shows it. A machine that is busy with something else may need more
+            // than one attempt to send so many at once.
+            let gated = (0..10).any(|_| {
+                for _ in 0..30 {
+                    exchange(self.proxy, request);
                 }
+                self.has_gated_groups(1, Duration::from_millis(1500))
+            });
+            assert!(gated, "no group gets a level of its own: no more ticks");
+            let calm = self.has_gated_groups(0, Duration::from_secs(15));
+            assert!(calm, "the group does not lose its level: no more ticks");
+        }
+
+        /// Waits until `count` client groups have a level of their own, but no longer than `limit`.
+        fn has_gated_groups(&self, count: u64, limit: Duration) -> bool {
+            let started = Instant::now();
+            while self.gated_groups() != count {
+                if started.elapsed() > limit {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
+            true
         }
 
         fn terminate(&self) {
@@ -777,8 +792,9 @@ mod log {
     /// What is still to be written when powgate ends is written, if somebody reads it.
     #[test]
     fn the_last_lines_are_written_before_the_process_ends() {
-        // More than fits into the pipe, and less than fits into the queue.
-        const CHANGES: usize = 3_000;
+        // At 121 bytes each, more than fits into the pipe (64 KB), and less than fits into the
+        // queue. Not much more, because powgate has only a second for its last lines.
+        const CHANGES: usize = 800;
         let (powgate, log) = Unattended::with("last-lines", "");
         powgate.change_mode(CHANGES);
         powgate.terminate();

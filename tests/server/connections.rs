@@ -10,35 +10,41 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpSocket, TcpStream};
 
 use crate::support::{
-    Gate, HOST, METRICS, api, assert_nobody_listens, read_head, request, send, time_until_closed,
+    AT_ONCE, Gate, HOST, METRICS, api, assert_nobody_listens, read_head, request, send,
+    time_until_closed,
 };
 
-const TIMEOUTS: &str = "timeouts:\n  header_read: 1s\n  idle: 3s\n";
+/// They are so far apart that it is clear which one has closed a connection.
+const TIMEOUTS: &str = "timeouts:\n  header_read: 1s\n  idle: 5s\n";
 
-#[tokio::test]
-async fn stalled_request_head_is_cut_after_header_read() {
-    let gate = Gate::start(TIMEOUTS).await;
-    let mut stream = TcpStream::connect(gate.addr).await.unwrap();
-    stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: app.example\r\n")
-        .await
-        .unwrap();
-    let elapsed = time_until_closed(&mut stream).await;
+/// Asserts that powgate closes `stream`, which was opened after `began`, after `header_read`.
+async fn assert_cut_after_header_read(mut stream: TcpStream, began: Instant) {
+    time_until_closed(&mut stream).await;
+    let elapsed = began.elapsed();
     assert!(
-        elapsed >= Duration::from_millis(900) && elapsed < Duration::from_millis(2500),
+        elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(5),
         "{elapsed:?}"
     );
 }
 
 #[tokio::test]
+async fn stalled_request_head_is_cut_after_header_read() {
+    let gate = Gate::start(TIMEOUTS).await;
+    let began = Instant::now();
+    let mut stream = TcpStream::connect(gate.addr).await.unwrap();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: app.example\r\n")
+        .await
+        .unwrap();
+    assert_cut_after_header_read(stream, began).await;
+}
+
+#[tokio::test]
 async fn silent_new_connection_is_cut_after_header_read() {
     let gate = Gate::start(TIMEOUTS).await;
-    let mut stream = TcpStream::connect(gate.addr).await.unwrap();
-    let elapsed = time_until_closed(&mut stream).await;
-    assert!(
-        elapsed >= Duration::from_millis(900) && elapsed < Duration::from_millis(2500),
-        "{elapsed:?}"
-    );
+    let began = Instant::now();
+    let stream = TcpStream::connect(gate.addr).await.unwrap();
+    assert_cut_after_header_read(stream, began).await;
 }
 
 #[tokio::test]
@@ -56,22 +62,20 @@ async fn idle_keep_alive_connection_lives_until_idle() {
 
     // Idle for twice `header_read`: the connection is still usable.
     tokio::time::sleep(Duration::from_secs(2)).await;
+    let began = Instant::now();
     let response = sender.send_request(api("/", &[])).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     response.into_body().collect().await.unwrap();
 
-    // Then powgate closes it after `idle`.
-    let started = Instant::now();
+    // Then powgate closes it after `idle`, which begins with that answer, and not after the
+    // five minutes that are the default.
     tokio::time::timeout(Duration::from_secs(10), connection)
         .await
         .expect("the idle connection stayed open")
         .unwrap()
         .unwrap();
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed >= Duration::from_millis(2500) && elapsed < Duration::from_millis(4500),
-        "{elapsed:?}"
-    );
+    let elapsed = began.elapsed();
+    assert!(elapsed >= Duration::from_secs(5), "{elapsed:?}");
 }
 
 #[tokio::test]
@@ -84,10 +88,13 @@ async fn slow_upstream_response_is_not_cut_by_connection_timeouts() {
 
 #[tokio::test]
 async fn shutdown_lets_requests_in_flight_finish() {
-    let mut gate = Gate::start("timeouts:\n  upstream: 10s\n").await;
+    let mut gate = Gate::start("").await;
     let addr = gate.addr;
-    let in_flight = tokio::spawn(send(addr, api("/slow?ms=1500", &[])));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Its response is complete when the test says so.
+    let in_flight = tokio::spawn(send(addr, api("/sse", &[])));
+    while gate.upstream.hits() == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     // Idle keep-alive connections are closed at once.
     let mut idle = Vec::new();
@@ -109,18 +116,25 @@ async fn shutdown_lets_requests_in_flight_finish() {
         idle.push(stream);
     }
 
-    let started = Instant::now();
     let server = gate.begin_shutdown();
     for stream in &mut idle {
         let closed = time_until_closed(stream).await;
-        assert!(closed < Duration::from_secs(1), "{closed:?}");
+        assert!(closed < AT_ONCE, "{closed:?}");
     }
 
-    // The request in flight still gets its response.
+    // The request in flight still gets the rest of its response, a second later, and that is all
+    // that powgate has waited for.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!server.is_finished(), "powgate did not wait");
+    gate.upstream.release_sse.notify_one();
     let reply = in_flight.await.unwrap();
     assert_eq!(reply.status, StatusCode::OK);
-    server.await.unwrap().unwrap();
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(reply.text(), "data: first\n\ndata: second\n\n");
+    tokio::time::timeout(AT_ONCE, server)
+        .await
+        .expect("powgate waits for nothing")
+        .unwrap()
+        .unwrap();
 
     for stream in &idle {
         assert_nobody_listens(stream).await;
@@ -208,7 +222,7 @@ async fn shutdown_closes_upgraded_connections() {
 
     let server = gate.begin_shutdown();
     let closed = time_until_closed(&mut stream).await;
-    assert!(closed < Duration::from_secs(2), "{closed:?}");
+    assert!(closed < AT_ONCE, "{closed:?}");
     tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .unwrap()

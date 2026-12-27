@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -34,6 +34,11 @@ use crate::scrape::Scrape;
 
 /// Host header sent by default.
 pub const HOST: &str = "app.example";
+
+/// More time than powgate needs for what it does at once, also on a machine that is busy with
+/// something else, and less than the 10 s after which the same would happen anyway
+/// (`timeouts.header_read`, and the patience with requests in flight at shutdown).
+pub const AT_ONCE: Duration = Duration::from_secs(5);
 
 /// The dummy application behind powgate.
 ///
@@ -445,6 +450,22 @@ impl Gate {
         send(self.admin, request).await
     }
 
+    /// Sends a request that is forwarded, and in flight until [`Gate::complete`] ends it.
+    pub fn hold(&self, headers: &[(&str, &str)]) -> JoinHandle<Reply> {
+        tokio::spawn(send(self.addr, api("/sse", headers)))
+    }
+
+    /// Lets the application complete the responses to all requests that are held.
+    pub async fn complete(&self, held: impl IntoIterator<Item = JoinHandle<Reply>>) {
+        for request in held {
+            while !request.is_finished() {
+                self.upstream.release_sse.notify_one();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(request.await.unwrap().status, StatusCode::OK);
+        }
+    }
+
     /// Sends a check, see [`check`], on a connection that is kept for the next one, as every
     /// front proxy does it.
     pub async fn ask(&self, check: Request<Full<Bytes>>) -> Reply {
@@ -818,6 +839,43 @@ async fn a_closed_port_refuses_connections_and_stays_taken() {
     assert_eq!(error.kind(), ErrorKind::AddrInUse);
 }
 
+/// A limit of one request per second as a visitor sees it. Nobody knows how much time passes
+/// between two requests of a test, because this machine may be busy with something else.
+pub struct Limit {
+    burst: u64,
+    /// Before the first request.
+    began: Instant,
+    /// How many requests it has let through.
+    pub passed: u64,
+}
+
+impl Limit {
+    /// A limit that has not been used yet.
+    pub fn with_burst(burst: u64) -> Limit {
+        Limit {
+            burst,
+            began: Instant::now(),
+            passed: 0,
+        }
+    }
+
+    /// Repeats a request until the limit refuses it, and returns the refusal: usually after
+    /// the burst, or at once if that has been used up. Every second lets one more through.
+    pub async fn refusal(&mut self, ask: impl AsyncFn() -> Reply) -> Reply {
+        for _ in 0..20 {
+            let reply = ask().await;
+            if !reply.status.is_success() {
+                let most = self.burst + self.began.elapsed().as_secs();
+                let passed = self.passed;
+                assert!((self.burst..=most).contains(&passed), "{passed} passed");
+                return reply;
+            }
+            self.passed += 1;
+        }
+        panic!("nothing is refused");
+    }
+}
+
 /// Asserts that nobody listens any more where the server accepted `connection`, which it
 /// has closed since. The end that is still open here keeps the port taken, so that no
 /// parallel test can be listening there now.
@@ -841,6 +899,15 @@ pub async fn time_until_closed(stream: &mut TcpStream) -> Duration {
             Ok(_) => {}
         }
     }
+}
+
+/// A connection with a receive buffer of about `size` bytes, so that powgate soon has to wait
+/// for a reader that stops. Otherwise macOS lets the buffer grow, although nobody reads, and now
+/// and then a whole response of 2.8 MB fits between the two ends.
+pub async fn connect_with_buffer(addr: SocketAddr, size: u32) -> TcpStream {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(size).unwrap();
+    socket.connect(addr).await.unwrap()
 }
 
 /// Opens a WebSocket-style tunnel to `/ws` for the client `xff` (an

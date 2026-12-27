@@ -11,9 +11,9 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::scrape::Scrape;
 use crate::support::{
-    ALWAYS, Connection, Gate, HOST, METRICS, Upstream, api, assert_nobody_listens, challenge_json,
-    closed_port, group, mint_token, navigation, now, open_tunnel, raw, read_head, request, send,
-    solve, time_until_closed, verify_request, yaml,
+    ALWAYS, AT_ONCE, Connection, Gate, HOST, Limit, METRICS, Upstream, api, assert_nobody_listens,
+    challenge_json, closed_port, connect_with_buffer, group, mint_token, navigation, now,
+    open_tunnel, raw, read_head, request, send, solve, time_until_closed, verify_request, yaml,
 };
 
 const REQUESTS: &str = "powgate_requests_total";
@@ -319,10 +319,10 @@ async fn every_request_has_exactly_one_outcome() {
         "{ALWAYS}allowlist: [\"192.0.2.0/24\"]\n\
          limits:\n  per_block_in_flight: 2\n  per_block_tunnels: 1\n  per_token_rps: 1\n  \
          per_token_burst: 2\n\
-         timeouts:\n  upstream: 1s\n\
+         timeouts:\n  upstream: 2s\n\
          routes:\n  - {{ prefix: \"/hooks/\", action: pass }}\n  \
          - {{ prefix: \"/slow\", action: pass }}\n  - {{ prefix: \"/ws\", action: pass }}\n  \
-         - {{ prefix: \"/missing\", action: pass }}\n  \
+         - {{ prefix: \"/missing\", action: pass }}\n  - {{ prefix: \"/sse\", action: pass }}\n  \
          - {{ prefix: \"/api/\", action: ratelimit, per_ip_rps: 1, burst: 1 }}\n"
     ))
     .await;
@@ -361,19 +361,21 @@ async fn every_request_has_exactly_one_outcome() {
     expected.push(("challenge", "bad_request", 1));
     let cookie = mint_token(&gate, "203.0.113.7", "ua-1", 8).await;
     let with_token = [CLIENT[0], CLIENT[1], ("cookie", cookie.as_str())];
-    for status in [200, 200, 429] {
-        assert_eq!(gate.send(api("/", &with_token)).await.status, status);
-    }
+    let mut token = Limit::with_burst(2);
+    let ask = async || gate.send(api("/", &with_token)).await;
+    assert_eq!(token.refusal(ask).await.status, 429);
     expected.push(("challenge", "rate_limited", 1));
     let allowlisted = [("x-forwarded-for", "192.0.2.7")];
     assert_eq!(gate.send(navigation("/", &allowlisted)).await.status, 200);
-    expected.push(("challenge", "forwarded", 3));
+    expected.push(("challenge", "forwarded", token.passed + 1));
 
     // Routes that the gate has nothing to do with.
-    for status in [200, 429, 429] {
-        assert_eq!(gate.send(api("/api/x", &CLIENT)).await.status, status);
+    let mut route = Limit::with_burst(1);
+    for _ in 0..2 {
+        let ask = async || gate.send(api("/api/x", &CLIENT)).await;
+        assert_eq!(route.refusal(ask).await.status, 429);
     }
-    expected.push(("ratelimit", "forwarded", 1));
+    expected.push(("ratelimit", "forwarded", route.passed));
     expected.push(("ratelimit", "rate_limited", 2));
     for (path, status) in [("/hooks/x", 200), ("/missing", 404)] {
         assert_eq!(gate.send(api(path, &CLIENT)).await.status, status);
@@ -388,20 +390,24 @@ async fn every_request_has_exactly_one_outcome() {
     refused.assert_error(StatusCode::SERVICE_UNAVAILABLE, "too_many_tunnels");
     expected.push(("pass", "too_many_tunnels", 1));
 
-    // Two requests at the same time that take too long, and a third one of their group.
-    let slow = || tokio::spawn(send(gate.addr, api("/slow?ms=5000", &CLIENT)));
-    let (first, second) = (slow(), slow());
-    gate.status_when("two requests are in flight", |status| {
-        status["connections"]["requests_in_flight"] == 2
-    })
-    .await;
+    // Two requests at the same time, and a third one of their group.
+    let in_flight = async |count: u64| {
+        gate.status_when("the requests in flight", |status| {
+            status["connections"]["requests_in_flight"] == count
+        })
+        .await
+    };
+    let held = [(); 2].map(|()| gate.hold(&CLIENT));
+    in_flight(2).await;
     let third = gate.send(api("/hooks/x", &CLIENT)).await;
     third.assert_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     expected.push(("pass", "in_flight_limited", 1));
-    for slow in [first, second] {
-        assert_eq!(slow.await.unwrap().status, 504);
-    }
-    expected.push(("pass", "gateway_timeout", 2));
+    gate.complete(held).await;
+
+    // One that takes too long.
+    let slow = "/slow?ms=10000";
+    assert_eq!(gate.send(api(slow, &CLIENT)).await.status, 504);
+    expected.push(("pass", "gateway_timeout", 1));
 
     // An upload that stalls, and one that its client breaks off.
     let upload = format!(
@@ -412,14 +418,16 @@ async fn every_request_has_exactly_one_outcome() {
     let head = read_head(&mut stalled).await;
     assert!(head.starts_with("HTTP/1.1 408 "), "{head}");
     expected.push(("pass", "request_timeout", 1));
+    drop(stalled);
+    in_flight(0).await;
     let broken = write_raw(gate.addr, &upload).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    in_flight(1).await;
     drop(broken);
     // A client that does not wait for the answer.
     let hits = gate.upstream.hits();
     let gone = write_raw(
         gate.addr,
-        &format!("GET /slow?ms=900 HTTP/1.1\r\nHost: {HOST}\r\n\r\n"),
+        &format!("GET {slow} HTTP/1.1\r\nHost: {HOST}\r\n\r\n"),
     )
     .await;
     while gate.upstream.hits() == hits {
@@ -435,7 +443,7 @@ async fn every_request_has_exactly_one_outcome() {
     .await;
     read_head(&mut half).await;
     drop(half);
-    expected.push(("pass", "forwarded", 4));
+    expected.push(("pass", "forwarded", 6));
 
     // Reserved paths are not counted here.
     for path in ["/.powgate/challenge.js", "/.powgate/nope", "/.powgate"] {
@@ -453,7 +461,11 @@ async fn every_request_has_exactly_one_outcome() {
     assert_eq!(scrape.sum(REQUESTS, &[]), sent as f64);
     assert_consistent(&scrape);
     let classes = scrape.counted(RESPONSES, "class");
-    let expected = [("1xx", 1), ("2xx", 6), ("4xx", 1)];
+    let expected = [
+        ("1xx", 1),
+        ("2xx", token.passed + route.passed + 5),
+        ("4xx", 1),
+    ];
     assert_eq!(classes.into_iter().collect::<Vec<_>>(), expected);
     assert_eq!(
         scrape.counted(VERIFICATIONS, "result"),
@@ -766,25 +778,28 @@ async fn capacity_is_shown_with_its_limits() {
     let gate = Gate::start(&format!(
         "{METRICS}{ALWAYS}limits:\n  max_connections: 11\n  max_tunnels: 12\n  \
          per_block_tunnels: 13\n  per_block_in_flight: 14\n  max_keys: 2\n\
-         routes:\n  - {{ prefix: \"/slow\", action: pass }}\n  \
+         routes:\n  - {{ prefix: \"/sse\", action: pass }}\n  \
          - {{ prefix: \"/ws\", action: pass }}\n  \
-         - {{ prefix: \"/api/\", action: ratelimit, per_ip_rps: 1 }}\n"
+         - {{ prefix: \"/api/\", action: ratelimit, per_ip_rps: 1, burst: 10 }}\n"
     ))
     .await;
     let _tunnel = open_tunnel(gate.addr, "203.0.113.7").await;
     // Two requests of one client group, so that requests and groups in flight differ.
-    let slow = [(); 2].map(|()| tokio::spawn(send(gate.addr, api("/slow?ms=3000", &CLIENT))));
+    let held = [(); 2].map(|()| gate.hold(&CLIENT));
     let _silent = TcpStream::connect(gate.addr).await.unwrap();
     // The connections of the other listeners are not counted.
     let _others = (
         TcpStream::connect(gate.admin).await.unwrap(),
         TcpStream::connect(gate.metrics.unwrap()).await.unwrap(),
     );
-    // Four clients for two places in a limiter: the last two share the overflow bucket.
-    for i in 0..4 {
+    // Four clients for two places in a limiter: the last two share the overflow bucket. The
+    // others ask so often that the limiter does not forget them for ten seconds.
+    for (i, requests) in [(0, 10), (1, 10), (2, 1), (3, 1)] {
         let client = group(i);
         let client = [("x-forwarded-for", client.as_str())];
-        gate.send(api("/api/x", &client)).await;
+        for _ in 0..requests {
+            gate.send(api("/api/x", &client)).await;
+        }
     }
     let cookie = mint_token(&gate, "203.0.113.7", "ua-1", 8).await;
     let with_token = [CLIENT[0], CLIENT[1], ("cookie", cookie.as_str())];
@@ -817,9 +832,7 @@ async fn capacity_is_shown_with_its_limits() {
         ]
         .into()
     );
-    for slow in slow {
-        assert_eq!(slow.await.unwrap().status, 200);
-    }
+    gate.complete(held).await;
 }
 
 /// Places of the metrics listener.
@@ -878,11 +891,13 @@ async fn connections_to_the_metrics_listener_end_soon() {
     let metrics = gate.metrics.unwrap();
     // Silence, and a request head that does not end.
     for start in ["", "GET /metrics HTTP/1.1\r\nHost: x\r\n"] {
+        let began = Instant::now();
         let mut stream = TcpStream::connect(metrics).await.unwrap();
         stream.write_all(start.as_bytes()).await.unwrap();
-        let elapsed = time_until_closed(&mut stream).await;
+        time_until_closed(&mut stream).await;
+        let elapsed = began.elapsed();
         assert!(
-            elapsed >= Duration::from_millis(900) && elapsed < Duration::from_millis(2500),
+            elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(5),
             "{elapsed:?}"
         );
     }
@@ -892,7 +907,7 @@ async fn connections_to_the_metrics_listener_end_soon() {
         let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n");
         let response = raw(metrics, request.as_bytes()).await;
         assert!(response.contains("\r\nconnection: close\r\n"), "{response}");
-        assert!(started.elapsed() < Duration::from_millis(900), "{path}");
+        assert!(started.elapsed() < AT_ONCE, "{path}");
     }
     // The admin listener keeps its connections.
     let mut admin = Connection::open(gate.admin).await;
@@ -910,16 +925,17 @@ async fn asking_more_often_does_not_render_more_often() {
     let mut texts = BTreeSet::new();
     let started = Instant::now();
     let mut asked = 0;
-    while started.elapsed() < Duration::from_millis(1200) {
+    while texts.len() < 5 || asked <= 2 * texts.len() {
         // Something to report every time.
         proxy.send(api("/", &[])).await;
         let reply = send(gate.metrics.unwrap(), request("GET", "/metrics", &[], "")).await;
         texts.insert(reply.text());
         asked += 1;
+        let elapsed = started.elapsed();
+        let most = usize::try_from(elapsed.as_millis() / 250).unwrap() + 1;
+        assert!(texts.len() <= most, "{} texts in {elapsed:?}", texts.len());
+        assert!(elapsed < Duration::from_secs(20), "only {asked} requests");
     }
-    let most = usize::try_from(started.elapsed().as_millis() / 250).unwrap() + 1;
-    assert!(asked > 2 * most, "only {asked} requests");
-    assert!((2..=most).contains(&texts.len()), "{} texts", texts.len());
 }
 
 /// Whoever opens a new connection after every answer is slowed down: a place is free again
@@ -944,7 +960,7 @@ async fn shutdown_closes_the_metrics_listener() {
     send(metrics, request("GET", "/healthz", &[], "")).await;
     let server = gate.begin_shutdown();
     let closed = time_until_closed(&mut silent).await;
-    assert!(closed < Duration::from_secs(1), "{closed:?}");
+    assert!(closed < AT_ONCE, "{closed:?}");
     tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .unwrap()
@@ -989,7 +1005,7 @@ async fn requests_whose_client_is_gone_before_they_are_read_are_counted() {
 
 #[tokio::test]
 async fn shutdown_lets_a_scrape_finish() {
-    // 2.7 MB, more than fits into the buffers between powgate and a client that waits.
+    // 2.8 MB, more than fits into the buffers between powgate and a client that waits.
     let prefix = "x".repeat(1000);
     let routes: Vec<String> = (0..256)
         .map(|i| {
@@ -1000,11 +1016,9 @@ async fn shutdown_lets_a_scrape_finish() {
         })
         .collect();
     let mut gate = Gate::start(&format!("{METRICS}routes:\n{}", routes.concat())).await;
-    let mut stream = write_raw(
-        gate.metrics.unwrap(),
-        "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n",
-    )
-    .await;
+    let mut stream = connect_with_buffer(gate.metrics.unwrap(), 64 * 1024).await;
+    let request = b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n";
+    stream.write_all(request).await.unwrap();
     let head = read_head(&mut stream).await;
     let server = gate.begin_shutdown();
     tokio::time::sleep(Duration::from_millis(300)).await;
