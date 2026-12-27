@@ -55,7 +55,8 @@ your configuration: it warns if the new rules could hit ordinary visitors.
 - One IPv6 network could keep every visitor of v0.1.0 waiting: by submitting solutions whose
   bodies arrive slowly, a single `/48` could hold all connections of
   `limits.max_connections`. Submissions now count towards `limits.per_block_in_flight`, like
-  forwarded requests.
+  forwarded requests. See
+  [GHSA-2w35-rmw7-m588](https://github.com/dizayn16/powgate/security/advisories/GHSA-2w35-rmw7-m588).
 
 ### Added
 
