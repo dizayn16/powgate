@@ -1,0 +1,47 @@
+# powgate's configuration in this demo. "DEMO ONLY" marks what a real site must not
+# copy. Every key is explained in docs/CONFIG.md; everything that is not mentioned here
+# has its default.
+
+# All addresses of the container. compose.yaml does not publish this port: visitors
+# come in through Caddy.
+listen: "0.0.0.0:8080"
+
+# The website, by the name of its container.
+upstream: "http://app:3000"
+
+# The admin API has no password, so powgate only accepts a loopback address here. It
+# answers inside powgate's own network namespace, which "watch" in compose.yaml shares.
+admin_listen: "127.0.0.1:9090"
+
+# Whom powgate believes about the address of a visitor (X-Forwarded-For). On a real site,
+# that is the front proxy and nobody else.
+trusted_proxies:
+  - "10.213.3.10/32"  # Caddy, which has this fixed address in compose.yaml
+  # DEMO ONLY: the attacker "swarm". One computer does not have a hundred networks, so
+  # this container pretends to be a front proxy that forwards their requests. Anyone in
+  # this list can pose as any visitor: never add an address here to make something work.
+  - "10.213.3.66/32"
+
+# DEMO ONLY: there is no secret, so powgate makes one up at every start and logs a
+# warning about it. A real site sets POWGATE_SECRET or secret_file. Otherwise, a restart
+# makes every visitor pass the browser check again.
+
+# auto: the gate closes when the traffic looks like an attack, and opens again by itself.
+# off: it never closes. always: it never opens.
+mode: auto
+
+adaptive:
+  # DEMO ONLY: these numbers are far too low for a real site. They let one laptop play
+  # both sides, and the gate opens again within a minute.
+  window: 5s     # default: 10s
+  cooldown: 10s  # default: 5m; ten calm seconds do not mean that an attack is over
+  levels:
+    # Default: a puzzle of 16 bits at 200 requests per second, and of 20 bits at 800. One
+    # level is enough here. It has 20 bits, so that you can see the browser at work: a
+    # puzzle of 16 bits is solved before the eye catches it.
+    - { bits: 20, rps: 60 }
+
+routes:
+  # For the health check in compose.yaml: a program cannot pass a browser check, so a path
+  # like this needs a "pass" route.
+  - { prefix: "/healthz", action: pass }

@@ -1,0 +1,151 @@
+name: Examples
+
+# Runs the demo in examples/compose the way its README describes it, and checks what the
+# README promises. Only changes that can break the demo start this workflow, so it must
+# not be a required check: pull requests without such a change would wait for it forever.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "examples/**"
+      - "src/**"
+      - "assets/**"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/examples.yml"
+  pull_request:
+    paths:
+      - "examples/**"
+      - "src/**"
+      - "assets/**"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/examples.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: examples-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# An explicit `bash` runs every step with `-e -o pipefail`.
+defaults:
+  run:
+    shell: bash
+    working-directory: examples/compose
+
+jobs:
+  compose:
+    name: Compose demo
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SITE: http://localhost:8080
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: The Compose file is valid
+        run: |
+          docker compose version
+          docker compose --profile attack --profile watch config --quiet
+
+      - name: Build
+        run: docker compose build
+
+      # Returns when the health check of Caddy has reached the website through powgate.
+      - name: Start
+        run: docker compose up --wait --wait-timeout 120
+
+      - name: The page arrives, without a challenge and without a cookie
+        run: |
+          page="$RUNNER_TEMP/page.html" headers="$RUNNER_TEMP/headers.txt"
+          curl --silent --show-error --max-time 10 --header 'Accept: text/html' \
+            --dump-header "$headers" --output "$page" "$SITE/"
+          cat "$headers"
+          head -n 1 "$headers" | grep --quiet ' 200'
+          grep --quiet '<title>powgate demo</title>' "$page"
+          if grep --ignore-case '^set-cookie:' "$headers"; then
+            echo "::error::a cookie was set although the gate is open"
+            exit 1
+          fi
+
+      # If trusted_proxies did not match Caddy's address, every visitor would look like
+      # Caddy (10.213.3.x), and powgate could not tell visitors from attackers (10.213.2.x).
+      - name: powgate sees the visitor's own address
+        run: |
+          client="$(curl --silent --show-error --fail --max-time 10 "$SITE/healthz" | jq --raw-output .client)"
+          echo "The website knows this visitor as $client"
+          case "$client" in
+            10.213.[234].* | null | "")
+              echo "::error::that is not the address of a visitor"
+              exit 1
+              ;;
+          esac
+
+      - name: A swarm closes the gate, and it opens again
+        run: |
+          page="$RUNNER_TEMP/page.html" headers="$RUNNER_TEMP/headers.txt" log="$RUNNER_TEMP/swarm.log"
+          visit() {
+            curl --silent --show-error --max-time 10 --header 'Accept: text/html' \
+              --dump-header "$headers" --output "$page" --write-out '%{http_code}' "$SITE/"
+          }
+          level() {
+            docker compose run --rm -T watch --json | jq .global.level
+          }
+
+          test "$(level)" = 0
+          docker compose run --rm -T swarm > "$log" 2>&1 &
+          swarm=$!
+          trap 'cat "$log"' EXIT
+
+          # The swarm lasts 45 seconds.
+          status=""
+          for _ in $(seq 40); do
+            status="$(visit)"
+            if [ "$status" = 503 ]; then break; fi
+            sleep 1
+          done
+          echo "The visitor got $status"
+          test "$status" = 503
+          grep --quiet 'id="powgate-challenge"' "$page"
+          grep --quiet --ignore-case '^retry-after: 30' "$headers"
+          test "$(level)" = 1
+
+          # It ends by itself, and most of it never reached the website.
+          wait "$swarm"
+          grep --quiet --extended-regexp 'powgate answered [1-9][0-9]{3,} with a puzzle' "$log"
+
+          # Calm for 10 seconds (cooldown in powgate.yaml), then the gate opens.
+          seconds=0
+          until [ "$(level)" = 0 ]; do
+            seconds=$((seconds + 1))
+            if [ "$seconds" -gt 60 ]; then
+              echo "::error::the gate is still closed a minute after the attack"
+              exit 1
+            fi
+            sleep 1
+          done
+          test "$(visit)" = 200
+
+      # ==== The check for `flood` goes here ================================================
+      # One noisy client must not bother anybody else. That needs a powgate that closes the
+      # gate for single networks; without it, a flood still closes the gate for everybody.
+      # =====================================================================================
+
+      - name: Logs
+        if: always()
+        run: docker compose logs --no-color
+
+      # The profiles and --remove-orphans include an attacker that still runs because its
+      # step failed.
+      - name: Stop and clean up
+        if: always()
+        run: docker compose --profile attack --profile watch down --volumes --remove-orphans

@@ -1,0 +1,16 @@
+# Caddy, the front door of the demo. It tells powgate the address of every visitor (in
+# X-Forwarded-For; whatever a visitor sends under that name is ignored) and passes the
+# request on.
+
+{
+	# Only warnings, so that powgate's messages stand out in the log of the demo.
+	log {
+		level WARN
+	}
+}
+
+# Plain HTTP, because the demo never leaves this computer. On a real site, write your
+# domain here instead of ":8080", and Caddy takes care of HTTPS.
+:8080 {
+	reverse_proxy powgate:8080
+}

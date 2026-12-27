@@ -1,0 +1,128 @@
+# A small website behind Caddy and powgate, and two attackers to try it out.
+# README.md in this directory explains what you see.
+#
+#   docker compose up                 start the website: http://localhost:8080
+#   docker compose run --rm flood     attack it from one client
+#   docker compose run --rm swarm     attack it from a hundred networks
+#   docker compose run --rm watch     watch powgate's gate
+#   docker compose down               stop it and remove the containers
+#
+#                        flood
+#                          |
+#   your browser ------- Caddy ------- powgate ------- app
+#                                         |
+#                                       swarm
+
+name: powgate-demo
+
+# No container needs to write to its disk or to have any privilege.
+x-locked-down: &locked-down
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+x-python: &python
+  <<: *locked-down
+  image: python:3.14.11-alpine3.25
+  user: "65532:65532"  # nobody in particular; the image would use root
+
+services:
+  caddy:
+    <<: *locked-down
+    image: caddy:2.11.9-alpine
+    user: "65532:65532"
+    ports:
+      # The only way in from outside, and only from this computer. Leave the 127.0.0.1:
+      # without it, Docker opens the port to your whole network.
+      - "127.0.0.1:${DEMO_PORT:-8080}:8080"
+    volumes:
+      # "z" lets the container read the file on systems with SELinux, such as Fedora.
+      # Everywhere else it does nothing.
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro,z
+    tmpfs: [/config/caddy, /data/caddy]  # Caddy wants to write here
+    networks:
+      visitors:
+      attacker:
+      proxy:
+        ipv4_address: 10.213.3.10  # powgate.yaml trusts this address
+    depends_on: [powgate]
+    healthcheck:
+      # From Caddy through powgate to the website and back.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  powgate:
+    <<: *locked-down
+    build: ../..  # the Dockerfile of this repository; its image does not use root
+    volumes:
+      - ./powgate.yaml:/etc/powgate/config.yaml:ro,z
+    networks: [proxy, app]
+    depends_on: [app]
+
+  app:
+    <<: *python
+    command: ["python3", "/demo/app.py"]
+    volumes:
+      - ./app:/demo:ro,z
+    networks: [app]
+
+  # The services below only run when you ask for them ("docker compose run --rm ...").
+
+  flood:
+    <<: *python
+    profiles: [attack]
+    entrypoint: ["python3", "/demo/attack.py", "flood"]
+    volumes:
+      - ./attack.py:/demo/attack.py:ro,z
+    networks: [attacker]
+    depends_on:
+      caddy:
+        condition: service_healthy
+
+  swarm:
+    <<: *python
+    profiles: [attack]
+    entrypoint: ["python3", "/demo/attack.py", "swarm"]
+    volumes:
+      - ./attack.py:/demo/attack.py:ro,z
+    networks:
+      proxy:
+        # DEMO ONLY: powgate.yaml trusts this address, so that this container can pose as
+        # a hundred networks. On a real site, only the front proxy may be trusted.
+        ipv4_address: 10.213.3.66
+    depends_on:
+      caddy:
+        condition: service_healthy
+
+  watch:
+    <<: *python
+    profiles: [watch]
+    entrypoint: ["python3", "/demo/watch.py"]
+    volumes:
+      - ./watch.py:/demo/watch.py:ro,z
+    # Shares powgate's network namespace, the only place where its admin API answers.
+    network_mode: "service:powgate"
+
+# powgate treats all clients in one /24 network as one group. Docker usually lets your
+# browser in from the first address of "visitors", so the attackers need networks of
+# their own, or powgate could not tell you apart. If a range is taken on your computer,
+# change it here, in powgate.yaml (trusted_proxies) and in attack.py (DEMO_NETWORK).
+networks:
+  visitors:
+    ipam:
+      config: [{ subnet: 10.213.1.0/24 }]
+  # "internal" networks have no way out, so an attack cannot leave the demo.
+  attacker:
+    internal: true
+    ipam:
+      config: [{ subnet: 10.213.2.0/24 }]
+  proxy:
+    internal: true
+    ipam:
+      config: [{ subnet: 10.213.3.0/24 }]
+  app:
+    internal: true
+    ipam:
+      config: [{ subnet: 10.213.4.0/24 }]
