@@ -4,8 +4,8 @@
 //! [`handle`] answers on `forward_auth.listen`. It finds out which request the check is
 //! about, and [`gate::decide`] does the rest, as if that request had come to powgate. The
 //! front proxy passes a refusal on to the visitor as it is. Only Nginx cannot: it gets a
-//! description of the refusal ([`answer_header`](crate::answer_header)), which it takes to
-//! `listen` for the page ([`page`]).
+//! description of the refusal ([`answer_header`]), which it takes to `listen` for the page
+//! ([`page`]).
 //!
 //! A check is only headers, and visitors can send headers. So it is answered only if it comes
 //! from a trusted proxy, and it describes its request in the two headers that this kind of

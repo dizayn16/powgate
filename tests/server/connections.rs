@@ -8,7 +8,9 @@ use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
-use crate::support::{Gate, api, assert_nobody_listens, request, send, time_until_closed};
+use crate::support::{
+    Gate, HOST, METRICS, api, assert_nobody_listens, read_head, request, send, time_until_closed,
+};
 
 const TIMEOUTS: &str = "timeouts:\n  header_read: 1s\n  idle: 3s\n";
 
@@ -124,6 +126,57 @@ async fn shutdown_lets_requests_in_flight_finish() {
     }
 }
 
+/// As soon as shutdown begins, nobody can connect any more, although powgate still waits for a
+/// request. The check and the metrics listener have accept loops of their own, which have to
+/// hear of it.
+#[tokio::test]
+async fn shutdown_closes_every_listener_at_once() {
+    let mut gate = Gate::start_beside("nginx", METRICS).await;
+    // powgate waits up to 10 s for the body of a submission.
+    let mut submission = TcpStream::connect(gate.addr).await.unwrap();
+    let head = format!(
+        "POST /.powgate/verify HTTP/1.1\r\nHost: {HOST}\r\nContent-Type: application/json\r\n\
+         Content-Length: 2\r\n\r\n"
+    );
+    submission.write_all(head.as_bytes()).await.unwrap();
+    gate.status_when("powgate waits for the body", |status| {
+        status["connections"]["requests_in_flight"] == 1
+    })
+    .await;
+
+    let server = gate.begin_shutdown();
+    let begun = Instant::now();
+    for (listener, addr) in [
+        ("listen", gate.addr),
+        ("forward_auth.listen", gate.check.unwrap()),
+        ("admin_listen", gate.admin),
+        ("metrics_listen", gate.metrics.unwrap()),
+    ] {
+        while TcpStream::connect(addr).await.is_ok() {
+            let elapsed = begun.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "{listener} is open after {elapsed:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    assert!(
+        !server.is_finished(),
+        "powgate did not wait for the submission"
+    );
+
+    // Which still gets its answer.
+    submission.write_all(b"{}").await.unwrap();
+    let head = read_head(&mut submission).await;
+    assert!(head.starts_with("HTTP/1.1 400 "), "{head}");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 #[tokio::test]
 async fn shutdown_closes_upgraded_connections() {
     let mut gate = Gate::start("").await;
@@ -135,7 +188,7 @@ async fn shutdown_closes_upgraded_connections() {
         )
         .await
         .unwrap();
-    let head = crate::support::read_head(&mut stream).await;
+    let head = read_head(&mut stream).await;
     assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
 
     let server = gate.begin_shutdown();

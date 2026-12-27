@@ -867,6 +867,28 @@ async fn shutdown_closes_the_check_listener() {
     assert_nobody_listens(&idle).await;
 }
 
+/// powgate does not end while a check is still arriving: it waits for the rest and answers.
+#[tokio::test]
+async fn shutdown_lets_a_check_finish() {
+    let mut gate = Gate::start_beside("nginx", "").await;
+    let mut asking = TcpStream::connect(gate.check.unwrap()).await.unwrap();
+    let part = "GET / HTTP/1.1\r\nHost: x\r\nX-Original-Method: GET\r\nX-Original-URI: /pa";
+    asking.write_all(part.as_bytes()).await.unwrap();
+    // A connection from which powgate has read nothing yet would be closed at once.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let server = gate.begin_shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!server.is_finished(), "powgate did not wait for the check");
+    asking.write_all(b"ge\r\n\r\n").await.unwrap();
+    let head = read_head(&mut asking).await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Through a front proxy
 // ---------------------------------------------------------------------------

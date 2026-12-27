@@ -954,10 +954,10 @@ powgate is designed to process as little data as possible:
 - **One full address, but never a public one.** If a peer that is not in `trusted_proxies`
   sends `X-Forwarded-For`, or asks for a [check](docs/FORWARD-AUTH.md), from a loopback,
   private or link-local address, powgate logs that address, at most one in 10 minutes,
-  because it is most likely your front proxy. In a
-  local network it can be the device of a user. Apart from this and the networks above,
-  nothing in powgate's log points to a client at the default log level; at `debug` it also
-  contains the addresses that connect to powgate, normally those of your front proxy.
+  because it is most likely your front proxy. In a local network it can be the device of a
+  user. Apart from this and the networks above, nothing in powgate's log points to a client
+  at the default log level; at `debug` it also contains the addresses that connect to
+  powgate, normally those of your front proxy.
 - **Numbers only in the metrics.** `/metrics` and `/status` contain no addresses and no
   networks.
 

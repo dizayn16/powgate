@@ -504,19 +504,40 @@ fn a_front_proxy_that_is_not_set_up_right_is_pointed_out() {
     assert_eq!(powgate.lines(SECRET), [""; 0]);
 }
 
+/// `listen` and the check listener have `limits.max_connections` places each. Whichever is full
+/// says so, but not before, and nothing is said about the other one.
 #[test]
-fn a_full_check_listener_is_logged() {
-    let powgate = Powgate::beside("beside-full", "caddy", "limits: { max_connections: 2 }\n");
-    let addr = powgate.addr("checks for caddy on ");
-    let _held: Vec<TcpStream> = (0..2).map(|_| TcpStream::connect(addr).unwrap()).collect();
-    let line = powgate.wait_for("connection limit");
-    assert!(
-        line.ends_with(
-            "WARN powgate::server: connection limit of forward_auth.listen reached \
-             (limits.max_connections = 2): new connections wait until one closes"
+fn a_full_listener_is_logged() {
+    const CAP: &str = "limits: { max_connections: 2 }\n";
+    let front = Powgate::start("full", CAP);
+    let beside = Powgate::beside("beside-full", "caddy", CAP);
+    for (powgate, listener, limit) in [
+        (&front, " listening on ", "connection limit"),
+        (&beside, " listening on ", "connection limit"),
+        (
+            &beside,
+            "checks for caddy on ",
+            "connection limit of forward_auth.listen",
         ),
-        "{line}"
-    );
+    ] {
+        let warning = format!(
+            "WARN powgate::server: {limit} reached (limits.max_connections = 2): new connections \
+             wait until one closes"
+        );
+        let addr = powgate.addr(listener);
+        let mut first = TcpStream::connect(addr).unwrap();
+        first
+            .write_all(b"GET /.powgate/x HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        // It is answered, so powgate waits for the next connection, and has a place for it.
+        first.read_exact(&mut [0; 12]).unwrap();
+        assert_eq!(powgate.lines(&warning), [""; 0]);
+        let _second = TcpStream::connect(addr).unwrap();
+        let line = powgate.wait_for(&warning);
+        assert!(line.ends_with(&warning), "{line}");
+    }
+    assert_eq!(front.lines("connection limit").len(), 1);
+    assert_eq!(beside.lines("connection limit").len(), 2);
 }
 
 /// One group gets a level of its own with 10 requests at once, and loses it after a second

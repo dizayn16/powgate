@@ -361,6 +361,37 @@ jobs:
           docker compose logs --no-color --no-log-prefix powgate > "$RUNNER_TEMP/powgate.log"
           grep 'asks for a check (forward_auth.listen) but is not in trusted_proxies' "$RUNNER_TEMP/powgate.log"
 
+      # The guide promises that nothing gets through without powgate, not even on a pass route,
+      # and names the status that visitors get. This comes last, because nothing works after it.
+      - name: Without powgate, no request gets through
+        env:
+          STATUS: ${{ matrix.proxy == 'caddy' && '502' || '500' }}
+        run: |
+          answer="$RUNNER_TEMP/answer.txt"
+          # Prints the status of a page, and who has answered.
+          ask() {
+            : > "$answer"
+            status="$(curl --silent --show-error --max-time 10 --output "$answer" \
+              --write-out '%{http_code}' "http://localhost:8080$1")"
+            if grep --quiet --extended-regexp 'powgate demo|"demo"' "$answer"; then
+              echo "$status from the website"
+            else
+              echo "$status from the proxy"
+            fi
+          }
+          both() {
+            for path in / /healthz; do
+              SECONDS=0
+              got="$(ask "$path")"
+              echo "$path: $got, after $SECONDS seconds"
+              test "$got" = "$1"
+            done
+          }
+
+          both "200 from the website"
+          docker compose stop powgate
+          both "$STATUS from the proxy"
+
       - name: Logs
         if: always()
         run: docker compose logs --no-color

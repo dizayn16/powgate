@@ -1008,12 +1008,11 @@ powgate olabildiğince az veri işleyecek şekilde tasarlandı:
 - **Tam adres yalnızca tek bir durumda, o da asla genel (public) bir adres değil.**
   `trusted_proxies` listesinde olmayan bir bağlantı loopback, özel ya da link-local bir
   adresten `X-Forwarded-For` gönderirse ya da powgate'e bir isteği
-  [sorarsa](docs/FORWARD-AUTH.md) powgate bu adresi loglar (en fazla 10 dakikada bir), çünkü bu büyük olasılıkla ön
-  proxy'nizdir. Yerel bir ağda bir kullanıcının cihazı
-  da olabilir.
-  Bunun ve yukarıdaki ağların dışında, varsayılan log seviyesinde powgate'in logunda
-  istemciye işaret eden bir şey yoktur; `debug` seviyesinde powgate'e bağlanan adresler de
-  yazılır, bunlar normalde ön proxy'nizin adresleridir.
+  [sorarsa](docs/FORWARD-AUTH.md) powgate bu adresi loglar (en fazla 10 dakikada bir),
+  çünkü bu büyük olasılıkla ön proxy'nizdir. Yerel bir ağda bir kullanıcının cihazı da
+  olabilir. Bunun ve yukarıdaki ağların dışında, varsayılan log seviyesinde powgate'in
+  logunda istemciye işaret eden bir şey yoktur; `debug` seviyesinde powgate'e bağlanan
+  adresler de yazılır, bunlar normalde ön proxy'nizin adresleridir.
 - **Metriklerde yalnızca sayılar.** `/metrics` ve `/status` içinde ne adres ne de ağ
   bulunur.
 

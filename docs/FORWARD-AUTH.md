@@ -39,8 +39,11 @@ This is what powgate cannot do beside a proxy:
 | Headers that a visitor makes up (`X-Forwarded-User`, `X-Original-URL`, ...) are removed from the request to the application | yes | no: that is up to the proxy |
 | Requests that the proxy does not ask about | there are none | not protected and not counted |
 
-If powgate does not answer, no request gets through in either setup. (Beside a proxy,
-visitors then get a `500` from Traefik and Nginx, and a `502` from Caddy.)
+**If powgate is down, no request gets through in either setup**, not even one for a `pass`
+route. Beside a proxy, visitors then get a `500` from Traefik and Nginx, and a `502` from
+Caddy; CI stops powgate to check that. They get it at once if the proxy can tell that nobody
+is there. If powgate's host does not react at all, the proxy waits before it gives up:
+Traefik up to 30 seconds, Caddy up to 3, and Nginx up to 3 in [the setup below](#nginx).
 
 ## How it works
 
@@ -238,9 +241,10 @@ proxy_set_header X-Forwarded-Host  $host;
 proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
 proxy_set_header X-Forwarded-Proto $scheme;
 
-# Keep the connection to powgate open.
-proxy_http_version 1.1;
-proxy_set_header   Connection "";
+# Keep the connection to powgate open, and give up soon if powgate is down.
+proxy_http_version    1.1;
+proxy_set_header      Connection "";
+proxy_connect_timeout 3s;
 ```
 
 In the `http` block:
@@ -301,6 +305,9 @@ server {
   challenge, again and again. And a location with a `proxy_set_header` of its own takes over
   none from outside: without the file, the headers of the visitor would get through to
   powgate.
+- Do not leave out `proxy_connect_timeout`. Nginx looks up the name of powgate only when it
+  starts. If powgate runs in a container and that has stopped, Nginx goes on asking its old
+  address, where nobody is any more, and every request could wait for 60 seconds, the default.
 - Use `$request_uri` for `X-Original-URI`, which is what the visitor has sent. `$uri` is what
   Nginx makes of it, already decoded.
 - Do not leave out `^~`. Otherwise a location like `~ \.(js|css)$` would take the script and
@@ -329,8 +336,8 @@ together. So the networks of the CDN belong into two places:
 
 Whoever has an address in these networks can claim to be any visitor, so list those of the
 CDN and nothing broader. They could also ask powgate about requests, if they got to
-`forward_auth.listen`: one more reason to let nobody but the proxy connect to it. And with Traefik, do not forget [the middleware](#traefik) that
-deletes made-up headers.
+`forward_auth.listen`: one more reason to let nobody but the proxy connect to it. And with
+Traefik, do not forget [the middleware](#traefik) that deletes made-up headers.
 
 ## Several sites
 
@@ -371,6 +378,7 @@ A browser solves the challenge by itself and shows the page. If it does not work
 |-|-|
 | `403` for every request | The address of the proxy is not in `trusted_proxies`. The log names it, unless it is a public address; `powgate_requests_total` has `outcome="forbidden"`. |
 | `400` for every request, with Nginx `500` | The proxy does not describe its requests as `forward_auth.proxy` says. The log says which header is missing. |
+| `500` for every request with Traefik and Nginx, `502` with Caddy | The proxy cannot reach powgate. Is it running, and does the proxy ask at the address in `forward_auth.listen`? (Nginx names the status of the check in its error log, here `502` or `504`.) |
 | A challenge page without style that never ends | The proxy does not send `/.powgate/` to `listen`, or asks about it. The log says so. |
 | The challenge comes back after it was solved | powgate learns another host or another address of the visitor in the check than at `/.powgate/verify`. Or the browser does not keep the cookie: see `cookie.name` in [CONFIG.md](CONFIG.md#cookie). |
 | `401` instead of the challenge | Traefik: `maxResponseBodySize` is too small. Nginx: `error_page 401` is missing. |
