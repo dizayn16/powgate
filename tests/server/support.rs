@@ -2,6 +2,7 @@
 //! small HTTP clients (hyper for ordinary requests, raw TCP for the rest).
 
 use std::convert::Infallible;
+use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,7 +25,7 @@ use powgate::pow::{self, Challenge, VerifyRequest};
 use powgate::server::Server;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
@@ -716,12 +717,41 @@ pub async fn read_head(stream: &mut TcpStream) -> String {
     String::from_utf8(head).unwrap()
 }
 
-/// A local address that refuses connections: an ephemeral port that was bound and
-/// released again. (A socket that stays bound without listening would reserve the
-/// port, but macOS lets connections to it time out instead of refusing them.)
+/// A local address that refuses every connection at once, until the tests end.
+///
+/// The port stays taken: the kernel may give a free one to a parallel test at any moment,
+/// and then that test's server answers. What takes it is a socket that does not listen. It
+/// is connected elsewhere, because macOS lets connections to a merely bound one time out.
 pub async fn closed_port() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap()
+    let elsewhere = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let connected = socket.connect(elsewhere.local_addr().unwrap());
+    let connected = connected.await.unwrap();
+    let addr = connected.local_addr().unwrap();
+    // Never closed: a guard for the caller to keep could be dropped too early by mistake.
+    std::mem::forget((connected, elsewhere));
+    addr
+}
+
+/// It depends on the operating system whether [`closed_port`] keeps its promises.
+#[tokio::test]
+async fn a_closed_port_refuses_connections_and_stays_taken() {
+    let addr = closed_port().await;
+    let connect = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr));
+    let error = connect.await.expect("no answer").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
+    let error = TcpSocket::new_v4().unwrap().bind(addr).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::AddrInUse);
+}
+
+/// Asserts that nobody listens any more where the server accepted `connection`, which it
+/// has closed since. The end that is still open here keeps the port taken, so that no
+/// parallel test can be listening there now.
+pub async fn assert_nobody_listens(connection: &TcpStream) {
+    let addr = connection.peer_addr().unwrap();
+    let error = TcpStream::connect(addr).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
 }
 
 /// Waits until the server closes `stream` (reading and discarding whatever it still

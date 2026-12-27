@@ -11,9 +11,9 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::scrape::Scrape;
 use crate::support::{
-    ALWAYS, Connection, Gate, HOST, METRICS, Upstream, api, challenge_json, closed_port, group,
-    mint_token, navigation, now, open_tunnel, raw, read_head, request, send, solve,
-    time_until_closed, verify_request, yaml,
+    ALWAYS, Connection, Gate, HOST, METRICS, Upstream, api, assert_nobody_listens, challenge_json,
+    closed_port, group, mint_token, navigation, now, open_tunnel, raw, read_head, request, send,
+    solve, time_until_closed, verify_request, yaml,
 };
 
 const REQUESTS: &str = "powgate_requests_total";
@@ -949,7 +949,7 @@ async fn shutdown_closes_the_metrics_listener() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(TcpStream::connect(metrics).await.is_err());
+    assert_nobody_listens(&silent).await;
 }
 
 /// Clients that send a request and close the connection before powgate has read it.

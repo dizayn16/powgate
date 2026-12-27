@@ -8,7 +8,7 @@ use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
-use crate::support::{Gate, api, request, send, time_until_closed};
+use crate::support::{Gate, api, assert_nobody_listens, request, send, time_until_closed};
 
 const TIMEOUTS: &str = "timeouts:\n  header_read: 1s\n  idle: 3s\n";
 
@@ -86,19 +86,32 @@ async fn shutdown_lets_requests_in_flight_finish() {
     let in_flight = tokio::spawn(send(addr, api("/slow?ms=1500", &[])));
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // An idle keep-alive connection is closed at once.
-    let mut idle = TcpStream::connect(addr).await.unwrap();
-    idle.write_all(b"GET /.powgate/favicon.svg HTTP/1.1\r\nHost: app.example\r\n\r\n")
-        .await
-        .unwrap();
-    let mut buffer = vec![0u8; 4096];
-    let n = idle.read(&mut buffer).await.unwrap();
-    assert!(n > 0);
+    // Idle keep-alive connections are closed at once.
+    let mut idle = Vec::new();
+    for (listener, request) in [
+        (
+            addr,
+            "GET /.powgate/favicon.svg HTTP/1.1\r\nHost: app.example\r\n\r\n",
+        ),
+        (
+            gate.admin,
+            "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        ),
+    ] {
+        let mut stream = TcpStream::connect(listener).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut buffer = vec![0u8; 4096];
+        let n = stream.read(&mut buffer).await.unwrap();
+        assert!(n > 0);
+        idle.push(stream);
+    }
 
     let started = Instant::now();
     let server = gate.begin_shutdown();
-    let closed = time_until_closed(&mut idle).await;
-    assert!(closed < Duration::from_secs(1), "{closed:?}");
+    for stream in &mut idle {
+        let closed = time_until_closed(stream).await;
+        assert!(closed < Duration::from_secs(1), "{closed:?}");
+    }
 
     // The request in flight still gets its response.
     let reply = in_flight.await.unwrap();
@@ -106,9 +119,9 @@ async fn shutdown_lets_requests_in_flight_finish() {
     server.await.unwrap().unwrap();
     assert!(started.elapsed() < Duration::from_secs(5));
 
-    // Nothing listens any more.
-    assert!(TcpStream::connect(addr).await.is_err());
-    assert!(TcpStream::connect(gate.admin).await.is_err());
+    for stream in &idle {
+        assert_nobody_listens(stream).await;
+    }
 }
 
 #[tokio::test]
