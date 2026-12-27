@@ -645,32 +645,11 @@ scrape_configs:
 (9090 is also the default port of Prometheus itself. If both run on one machine, give one
 of them another port.)
 
-Three alerts to begin with:
-
-```yaml
-# A rule file of Prometheus.
-groups:
-  - name: powgate
-    rules:
-      # The gate is closed for everyone, on the whole site or on a route with levels of its
-      # own: an attack, or thresholds that are too low.
-      - alert: PowgateGateClosed
-        expr: >
-          max by (instance) (powgate_protection_level) > 0
-          and on (instance) powgate_mode{mode="auto"} == 1
-        for: 1m
-      # The application is in trouble: for 100 answers there are more than 5 requests that
-      # got none (502 or 504 from powgate).
-      - alert: PowgateUpstreamErrors
-        expr: >
-          sum by (instance) (rate(powgate_upstream_errors_total[5m]))
-          > 0.05 * sum by (instance) (rate(powgate_upstream_responses_total[5m]))
-        for: 5m
-      # Connections are running out. At the limit, new visitors have to wait.
-      - alert: PowgateConnectionsNearLimit
-        expr: powgate_connections > 0.8 * powgate_connections_limit
-        for: 5m
-```
+Three alerts to begin with are in
+[`examples/compose/alerts.yml`](examples/compose/alerts.yml): the gate is closed for
+everyone, the application does not answer, and connections are running out. The
+[demo](examples/compose/README.md#watch-it-in-prometheus) has a Prometheus that uses them,
+so you can watch them during an attack on your own computer.
 
 `/healthz` answers as long as powgate itself runs; it says nothing about your application.
 

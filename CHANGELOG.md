@@ -47,10 +47,12 @@ Before 1.0, minor versions may change the configuration, the wire protocol and t
 - `GET`/`HEAD /metrics` in the Prometheus text format: every request on a non-reserved path
   by the action of its route and its outcome, solution submissions, answers and errors of
   the upstream, the protection levels and rates of every engine, connections, tunnels and
-  requests in flight next to their limits, and the keys of the rate limiters.
+  requests in flight next to their limits, and the keys of the rate limiters. Three alerts
+  to begin with are in `examples/compose/alerts.yml`.
 - `metrics_listen` (new, default `null`): a listener on any address that serves only
   `/metrics` and `/healthz`, for a Prometheus or a probe in another container. It has no
   authentication; keep it in a private network. The admin API serves `/metrics` as well.
+  The demo has an optional Prometheus that reads it.
 - A warning in the log, at most once in 10 minutes, when a peer that is not in
   `trusted_proxies` sends `X-Forwarded-For` from a loopback, private, shared, link-local
   or unique local address: most likely that is the front proxy, and without the entry all

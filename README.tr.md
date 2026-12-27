@@ -677,32 +677,11 @@ scrape_configs:
 (9090, Prometheus'un kendi varsayılan portudur. İkisi aynı makinede çalışıyorsa birine
 başka bir port verin.)
 
-Başlangıç için üç alarm:
-
-```yaml
-# Prometheus kural dosyası.
-groups:
-  - name: powgate
-    rules:
-      # Koruma, sitenin tamamında ya da kendi seviyeleri olan bir rotada herkes için
-      # devrede: ya bir saldırı var ya da eşikler fazla düşük.
-      - alert: PowgateGateClosed
-        expr: >
-          max by (instance) (powgate_protection_level) > 0
-          and on (instance) powgate_mode{mode="auto"} == 1
-        for: 1m
-      # Uygulama zorda: her 100 yanıta karşılık yanıt alamayan 5'ten çok istek var
-      # (powgate bunlara 502 ya da 504 döner).
-      - alert: PowgateUpstreamErrors
-        expr: >
-          sum by (instance) (rate(powgate_upstream_errors_total[5m]))
-          > 0.05 * sum by (instance) (rate(powgate_upstream_responses_total[5m]))
-        for: 5m
-      # Bağlantı sınırına yaklaşılıyor. Sınıra ulaşınca yeni ziyaretçiler bekler.
-      - alert: PowgateConnectionsNearLimit
-        expr: powgate_connections > 0.8 * powgate_connections_limit
-        for: 5m
-```
+Başlangıç için üç alarm [`examples/compose/alerts.yml`](examples/compose/alerts.yml)
+dosyasında hazır: koruma herkes için devrede, uygulama yanıt vermiyor, bağlantı sınırına
+yaklaşılıyor. [Demoda](examples/compose/README.md#watch-it-in-prometheus) (İngilizce) bu
+dosyayı kullanan bir Prometheus da vardır; böylece alarmları kendi bilgisayarınızda bir
+saldırı sırasında izleyebilirsiniz.
 
 `/healthz`, powgate'in kendisi çalıştığı sürece yanıt verir; uygulamanız hakkında bir şey
 söylemez.

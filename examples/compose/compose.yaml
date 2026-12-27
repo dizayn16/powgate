@@ -1,11 +1,12 @@
 # A small website behind Caddy and powgate, and two attackers to try it out.
 # README.md in this directory explains what you see.
 #
-#   docker compose up                 start the website: http://localhost:8080
-#   docker compose run --rm flood     attack it from one client
-#   docker compose run --rm swarm     attack it from a hundred networks
-#   docker compose run --rm watch     watch powgate's gate
-#   docker compose down               stop it and remove the containers
+#   docker compose up                      start the website: http://localhost:8080
+#   docker compose run --rm flood          attack it from one client
+#   docker compose run --rm swarm          attack it from a hundred networks
+#   docker compose run --rm watch          watch powgate's gate
+#   docker compose up --wait prometheus    watch it in Prometheus: http://localhost:9090
+#   docker compose --profile metrics down  stop everything and remove the containers
 #
 #                        flood
 #                          |
@@ -23,7 +24,7 @@ x-locked-down: &locked-down
 
 x-python: &python
   <<: *locked-down
-  image: python:3.14.11-alpine3.25
+  image: python:3.15.3-alpine3.25
   user: "65532:65532"  # nobody in particular; the image would use root
 
 services:
@@ -32,7 +33,7 @@ services:
     image: caddy:2.11.9-alpine
     user: "65532:65532"
     ports:
-      # The only way in from outside, and only from this computer. Leave the 127.0.0.1:
+      # The only way to the website, and only from this computer. Leave the 127.0.0.1:
       # without it, Docker opens the port to your whole network.
       - "127.0.0.1:${DEMO_PORT:-8080}:8080"
     volumes:
@@ -104,6 +105,32 @@ services:
       - ./watch.py:/demo/watch.py:ro,z
     # Shares powgate's network namespace, the only place where its admin API answers.
     network_mode: "service:powgate"
+
+  # Not part of "docker compose up" either, to keep the first start short: its image is a
+  # download of about 120 MB. Start it with "docker compose up --wait prometheus".
+
+  prometheus:
+    <<: *locked-down
+    image: prom/prometheus:v3.17.0  # does not use root
+    profiles: [metrics]
+    ports:
+      # Only from this computer, like the website: there is no password.
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro,z
+      - ./alerts.yml:/etc/prometheus/alerts.yml:ro,z
+      # Its records are kept in memory and are gone when it stops. The mode lets a user
+      # other than root write there.
+      - { type: tmpfs, target: /prometheus, tmpfs: { mode: 0o1777 } }
+    networks:
+      - visitors  # the others are internal, and Docker publishes no ports there
+      - proxy     # the way to powgate
+    depends_on: [powgate]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
 
 # powgate treats all clients in one /24 network as one group. Docker usually lets your
 # browser in from the first address of "visitors", so the attackers need networks of

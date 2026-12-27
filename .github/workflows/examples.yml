@@ -47,6 +47,7 @@ jobs:
     timeout-minutes: 20
     env:
       SITE: http://localhost:8080
+      PROMETHEUS: http://localhost:9090
     steps:
       - uses: actions/checkout@v7
         with:
@@ -55,7 +56,7 @@ jobs:
       - name: The Compose file is valid
         run: |
           docker compose version
-          docker compose --profile attack --profile watch config --quiet
+          docker compose --profile attack --profile watch --profile metrics config --quiet
 
       - name: Build
         run: docker compose build
@@ -70,6 +71,10 @@ jobs:
             echo "::error file=examples/compose/Caddyfile::run \"caddy fmt\" on it"
             exit 1
           fi
+
+      # Next to the running demo, as its README says.
+      - name: Start Prometheus
+        run: docker compose up --wait --wait-timeout 60 prometheus
 
       - name: The page arrives, without a challenge and without a cookie
         run: |
@@ -142,6 +147,36 @@ jobs:
           done
           test "$(visit)" = 200
 
+      - name: Prometheus reads the metrics and has seen the swarm
+        run: |
+          in_prometheus() { docker compose exec -T prometheus "$@"; }
+          in_prometheus promtool check config /etc/prometheus/prometheus.yml
+          in_prometheus wget -q -O - http://powgate:9091/metrics > "$RUNNER_TEMP/metrics.txt"
+          grep '^powgate_build_info' "$RUNNER_TEMP/metrics.txt"
+          in_prometheus promtool check metrics < "$RUNNER_TEMP/metrics.txt"
+
+          # Prints the answer to a query and fails if it is empty. The queries look back in
+          # time: the gate is open again, and a single scrape may have failed.
+          returns_something() {
+            local answer
+            answer="$(curl --silent --show-error --max-time 10 --get "$PROMETHEUS/api/v1/query" \
+              --data-urlencode "query=$1")"
+            jq --compact-output --arg query "$1" '{$query, answer: (.data.result // .)}' <<< "$answer"
+            jq --exit-status '.data.result | length > 0' <<< "$answer" > /dev/null
+          }
+          returns_something 'max_over_time(up{job="powgate"}[1m]) == 1'
+          returns_something 'max_over_time(powgate_requests_total{outcome="challenged"}[1m]) > 1000'
+          returns_something 'max_over_time(ALERTS{alertname="PowgateGateClosed"}[10m])'
+
+          rules="$(curl --silent --show-error --fail --max-time 10 "$PROMETHEUS/api/v1/rules" \
+            | jq '[.data.groups[].rules[] | {name, health, lastError, query}]')"
+          jq --compact-output '.[]' <<< "$rules"
+          jq --exit-status 'map(.health) == ["ok", "ok", "ok"]' <<< "$rules"
+          # Nothing in the demo gets near the limit of connections. So turn the condition of
+          # that alert around, to see that it compares two metrics that exist.
+          near_limit="$(jq --raw-output '.[] | select(.name == "PowgateConnectionsNearLimit").query' <<< "$rules")"
+          returns_something "last_over_time((${near_limit/>/<=})[1m:])"
+
       - name: A flood from one client does not bother a visitor
         run: |
           log="$RUNNER_TEMP/flood.log"
@@ -173,12 +208,50 @@ jobs:
           jq --compact-output '.global | {level, counted, sources}' <<< "$status"
           jq --exit-status '.global.level == 0 and .global.sources.gated == 1' <<< "$status"
 
+      # The last check, because the website is gone for a while.
+      - name: An alert reports that the website is down
+        run: |
+          docker compose stop app
+          # The alert compares the errors with all answers of the last five minutes, so go on
+          # until there are enough of them. "/healthz" is a "pass" route: on "/", that many
+          # requests would close the gate.
+          deadline=$((SECONDS + 60))
+          until curl --silent --show-error --max-time 10 --get "$PROMETHEUS/api/v1/query" \
+            --data-urlencode 'query=ALERTS{alertname="PowgateUpstreamErrors"}' \
+            | jq --compact-output --exit-status '.data.result[]'; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::no alert a minute after the website was stopped"
+              exit 1
+            fi
+            curl --silent --parallel --parallel-max 50 --max-time 20 --output /dev/null \
+              --write-out '%{http_code}\n' "$SITE/healthz?[1-50]" | sort | uniq -c || true
+            sleep 2
+          done
+          docker compose start app
+          curl --silent --show-error --fail --max-time 10 --retry 30 --retry-delay 1 \
+            --retry-max-time 60 --output /dev/null "$SITE/"
+
+      - name: What Prometheus says
+        if: failure()
+        run: |
+          for what in targets rules alerts; do
+            curl --silent --show-error --max-time 10 "$PROMETHEUS/api/v1/$what" | jq . || true
+          done
+          for query in powgate_protection_level 'sum by (outcome) (powgate_requests_total) > 0' \
+            'rate(powgate_upstream_errors_total[5m])' 'rate(powgate_upstream_responses_total[5m])'; do
+            echo "$query"
+            curl --silent --show-error --max-time 10 --get "$PROMETHEUS/api/v1/query" \
+              --data-urlencode "query=$query" | jq --compact-output '.data.result[]' || true
+          done
+
       - name: Logs
         if: always()
-        run: docker compose logs --no-color
+        run: docker compose --profile metrics logs --no-color
 
       # The profiles and --remove-orphans include an attacker that still runs because its
       # step failed.
       - name: Stop and clean up
         if: always()
-        run: docker compose --profile attack --profile watch down --volumes --remove-orphans
+        run: >
+          docker compose --profile attack --profile watch --profile metrics
+          down --volumes --remove-orphans
