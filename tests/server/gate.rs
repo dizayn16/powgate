@@ -1,11 +1,11 @@
 //! The gate (PROTOCOL.md §7.3 to §7.7): challenge page, verification flow, token
 //! binding, `429` refusals, routes, rate limits and adaptive escalation.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::support::{
-    ALWAYS, Gate, Reply, api, challenge_json, challenge_text, navigation, now, request, send,
-    solve, verify_request,
+    ALWAYS, Connection, Gate, Reply, api, challenge_json, challenge_text, group, navigation, now,
+    request, send, solve, verify_request,
 };
 use http::StatusCode;
 
@@ -412,31 +412,29 @@ async fn mode_off_never_challenges() {
     );
 }
 
-/// Sends `count` requests concurrently, each on its own connection.
-async fn burst(gate: &Gate, path: &str, count: usize) -> Vec<StatusCode> {
+/// Sends `count` requests concurrently, each on its own connection and from a client
+/// group of its own: load that no group is to blame for.
+async fn distributed_load(gate: &Gate, path: &str, count: usize) {
     let mut tasks = tokio::task::JoinSet::new();
-    for _ in 0..count {
-        tasks.spawn(send(gate.addr, api(path, &CLIENT)));
+    for i in 0..count {
+        let client = group(i);
+        let request = api(path, &[("x-forwarded-for", client.as_str())]);
+        tasks.spawn(send(gate.addr, request));
     }
-    let mut statuses = Vec::new();
     while let Some(reply) = tasks.join_next().await {
-        statuses.push(reply.unwrap().status);
+        reply.unwrap();
     }
-    statuses
 }
 
-/// Polls until a non-navigation request is refused, or panics after `limit`.
-async fn wait_until_gated(gate: &Gate, path: &str, limit: Duration) -> Duration {
-    let started = Instant::now();
-    loop {
-        let reply = gate.send(api(path, &CLIENT)).await;
-        if reply.status == StatusCode::TOO_MANY_REQUESTS {
-            reply.assert_error(StatusCode::TOO_MANY_REQUESTS, "challenge_required");
-            return started.elapsed();
-        }
-        assert!(started.elapsed() < limit, "the gate did not close");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+/// Asserts that a visitor who has sent nothing before is challenged on `path`;
+/// returns the difficulty.
+async fn assert_gated(gate: &Gate, path: &str) -> u64 {
+    gate.send(api(path, &CLIENT))
+        .await
+        .assert_error(StatusCode::TOO_MANY_REQUESTS, "challenge_required");
+    let page = gate.send(navigation(path, &CLIENT)).await;
+    assert_eq!(page.status, StatusCode::SERVICE_UNAVAILABLE);
+    challenge_json(&page.text())["bits"].as_u64().unwrap()
 }
 
 #[tokio::test]
@@ -445,18 +443,41 @@ async fn load_raises_the_level() {
         "adaptive:\n  window: 1s\n  cooldown: 1h\n  levels:\n    - { bits: 8, rps: 20 }\n",
     )
     .await;
-    let statuses = burst(&gate, "/", 60).await;
-    assert!(statuses.iter().all(|status| *status == StatusCode::OK));
-
-    wait_until_gated(&gate, "/", Duration::from_secs(5)).await;
-    assert_eq!(
-        gate.send(navigation("/", &CLIENT)).await.status,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    let status = gate.status().await;
-    assert_eq!(status["global"]["level"], 1);
+    assert_eq!(gate.send(api("/", &CLIENT)).await.status, StatusCode::OK);
+    distributed_load(&gate, "/", 60).await;
+    let status = gate
+        .status_when("the level rises", |status| status["global"]["level"] == 1)
+        .await;
     assert_eq!(status["global"]["bits"], 8);
     assert_eq!(status["global"]["required"]["level"], 1);
+    assert_eq!(status["global"]["sources"]["gated"], 0, "{status}");
+    // For everyone.
+    assert_eq!(assert_gated(&gate, "/").await, 8);
+}
+
+/// The upstream's name is looked up on tokio's blocking thread pool. When these lookups
+/// hang, the level must rise all the same.
+#[test]
+fn ticks_do_not_wait_for_the_blocking_pool() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let hanging = runtime.spawn_blocking(move || released.recv());
+    runtime.block_on(async {
+        let gate = Gate::start(
+            "adaptive:\n  window: 1s\n  cooldown: 1h\n  levels:\n    - { bits: 8, rps: 20 }\n",
+        )
+        .await;
+        distributed_load(&gate, "/", 60).await;
+        gate.status_when("the level rises", |status| status["global"]["level"] == 1)
+            .await;
+    });
+    assert!(!hanging.is_finished());
+    drop(release);
 }
 
 #[tokio::test]
@@ -465,30 +486,34 @@ async fn upstream_404s_raise_the_level() {
         "adaptive:\n  window: 1s\n  cooldown: 1h\n  levels:\n    - { bits: 8, not_found_per_sec: 10 }\n",
     )
     .await;
-    let statuses = burst(&gate, "/missing", 40).await;
-    assert!(
-        statuses
-            .iter()
-            .all(|status| *status == StatusCode::NOT_FOUND)
-    );
-    wait_until_gated(&gate, "/", Duration::from_secs(5)).await;
+    distributed_load(&gate, "/missing", 40).await;
+    let status = gate
+        .status_when("the level rises", |status| status["global"]["level"] == 1)
+        .await;
+    assert_eq!(status["global"]["sources"]["gated"], 0, "{status}");
+    assert_gated(&gate, "/").await;
 }
 
 #[tokio::test]
 async fn pass_and_ratelimit_traffic_does_not_count() {
     let gate = Gate::start(
-        "adaptive:\n  window: 1s\n  cooldown: 1h\n  levels:\n    - { bits: 8, rps: 5 }\n\
+        "adaptive:\n  window: 10s\n  cooldown: 1h\n  levels:\n    - { bits: 8, rps: 1 }\n\
          routes:\n  - { prefix: \"/hooks/\", action: pass }\n  \
          - { prefix: \"/api/\", action: ratelimit, per_ip_rps: 1000, burst: 1000 }\n",
     )
     .await;
-    burst(&gate, "/hooks/x", 30).await;
-    burst(&gate, "/api/x", 30).await;
-    burst(&gate, "/.powgate/challenge.css", 30).await;
+    let mut one_client = Connection::open(gate.addr).await;
+    for path in ["/hooks/x", "/api/x", "/.powgate/challenge.css"] {
+        distributed_load(&gate, path, 30).await;
+        for _ in 0..30 {
+            one_client.send(api(path, &CLIENT)).await;
+        }
+    }
     tokio::time::sleep(Duration::from_millis(2500)).await;
     let status = gate.status().await;
     assert_eq!(status["global"]["level"], 0, "{status}");
     assert_eq!(status["global"]["rps"], 0.0, "{status}");
+    assert_eq!(status["global"]["sources"]["tracked"], 0, "{status}");
     assert_eq!(gate.send(api("/", &CLIENT)).await.status, StatusCode::OK);
 }
 
@@ -499,22 +524,24 @@ async fn route_engine_only_gates_its_route() {
          action: challenge\n    adaptive:\n      levels:\n        - { bits: 9, rps: 10 }\n",
     )
     .await;
-    burst(&gate, "/search?q=1", 40).await;
-    wait_until_gated(&gate, "/search", Duration::from_secs(5)).await;
+    distributed_load(&gate, "/search?q=1", 40).await;
+    let status = gate
+        .status_when("the route's level rises", |status| {
+            status["routes"][0]["level"] == 1
+        })
+        .await;
+    let route = &status["routes"][0];
+    assert_eq!(route["index"], 0);
+    assert_eq!(route["prefix"], "/search");
+    assert_eq!(route["required"]["bits"], 9);
+    assert_eq!(route["sources"]["gated"], 0, "{status}");
+    assert_eq!(status["global"]["level"], 0);
+    assert_eq!(assert_gated(&gate, "/search").await, 9);
     // Other paths stay open: the global engine's threshold (200 rps) is far away.
     assert_eq!(
         gate.send(api("/other", &CLIENT)).await.status,
         StatusCode::OK
     );
-    let page = gate.send(navigation("/search", &CLIENT)).await;
-    assert_eq!(challenge_json(&page.text())["bits"], 9);
-    let status = gate.status().await;
-    let route = &status["routes"][0];
-    assert_eq!(route["index"], 0);
-    assert_eq!(route["prefix"], "/search");
-    assert_eq!(route["level"], 1);
-    assert_eq!(route["required"]["bits"], 9);
-    assert_eq!(status["global"]["level"], 0);
 }
 
 #[tokio::test]

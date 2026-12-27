@@ -77,6 +77,10 @@ fn check_config(path: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // A warning is no error: neither stdout nor the status depends on it.
+    for warning in config.client_group_notes().warnings {
+        eprintln!("{}: warning: {warning}", path.display());
+    }
     match config.load_secret() {
         Ok(loaded) => {
             let secret = match loaded.source {

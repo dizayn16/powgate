@@ -39,7 +39,7 @@ use serde::de::{Deserializer, IgnoredAny};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
-use crate::adaptive::Mode;
+use crate::adaptive::{MAX_SOURCE_SHARE, Mode};
 use crate::policy;
 use crate::pow::{MAX_BITS, MIN_BITS};
 use crate::token::parse_canonical_decimal;
@@ -93,6 +93,106 @@ pub struct Config {
     pub allowlist: Vec<IpNet>,
     /// Network timeouts.
     pub timeouts: TimeoutsConfig,
+}
+
+/// What the thresholds mean for a single client group, in words
+/// ([`Config::client_group_notes`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientGroupNotes {
+    /// One line for every adaptive engine that has a `source_share`.
+    pub info: Vec<String>,
+    /// Thresholds that ordinary visitors reach, and what to change about them.
+    pub warnings: Vec<String>,
+}
+
+/// A browser can need this many requests for a single page.
+const REQUESTS_OF_A_PAGE: f64 = 100.0;
+
+impl Config {
+    /// The name of an adaptive engine in log lines: that of the global one (`None`) or
+    /// of a route's.
+    pub(crate) fn engine_name(&self, route: Option<usize>) -> String {
+        match route.map(|index| (index, self.routes.get(index))) {
+            None => "global".to_owned(),
+            Some((index, Some(route))) => format!("route {index} ({})", route.prefix),
+            Some((index, None)) => format!("route {index}"),
+        }
+    }
+
+    /// From which rates on a client group gets a protection level of its own, and
+    /// warnings if ordinary visitors get there: for the log at startup and for
+    /// `--check-config`.
+    ///
+    /// The number of events "at once" is `source_share × threshold × window`: a group
+    /// that was silent before is gated by the event that reaches it.
+    pub fn client_group_notes(&self) -> ClientGroupNotes {
+        let mut engines = vec![(None, &self.adaptive)];
+        for (index, route) in self.routes.iter().enumerate() {
+            if let RouteAction::Challenge {
+                adaptive: Some(engine),
+            } = &route.action
+            {
+                engines.push((Some(index), engine));
+            }
+        }
+        // For people: no digits that only come from floating-point arithmetic.
+        let rounded = |number: f64| (number * 1000.0).round() / 1000.0;
+        let mut notes = ClientGroupNotes::default();
+        for (route, engine) in engines {
+            let Some(share) = engine.source_share else {
+                continue;
+            };
+            let name = self.engine_name(route);
+            let window = engine.window.as_secs();
+            // The lowest threshold need not be that of level 1.
+            let lowest = |threshold: fn(&Level) -> Option<f64>| {
+                engine.levels.iter().filter_map(threshold).reduce(f64::min)
+            };
+            let rps = lowest(|level| level.rps);
+            let not_found = lowest(|level| level.not_found_per_sec);
+            let mut rates = Vec::new();
+            for (key, events, threshold) in [
+                ("rps", "requests", rps),
+                ("not_found_per_sec", "upstream 404s", not_found),
+            ] {
+                let Some(threshold) = threshold else {
+                    continue;
+                };
+                let per_sec = rounded(share * threshold);
+                let at_once = rounded(share * threshold * window as f64);
+                rates.push(format!("{per_sec} {events}/s ({at_once} at once)"));
+
+                let numbers =
+                    format!("source_share {share} x {key} {threshold} x window {window} s");
+                let problem = if at_once <= 1.0 {
+                    let first = match key {
+                        "rps" => "from its first request on",
+                        _ => "after its first upstream 404",
+                    };
+                    format!(
+                        "every client group is challenged {first} ({numbers} = {at_once} at once)"
+                    )
+                } else if at_once < REQUESTS_OF_A_PAGE && key == "rps" && route.is_none() {
+                    format!(
+                        "a client group is challenged by itself from {at_once} requests at once on \
+                         ({numbers}), but a browser can need {REQUESTS_OF_A_PAGE} for a single page: \
+                         ordinary visitors would be challenged in the middle of one"
+                    )
+                } else {
+                    continue;
+                };
+                notes.warnings.push(format!(
+                    "{name}: {problem}. Raise {key}, window or source_share, or set \
+                     source_share: null"
+                ));
+            }
+            notes.info.push(format!(
+                "{name}: a client group gets a protection level of its own from {} on",
+                rates.join(" or ")
+            ));
+        }
+        notes
+    }
 }
 
 /// The upstream origin (`upstream:` key). v0.1 supports `http://` only.
@@ -159,7 +259,8 @@ impl Default for ChallengeConfig {
 }
 
 /// `limits:` block. Every limiter is keyed by an integer and holds at most
-/// `max_keys` keys (see [`crate::ratelimit`]).
+/// `max_keys` keys (see [`crate::ratelimit`]), and so does the table of client groups
+/// of every adaptive engine (see [`crate::adaptive`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LimitsConfig {
     /// Sustained requests per second allowed per verified token. Default 50.
@@ -174,8 +275,9 @@ pub struct LimitsConfig {
     /// `POST /.powgate/verify` attempts per IP block per minute (also the burst).
     /// Default 300.
     pub verify_per_ip_per_min: NonZeroU32,
-    /// Most keys one limiter holds before new keys share its overflow bucket.
-    /// Default 100 000, range 1..=10 000 000.
+    /// Most keys one limiter holds before new keys share its overflow bucket, and
+    /// most client groups one adaptive engine measures separately. Default 100 000,
+    /// range 1..=10 000 000.
     pub max_keys: NonZeroUsize,
     /// Most connections the proxy listener serves at once (upgraded connections
     /// included; the admin listener is not counted). At the limit powgate stops
@@ -190,8 +292,9 @@ pub struct LimitsConfig {
     /// Most upgraded connections of one IP block at once. Default 256, range
     /// 1..=1 000 000.
     pub per_block_tunnels: NonZeroUsize,
-    /// IPv6 prefix length at which clients are grouped for `per_block_in_flight`
-    /// and `per_block_tunnels` (IPv4 clients are grouped by `cookie.ipv4_prefix`).
+    /// IPv6 prefix length at which clients are grouped for `per_block_in_flight`,
+    /// `per_block_tunnels` and `adaptive.source_share` (IPv4 clients are grouped by
+    /// `cookie.ipv4_prefix`).
     /// Independent of `cookie.ipv6_prefix`: one site's /48 holds 65 536 /64s, so
     /// counting per /64 would let a single allocation take every place. Default 48,
     /// range 32..=64.
@@ -260,6 +363,11 @@ pub struct AdaptiveConfig {
     /// Factor of the calm rule (see [`crate::adaptive`]): a rate counts as calm
     /// below `hysteresis ×` its threshold. Default 0.7, range `0 < hysteresis <= 1`.
     pub hysteresis: f64,
+    /// The share of every threshold at which one client group gets a level of its
+    /// own, instead of raising the level for everyone (see [`crate::adaptive`]);
+    /// `None` (YAML `null`) measures all traffic together only. Default 0.25, range
+    /// `0 < source_share <= 0.5` ([`MAX_SOURCE_SHARE`]).
+    pub source_share: Option<f64>,
     /// Upper bound for every `bits` value (global and route levels). Default 22,
     /// range [`crate::pow::MIN_BITS`]..=[`crate::pow::MAX_BITS`]. Routes inherit the
     /// global value; it cannot be set per route.
@@ -275,6 +383,7 @@ impl Default for AdaptiveConfig {
             window: Duration::from_secs(10),
             cooldown: Duration::from_secs(5 * 60),
             hysteresis: 0.7,
+            source_share: Some(0.25),
             max_bits: 22,
             levels: vec![
                 Level {
@@ -454,8 +563,8 @@ pub enum RouteAction {
     /// Protect with the proof-of-work gate.
     Challenge {
         /// The route's own adaptive engine, if the route has an `adaptive:` block.
-        /// `window`, `cooldown` and `hysteresis` are inherited from the global block
-        /// when absent; `max_bits` is always the global value.
+        /// `window`, `cooldown`, `hysteresis` and `source_share` are inherited from the
+        /// global block when absent; `max_bits` is always the global value.
         adaptive: Option<AdaptiveConfig>,
     },
 }
@@ -820,8 +929,10 @@ fn yaml_options() -> serde_saphyr::Options {
 /// A YAML key that is absent, explicitly null (`~`, `null` or no value), or set.
 ///
 /// Every raw field uses this type, so that the validation decides what null
-/// means: only `admin_listen`, `secret_file`, `limits.per_block_rps` and
-/// `limits.per_block_burst` accept it (their documented type includes null).
+/// means: only `admin_listen`, `secret_file`, `limits.per_block_rps`,
+/// `limits.per_block_burst`, `adaptive.source_share` (global and per route),
+/// `timeouts.upload_min_rate` and `timeouts.upload` accept it (their documented type
+/// includes null).
 #[derive(Default)]
 enum Slot<T> {
     #[default]
@@ -927,6 +1038,7 @@ struct RawAdaptive {
     window: Slot<String>,
     cooldown: Slot<String>,
     hysteresis: Slot<f64>,
+    source_share: Slot<f64>,
     max_bits: Slot<i64>,
     levels: Slot<Vec<RawLevel>>,
 }
@@ -939,6 +1051,7 @@ struct RawRouteAdaptive {
     window: Slot<String>,
     cooldown: Slot<String>,
     hysteresis: Slot<f64>,
+    source_share: Slot<f64>,
     max_bits: Slot<IgnoredAny>,
     levels: Slot<Vec<RawLevel>>,
 }
@@ -1139,6 +1252,24 @@ fn hysteresis(key: &str, value: f64) -> Result<f64, ConfigError> {
             key,
             format!("{value} must be above 0 and at most 1"),
         ))
+    }
+}
+
+/// `0 < source_share <= 0.5` (NaN fails both comparisons). `null` turns it off,
+/// whereas an absent key gives `default`.
+fn source_share(
+    slot: Slot<f64>,
+    key: &str,
+    default: Option<f64>,
+) -> Result<Option<f64>, ConfigError> {
+    match slot {
+        Slot::Absent => Ok(default),
+        Slot::Null => Ok(None),
+        Slot::Value(share) if share > 0.0 && share <= MAX_SOURCE_SHARE => Ok(Some(share)),
+        Slot::Value(share) => Err(invalid(
+            key,
+            format!("{share} must be above 0 and at most {MAX_SOURCE_SHARE}, or null"),
+        )),
     }
 }
 
@@ -1602,6 +1733,11 @@ fn global_adaptive(slot: Slot<RawAdaptive>) -> Result<AdaptiveConfig, ConfigErro
         Some(v) => hysteresis("adaptive.hysteresis", v)?,
         None => defaults.hysteresis,
     };
+    let source_share = source_share(
+        raw.source_share,
+        "adaptive.source_share",
+        defaults.source_share,
+    )?;
     let max_bits = match raw.max_bits.value("adaptive.max_bits")? {
         Some(v) => int_in("adaptive.max_bits", v, MIN_BITS.into(), MAX_BITS.into())?,
         None => defaults.max_bits,
@@ -1626,6 +1762,7 @@ fn global_adaptive(slot: Slot<RawAdaptive>) -> Result<AdaptiveConfig, ConfigErro
         window,
         cooldown,
         hysteresis,
+        source_share,
         max_bits,
         levels,
     })
@@ -1661,6 +1798,11 @@ fn route_adaptive(
         Some(v) => hysteresis(&child(key, "hysteresis"), v)?,
         None => global.hysteresis,
     };
+    let source_share = source_share(
+        raw.source_share,
+        &child(key, "source_share"),
+        global.source_share,
+    )?;
     let levels_key = child(key, "levels");
     let levels = match raw.levels.value(&levels_key)? {
         Some(raw_levels) => levels(&levels_key, raw_levels, global.max_bits)?,
@@ -1670,6 +1812,7 @@ fn route_adaptive(
         window,
         cooldown,
         hysteresis,
+        source_share,
         max_bits: global.max_bits,
         levels,
     })
@@ -2084,6 +2227,7 @@ mod tests {
         assert_eq!(a.window, Duration::from_secs(10));
         assert_eq!(a.cooldown, Duration::from_secs(300));
         assert_eq!(a.hysteresis, 0.7);
+        assert_eq!(a.source_share, Some(0.25));
         assert_eq!(a.max_bits, 22);
         assert_eq!(
             a.levels.iter().map(|l| l.bits).collect::<Vec<_>>(),
@@ -2169,6 +2313,7 @@ mod tests {
     // Parsing and validation
     // -----------------------------------------------------------------------
 
+    use crate::adaptive::Engine;
     use proptest::prelude::*;
 
     const UPSTREAM: &str = "upstream: http://127.0.0.1:3000\n";
@@ -2362,6 +2507,10 @@ mod tests {
             parse(&with("limits: {per_block_rps: ~}")).limits.per_block,
             None
         );
+        for null in ["~", "null", ""] {
+            let config = parse(&with(&format!("adaptive:\n  source_share: {null}\n")));
+            assert_eq!(config.adaptive.source_share, None, "{null:?}");
+        }
         for (extra, key) in [
             ("listen: ~", "listen"),
             ("trusted_proxies: ~", "trusted_proxies"),
@@ -2554,6 +2703,12 @@ mod tests {
             ("adaptive: {hysteresis: 1.01}", "adaptive.hysteresis"),
             ("adaptive: {hysteresis: .nan}", "adaptive.hysteresis"),
             ("adaptive: {hysteresis: .inf}", "adaptive.hysteresis"),
+            ("adaptive: {source_share: 0}", "adaptive.source_share"),
+            ("adaptive: {source_share: -0.25}", "adaptive.source_share"),
+            ("adaptive: {source_share: 0.501}", "adaptive.source_share"),
+            ("adaptive: {source_share: 25}", "adaptive.source_share"),
+            ("adaptive: {source_share: .nan}", "adaptive.source_share"),
+            ("adaptive: {source_share: .inf}", "adaptive.source_share"),
             ("adaptive: {max_bits: 7}", "adaptive.max_bits"),
             ("adaptive: {max_bits: 33}", "adaptive.max_bits"),
             ("timeouts: {header_read: 999ms}", "timeouts.header_read"),
@@ -2646,6 +2801,10 @@ mod tests {
             (Duration::from_secs(300), Duration::from_secs(1))
         );
         assert_eq!((a.hysteresis, a.max_bits), (0.0001, 8));
+        for share in [0.0001, 0.25, 0.5] {
+            let config = parse(&with(&format!("adaptive: {{source_share: {share}}}")));
+            assert_eq!(config.adaptive.source_share, Some(share));
+        }
 
         let l = parse(&with(
             "limits: {max_connections: 1, per_block_in_flight: 1, max_tunnels: 1, \
@@ -3665,11 +3824,15 @@ mod tests {
     #[test]
     fn route_engines_inherit_the_global_block() {
         let yaml = with(
-            "adaptive: {window: 20s, cooldown: 10m, hysteresis: 0.5, max_bits: 24}\n\
+            "adaptive: {window: 20s, cooldown: 10m, hysteresis: 0.5, source_share: 0.125, \
+                max_bits: 24}\n\
              routes:\n\
              - {prefix: /a, action: challenge, adaptive: {levels: [{bits: 24, rps: 5}]}}\n\
              - {prefix: /b, action: challenge, adaptive: \
-                {window: 5s, cooldown: 1m, hysteresis: 0.9, levels: [{bits: 8, rps: 1}]}}\n",
+                {window: 5s, cooldown: 1m, hysteresis: 0.9, source_share: 0.5, \
+                 levels: [{bits: 8, rps: 1}]}}\n\
+             - {prefix: /c, action: challenge, adaptive: \
+                {source_share: ~, levels: [{bits: 8, rps: 1}]}}\n",
         );
         let config = parse(&yaml);
         let engine = |i: usize| match &config.routes[i].action {
@@ -3684,12 +3847,25 @@ mod tests {
             (Duration::from_secs(20), Duration::from_secs(600))
         );
         assert_eq!((a.hysteresis, a.max_bits), (0.5, 24));
+        assert_eq!(a.source_share, Some(0.125));
         let b = engine(1);
         assert_eq!(
             (b.window, b.cooldown),
             (Duration::from_secs(5), Duration::from_secs(60))
         );
         assert_eq!((b.hysteresis, b.max_bits), (0.9, 24));
+        assert_eq!(b.source_share, Some(0.5));
+        // `null` turns it off for one route; `null` in the global block is inherited.
+        assert_eq!(engine(2).source_share, None);
+        assert_eq!(config.adaptive.source_share, Some(0.125));
+        let inherited = parse(&with(
+            "adaptive: {source_share: ~}\nroutes:\n\
+             - {prefix: /a, action: challenge, adaptive: {levels: [{bits: 8, rps: 1}]}}\n",
+        ));
+        assert!(matches!(
+            &inherited.routes[0].action,
+            RouteAction::Challenge { adaptive: Some(engine) } if engine.source_share.is_none()
+        ));
 
         let routed = |engine: &str| {
             with(&format!(
@@ -3717,6 +3893,135 @@ mod tests {
             &routed("{cooldown: 2d, levels: [{bits: 16, rps: 1}]}"),
             "routes[0].adaptive.cooldown",
         );
+        rejects(
+            &routed("{source_share: 0.6, levels: [{bits: 16, rps: 1}]}"),
+            "routes[0].adaptive.source_share",
+        );
+    }
+
+    /// The notes about client groups for a configuration with `extra`.
+    fn notes(extra: &str) -> ClientGroupNotes {
+        parse(&with(extra)).client_group_notes()
+    }
+
+    #[test]
+    fn client_group_notes() {
+        let info = |rates: &str| {
+            vec![format!(
+                "global: a client group gets a protection level of its own from {rates} on"
+            )]
+        };
+        // The defaults: no reason to warn.
+        let defaults = notes("");
+        assert_eq!(
+            defaults.info,
+            info("50 requests/s (500 at once) or 7.5 upstream 404s/s (75 at once)")
+        );
+        assert_eq!(defaults.warnings, [""; 0]);
+        // One page with many files is enough.
+        let low = notes("adaptive: {levels: [{bits: 16, rps: 20}]}");
+        assert_eq!(low.info, info("5 requests/s (50 at once)"));
+        assert_eq!(
+            low.warnings,
+            [
+                "global: a client group is challenged by itself from 50 requests at once on \
+              (source_share 0.25 x rps 20 x window 10 s), but a browser can need 100 for a \
+              single page: ordinary visitors would be challenged in the middle of one. Raise \
+              rps, window or source_share, or set source_share: null"
+            ]
+        );
+        // Exactly 100 at once are enough for a page, however the number comes about.
+        for enough in [
+            "{levels: [{bits: 16, rps: 40}]}",
+            "{source_share: 0.5, levels: [{bits: 16, rps: 20}]}",
+            "{window: 20s, levels: [{bits: 16, rps: 20}]}",
+            "{source_share: 0.1, levels: [{bits: 16, rps: 100}]}",
+        ] {
+            let notes = notes(&format!("adaptive: {enough}"));
+            assert!(notes.info[0].contains("(100 at once)"), "{notes:?}");
+            assert_eq!(notes.warnings, [""; 0], "{enough}");
+        }
+        // The lowest threshold counts, whichever level has it.
+        let lower = notes("adaptive: {levels: [{bits: 16, rps: 200}, {bits: 18, rps: 30}]}");
+        assert!(lower.warnings[0].contains("x rps 30 x"), "{lower:?}");
+        // Without a `source_share` no group has a level of its own.
+        assert_eq!(
+            notes("adaptive: {source_share: ~, levels: [{bits: 16, rps: 0.1}]}"),
+            ClientGroupNotes::default()
+        );
+    }
+
+    #[test]
+    fn client_group_notes_about_route_engines_and_first_events() {
+        // A route is seldom a whole page: 12.5 requests at once are fine there.
+        let route = notes(
+            "routes: [{prefix: /pass, action: pass}, {prefix: /search, action: challenge, \
+             adaptive: {levels: [{bits: 16, rps: 5}]}}]",
+        );
+        assert_eq!(route.info.len(), 2);
+        assert_eq!(
+            route.info[1],
+            "route 1 (/search): a client group gets a protection level of its own from 1.25 \
+             requests/s (12.5 at once) on"
+        );
+        assert_eq!(route.warnings, [""; 0]);
+        // `null` for one route: nothing to say about it.
+        let off = notes(
+            "routes: [{prefix: /search, action: challenge, \
+             adaptive: {source_share: ~, levels: [{bits: 16, rps: 0.1}]}}]",
+        );
+        assert_eq!((off.info.len(), off.warnings.len()), (1, 0));
+
+        // One event is enough: that is never fine, not on a route either.
+        let not_found = notes("adaptive: {levels: [{bits: 16, rps: 200, not_found_per_sec: 0.4}]}");
+        assert_eq!(
+            not_found.warnings,
+            [
+                "global: every client group is challenged after its first upstream 404 \
+              (source_share 0.25 x not_found_per_sec 0.4 x window 10 s = 1 at once). Raise \
+              not_found_per_sec, window or source_share, or set source_share: null"
+            ]
+        );
+        let login = notes(
+            "routes: [{prefix: /login, action: challenge, \
+             adaptive: {window: 1s, levels: [{bits: 16, rps: 2}]}}]",
+        );
+        assert_eq!(
+            login.warnings,
+            [
+                "route 0 (/login): every client group is challenged from its first request on \
+              (source_share 0.25 x rps 2 x window 1 s = 0.5 at once). Raise rps, window or \
+              source_share, or set source_share: null"
+            ]
+        );
+    }
+
+    #[test]
+    fn client_group_notes_say_what_the_engine_does() {
+        for (rps, at_once) in [
+            (200.0, 500.0),
+            (40.0, 100.0),
+            (20.0, 50.0),
+            (5.0, 12.5),
+            (0.44, 1.1),
+            (0.4, 1.0),
+            (0.1, 0.25),
+        ] {
+            let config = parse(&with(&format!(
+                "adaptive: {{levels: [{{bits: 16, rps: {rps}}}]}}"
+            )));
+            // The first request of a silent group that finds the gate closed.
+            let engine = Engine::new(&config.adaptive, config.limits.max_keys, 0);
+            let gated = (1..).find(|_| engine.record_request(7) > 0).unwrap();
+            assert_eq!(f64::from(gated), f64::ceil(at_once), "rps {rps}");
+            let notes = config.client_group_notes();
+            assert!(
+                notes.info[0].contains(&format!("({at_once} at once)")),
+                "{notes:?}"
+            );
+            let from_the_first_on = notes.warnings.iter().any(|w| w.contains("first request"));
+            assert_eq!(from_the_first_on, gated == 1, "{notes:?}");
+        }
     }
 
     #[test]

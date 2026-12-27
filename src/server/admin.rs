@@ -60,7 +60,8 @@ fn status(state: &State) -> Response<ResBody> {
                 index: *index,
                 action: ActionKind::Challenge,
             };
-            let mut value = engine_json(engine, engine_snapshot, adaptive.requirement(route));
+            let required = adaptive.shared_requirement(route);
+            let mut value = engine_json(engine, engine_snapshot, required);
             if let Value::Object(object) = &mut value {
                 object.insert("index".to_owned(), json!(index));
                 object.insert(
@@ -81,7 +82,7 @@ fn status(state: &State) -> Response<ResBody> {
         "global": engine_json(
             adaptive.global(),
             &snapshot.global,
-            adaptive.requirement(RouteMatch::Default),
+            adaptive.shared_requirement(RouteMatch::Default),
         ),
         "routes": routes,
         "limiters": {
@@ -107,8 +108,11 @@ fn status(state: &State) -> Response<ResBody> {
     response
 }
 
-/// One engine: its level (mode not applied) and window rates, plus `required`, the
-/// level and difficulty that requests it counts must meet once the mode is applied.
+/// One engine: its shared level (mode not applied) and window rates; `counted`, the
+/// part of those rates that the level is computed from; `sources`, how many client
+/// groups it tracks and how many of them have a level of their own; and `required`, the
+/// level and difficulty that requests it counts must meet once the mode is applied,
+/// unless their group's own level asks for more. Networks are only named in the log.
 fn engine_json(engine: &Engine, snapshot: &EngineSnapshot, required: Requirement) -> Value {
     json!({
         "level": snapshot.level,
@@ -116,6 +120,16 @@ fn engine_json(engine: &Engine, snapshot: &EngineSnapshot, required: Requirement
         "rps": snapshot.rps,
         "not_found_per_sec": snapshot.not_found_per_sec,
         "gated_per_sec": snapshot.gated_per_sec,
+        "counted": {
+            "rps": snapshot.counted.rps,
+            "not_found_per_sec": snapshot.counted.not_found_per_sec,
+            "gated_per_sec": snapshot.counted.gated_per_sec,
+        },
+        "sources": {
+            "tracked": snapshot.sources.tracked,
+            "gated": snapshot.sources.gated,
+            "untracked_hits": snapshot.sources.untracked_hits,
+        },
         "calm_for_secs": snapshot.calm_for_secs,
         "required": { "level": required.level, "bits": required.bits },
     })

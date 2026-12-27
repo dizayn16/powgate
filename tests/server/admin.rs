@@ -41,11 +41,25 @@ async fn status_shape() {
         "rps",
         "not_found_per_sec",
         "gated_per_sec",
+        "counted",
+        "sources",
         "calm_for_secs",
         "required",
     ];
     for key in engine_keys {
         assert!(status["global"].get(key).is_some(), "global.{key}");
+    }
+    for key in ["rps", "not_found_per_sec", "gated_per_sec"] {
+        assert!(
+            status["global"]["counted"][key].is_f64(),
+            "global.counted.{key}"
+        );
+    }
+    for key in ["tracked", "gated", "untracked_hits"] {
+        assert!(
+            status["global"]["sources"][key].is_u64(),
+            "global.sources.{key}"
+        );
     }
     assert_eq!(status["global"]["level"], 0);
     assert_eq!(status["global"]["required"]["level"], 0);

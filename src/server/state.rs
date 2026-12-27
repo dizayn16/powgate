@@ -67,7 +67,13 @@ impl State {
             Authority::try_from(config.upstream.authority()).context("invalid upstream address")?;
         let started = Instant::now();
         // Monotonic seconds start at 0 here; see `State::monotonic_secs`.
-        let adaptive = Adaptive::new(&config.adaptive, &config.routes, config.mode, 0);
+        let adaptive = Adaptive::new(
+            &config.adaptive,
+            &config.routes,
+            config.limits.max_keys,
+            config.mode,
+            0,
+        );
         let limits = RateLimits::new(&config.limits, &config.routes);
 
         let mut connector = HttpConnector::new();

@@ -16,6 +16,39 @@ Before 1.0, minor versions may change the configuration, the wire protocol and t
   v0.1.0. It contains the static Linux binaries of the GitHub Release, checked
   against its `SHA256SUMS` and not recompiled, and has a signed provenance
   attestation (`gh attestation verify`).
+- Attribution of traffic to its sources, so that one client no longer puts the gate in
+  front of everyone. Every adaptive engine now also measures each client group (an
+  IPv4 client's `cookie.ipv4_prefix` block, an IPv6 client's network of
+  `limits.ipv6_concurrency_prefix` bits) by itself. A group that reaches
+  `adaptive.source_share` (new, default 0.25, at most 0.5) times a threshold gets a
+  protection level of its own with the very request that crosses the line. Only that
+  group is challenged, and what it sends from then on does not count towards the level
+  for everyone. Route engines inherit the key or set their own. At most
+  `limits.max_keys` groups are measured per engine; further ones only count together.
+- `/status`: every engine has `counted`, the rates that the level for everyone is
+  computed from, and `sources`, how many client groups are tracked and gated by
+  themselves. `rps`, `not_found_per_sec` and `gated_per_sec` stay the totals.
+- A warning in the log when client groups get a level of their own, with up to three of
+  their networks and rates; at most one line per engine and second.
+- At startup, one log line per engine says from which rates on a client group gets a
+  level of its own, and a warning follows if ordinary visitors reach them: if the global
+  levels leave a group less than 100 requests at once, which a single page can take, or
+  if a single request or upstream `404` is enough in any engine. `powgate --check-config`
+  prints the same warnings to stderr; its status and stdout are as before.
+
+### Changed
+
+- **With the default configuration, a single client group is now challenged from 50
+  requests/s or 7.5 upstream `404`s/s on (500 or 75 at once), a quarter of what used to
+  raise the level for everyone.** That also holds for a group that is merely large: an
+  office, a carrier's NAT, or all visitors if `trusted_proxies` misses the front proxy.
+  Allowlist such a network, raise the thresholds or `adaptive.source_share`, or set
+  `adaptive.source_share: null` to get the behaviour of v0.1 back. **Sites with an `rps`
+  below 40 in the global levels should raise it or `adaptive.source_share`:** otherwise a
+  single visitor who opens one page with many files is challenged in the middle of it.
+  `powgate --check-config` warns about such a configuration.
+- The adaptive engines no longer measure the requests of allowlisted clients. The gate
+  never stops them, so they must not raise the level for others.
 
 ## [0.1.0] - 2026-12-19
 

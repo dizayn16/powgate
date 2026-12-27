@@ -43,7 +43,8 @@ limits:
   per_block_rps: 300        # all tokens of one IP block together; null disables
   per_block_burst: 600
   verify_per_ip_per_min: 300
-  max_keys: 100000          # per limiter; beyond it new keys share one bucket
+  max_keys: 100000          # per limiter; beyond it new keys share one bucket. Also the
+                            # most client groups each adaptive engine tells apart
   # Concurrency caps. They apply to all traffic, allowlisted clients and pass
   # routes included.
   max_connections: 4096     # open client connections; at the cap new ones wait in
@@ -54,12 +55,18 @@ limits:
   max_tunnels: 1024         # WebSocket connections at once; then 503
   per_block_tunnels: 256    # WebSocket connections of one client group; then 503
   ipv6_concurrency_prefix: 48  # the client group of an IPv6 client for the two
-                               # per-block caps (IPv4: cookie.ipv4_prefix); 32 to 64
+                               # per-block caps and adaptive.source_share (IPv4:
+                               # cookie.ipv4_prefix); 32 to 64
 
 adaptive:
   window: 10s
   cooldown: 5m
   hysteresis: 0.7
+  # A client group (IPv4: cookie.ipv4_prefix, IPv6: limits.ipv6_concurrency_prefix)
+  # that reaches this share of a threshold by itself is challenged alone, at 50
+  # requests/s or 7.5 upstream 404s/s with the levels below, and no longer raises the
+  # level for everyone. Up to 0.5; null: one level for all traffic together.
+  source_share: 0.25
   max_bits: 22
   levels:
     - { bits: 16, rps: 200, not_found_per_sec: 30 }   # level 1
