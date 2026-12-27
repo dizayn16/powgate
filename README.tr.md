@@ -512,9 +512,10 @@ konusunda farklı davranır; bu yüzden iki tür rota farklı eşleşir:
 - Her iki durumda da uygulama, istek hedefini istemcinin gönderdiği haliyle alır.
 
 **Sıra.** Rotalar sırayla denenir ve ilk eşleşen kazanır; bu yüzden özel rotaları
-genel olanlardan önce yazın. `--check-config`, bir rotanın hiçbir zaman
-eşleşemeyeceği ya da bir `pass` rotasının sonraki bir rotanın yollarının başka bir
-yazımını kontrolsüz ileteceği bir tabloyu reddeder:
+genel olanlardan önce yazın. `--check-config`, bir rotanın kendinden sonraki bir
+rotayı gizlediği ya da bir `pass` rotasının sonraki bir rotanın yollarının başka bir
+yazımını kontrolsüz ileteceği bir tabloyu reddeder
+([kesin kurallar](docs/CONFIG.md#cross-key-rules)):
 
 ```yaml
 routes:   # reddedilir: önce /api/ denenir ve /api/hooks/x yolunu alır
