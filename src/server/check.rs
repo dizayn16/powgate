@@ -434,12 +434,15 @@ mod tests {
                 assert_eq!(described(&lines), Err(problem), "{lines:?}");
                 assert!(problem.is_the_proxys());
             }
-            // Those of the other kind of proxy change nothing, however many there are.
+            // Those of the other kind of proxy change nothing, however many there are, and
+            // neither do other spellings of the names.
             let mut lines = vec![uri, method];
             for (name, value) in [
                 (other.uri, &b"/hooks/x"[..]),
                 (other.uri, b"/hooks/y"),
                 (other.method, b"GET"),
+                (&names.uri.replace('-', "_"), b"/hooks/x"),
+                (&names.method.replace('-', "."), b"GET"),
                 ("X-Original-URL", b"/hooks/x"),
                 ("X-Rewrite-URL", b"/hooks/x"),
                 ("X-Forwarded-Path", b"/hooks/x"),

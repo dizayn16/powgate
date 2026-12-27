@@ -420,6 +420,11 @@ these headers:
   oauth2-proxy: only a peer listed in `trusted_proxies` can send them.
 - It removes its own cookie and the hop-by-hop headers (`Connection`, `Keep-Alive`,
   `Transfer-Encoding`, `Upgrade` and the others).
+- It removes other spellings of all these names, such as `X_Original_URL` and
+  `X.Forwarded.User`, whoever sends them. Applications that get headers as CGI
+  variables (PHP, WSGI, Rack and others) cannot tell them from the real names. So if
+  your front proxy sets one of these headers, write its name with `-`. Any other name
+  with such characters, for example `X_Request_Id`, is passed on.
 
 WebSocket upgrades work over HTTP/1.1. Offers of an `h2c` upgrade are refused: the
 request goes upstream as a plain HTTP/1.1 request, because HTTP/2 through a tunnel

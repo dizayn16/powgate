@@ -9,6 +9,25 @@ Before 1.0, minor versions may change the configuration, the wire protocol and t
 
 ## [Unreleased]
 
+### Security
+
+- Headers that powgate removes or sets no longer get to the application under another
+  spelling. Applications that get headers as CGI variables (PHP, WSGI, Rack and others) take
+  `X_Original_URL` for `X-Original-URL`, PHP also `X.Original.URL`, and a few servers do so with
+  every character that is neither a letter nor a digit. powgate only looked for the names with
+  `-`. If the application believes such headers, a visitor could get another page than the one
+  that powgate had judged (`X_Original_URL`), or be taken for another user or another address
+  (`X_Forwarded_User`, `X_Real_IP`).
+
+  This matters if visitors connect to powgate directly, or through a front proxy that passes
+  such names on. Traefik does, unless `aliasHeadersStrategy` is `delete` or `reject`. Caddy did
+  before 2.11.4 with `_` and before 2.11.5 with `.`, and still does with the other characters.
+  Nginx does not, unless its defaults are changed.
+
+  Now powgate removes every other spelling of these names, also if a trusted proxy sends it. If
+  yours sets a header such as `X_Forwarded_User`, write it with `-`. All other names, such as
+  `X_Request_Id`, arrive as before.
+
 ### Added
 
 - `forward_auth` (new, instead of `upstream`): powgate can stand beside a front proxy that

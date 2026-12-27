@@ -440,6 +440,11 @@ bekletmeden (buffering olmadan) aktarır. Şu başlıkları değiştirir:
   başlıkları yalnızca `trusted_proxies` listesindeki bir bağlantı gönderebilir.
 - Kendi çerezini ve hop-by-hop başlıklarını (`Connection`, `Keep-Alive`,
   `Transfer-Encoding`, `Upgrade` ve diğerleri) siler.
+- Bütün bu adların `X_Original_URL` ve `X.Forwarded.User` gibi başka yazımlarını da,
+  kimden gelirse gelsin, siler. Başlıkları CGI değişkenleri olarak alan uygulamalar
+  (PHP, WSGI, Rack ve diğerleri) bunları asıl adlardan ayırt edemez. Bu yüzden ön
+  proxy'niz bu başlıklardan birini koyuyorsa adını `-` ile yazın. İçinde böyle
+  karakterler olan diğer adlar, örneğin `X_Request_Id`, olduğu gibi iletilir.
 
 WebSocket upgrade istekleri HTTP/1.1 üzerinden çalışır. `h2c` upgrade teklifleri
 reddedilir: istek upstream'e düz bir HTTP/1.1 isteği olarak gider, çünkü bir
