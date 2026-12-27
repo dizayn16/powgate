@@ -8,6 +8,10 @@ name: Release
 # Every binary is built natively on a runner of its own architecture, so no
 # cross-compilation toolchain is involved and each binary is started once before it
 # is packaged. The Linux binaries target musl and are fully static.
+#
+# Only GitHub's own actions run here, pinned to a commit: a tag such as v7 can be
+# moved by its owner, or by whoever takes over the account. Dependabot updates the
+# commit together with the version behind it.
 
 on:
   push:
@@ -37,7 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Tag is v<Cargo.toml version>
@@ -69,7 +73,7 @@ jobs:
       TAG: ${{ github.ref_name }}
       TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # No build cache in this workflow: release binaries are built from scratch.
@@ -103,7 +107,7 @@ jobs:
           cp "target/$TARGET/release/powgate" LICENSE README.md CHANGELOG.md config.example.yaml "$name/"
           # COPYFILE_DISABLE and --no-xattrs keep macOS metadata out of the archive.
           COPYFILE_DISABLE=1 tar --no-xattrs -czf "$name.tar.gz" "$name"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: powgate-${{ matrix.target }}
           path: powgate-*.tar.gz
@@ -119,10 +123,10 @@ jobs:
     env:
       TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: powgate-*
           path: dist
@@ -163,7 +167,8 @@ jobs:
   # A release created with GITHUB_TOKEN triggers no `release` event, so the image is
   # published from here, from the assets of the release just created. A job that
   # calls a reusable workflow must grant every permission that the called jobs ask
-  # for (otherwise it only has the `contents: read` above).
+  # for (otherwise it only has the `contents: read` above). This is the upper limit:
+  # in docker.yml each job takes only its own share, and just one of them may sign.
   docker:
     name: Publish the container image
     needs: publish
