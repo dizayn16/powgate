@@ -26,7 +26,9 @@ Before 1.0, minor versions may change the configuration, the wire protocol and t
   `adaptive.source_share` (new, default 0.25, at most 0.5) times a threshold gets a
   protection level of its own with the very request that crosses the line. Only that
   group is challenged, and what it sends from then on does not count towards the level
-  for everyone. Route engines inherit the key or set their own. At most
+  for everyone. Neither does what it gets through because its clients solve the
+  challenges: only the limits for verified traffic bound that (`limits.per_token_rps`,
+  `limits.per_block_rps`). Route engines inherit the key or set their own. At most
   `limits.max_keys` groups are measured per engine; further ones only count together.
 - `/status`: every engine has `counted`, the rates that the level for everyone is
   computed from, and `sources`, how many client groups are tracked and gated by
@@ -35,9 +37,10 @@ Before 1.0, minor versions may change the configuration, the wire protocol and t
   their networks and rates; at most one line per engine and second.
 - At startup, one log line per engine says from which rates on a client group gets a
   level of its own, and a warning follows if ordinary visitors reach them: if the global
-  levels leave a group less than 100 requests at once, which a single page can take, or
-  if a single request or upstream `404` is enough in any engine. `powgate --check-config`
-  prints the same warnings to stderr; its status and stdout are as before.
+  levels, or those of a route with the prefix `/`, leave a group less than 100 requests at
+  once, which a single page can take, or if a single request or upstream `404` is enough in
+  any engine. `powgate --check-config` prints the same warnings to stderr; its status and
+  stdout are as before.
 - Mode `observe`, a dry run of `auto`, in the configuration, `PUT /mode` and `/status`.
   The engines and the gate decide as in `auto`, but the gate refuses nothing: what it
   would refuse is forwarded and counted (`would_refuse` in `/status`,
@@ -71,6 +74,27 @@ Before 1.0, minor versions may change the configuration, the wire protocol and t
   `powgate --check-config` warns about such a configuration.
 - The adaptive engines no longer measure the requests of allowlisted clients. The gate
   never stops them, so they must not raise the level for others.
+
+### Fixed
+
+- The log can no longer stop powgate. In v0.1.0, a line that could not be written to stderr,
+  because whoever read it was gone, ended the task that lowers protection levels again, so
+  that a closed gate stayed closed; and it ended the whole process at the limit of
+  connections. If nobody read stderr, for example because a container's log driver did not
+  keep up, powgate waited. Now a thread of its own writes the log. powgate never waits for
+  it, keeps up to 1 MB of lines, drops what does not fit, and then says in the log how many
+  lines are missing.
+- A second SIGTERM or SIGINT ends powgate at once, also while a lookup of the upstream's
+  name hangs. In v0.1.0 it waited for that, and so did the end of every shutdown.
+- A one-second tick of the adaptive engines that came late made all later ones late, too.
+  When they had shifted by almost a second, the measured rates could be too high by up to
+  two seconds' requests, which could raise a level for no reason.
+- In mode `off`, lines in the log about protection levels start with
+  `mode off, nothing is challenged:` and say what would have happened. In v0.1.0 they said
+  that the level was raised.
+- Connections that cannot be accepted, for example because there are no file descriptors
+  left, are logged at most once a minute, with their number, and no longer ten times per
+  second.
 
 ### Security
 

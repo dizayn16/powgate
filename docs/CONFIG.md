@@ -49,7 +49,7 @@ listed here.
 | `metrics_listen`  | socket address or null   | null (disabled)                  | any address; must differ from `listen` and `admin_listen` unless its port is 0 | A listener that serves only `GET`/`HEAD` of `/metrics` (Prometheus text format) and `/healthz` (PROTOCOL.md §7.9), for a Prometheus or a probe that cannot reach the loopback address of `admin_listen`, such as one in another container. It works with and without `admin_listen`. **There is no authentication and no `Host` check: whoever can connect can read your request rates, route prefixes and the mode. Bind it to a private network and never publish it to the internet.** It serves one request per connection, and at most 32 connections at once and 320 per second; these do not count against `limits.max_connections`, so nobody can take places away from visitors here. The `timeouts` apply as to every connection. |
 | `trusted_proxies` | list of networks         | `["127.0.0.1/32", "::1/128"]`    | at most 1024 entries; may be empty | Peers whose `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` are believed (see PROTOCOL.md §3), and the only peers whose forwarding, client-IP and identity headers reach the application: every other `X-Forwarded-*` header (such as `X-Forwarded-Port`, or `X-Forwarded-User` from an authenticating proxy), every `X-Original-*` header, `X-Host`, and client-IP headers such as `True-Client-IP` are removed from requests of other peers (PROTOCOL.md §7.8). With an empty list these headers are ignored or removed, and every client is identified by its TCP address. List the front proxy's own addresses (`/32`, `/128`), never a network that other hosts or containers can connect from: they could fake any client address and, with an `allowlist`, bypass the gate. If the front proxy's address is missing, every visitor counts as the proxy: one IP block that shares every per-block limit and cap, and one client group that is challenged as a whole at a fraction of the thresholds (see [`adaptive`](#adaptive), `source_share`). To point this out, powgate logs a warning, at most once in 10 minutes, when a peer that is not in the list sends `X-Forwarded-For` and has an address that is not public (loopback, private, shared `100.64.0.0/10`, link-local or IPv6 unique local); it names the peer. Peers with public addresses are never named: any client can send the header. |
 | `secret_file`     | string (path) or null    | null                             | checked when the secret is loaded (see [Secret](#secret)) | File holding the HMAC secret. Ignored when `POWGATE_SECRET` is set. |
-| `mode`            | `off` \| `observe` \| `auto` \| `always` | `auto`           | exactly one of these lowercase words (unquoted `off` works) | Initial protection mode; the admin API can change it at runtime. `off`: never challenge (`ratelimit` routes and the concurrency caps still apply). `observe`: a dry run of `auto` that challenges nobody, but counts what `auto` would refuse; see [Mode `observe`](#mode-observe). `auto`: the adaptive levels decide. `always`: the effective level is at least 1 everywhere. |
+| `mode`            | `off` \| `observe` \| `auto` \| `always` | `auto`           | exactly one of these lowercase words (unquoted `off` works) | Initial protection mode; the admin API can change it at runtime. `off`: never challenge (`ratelimit` routes and the concurrency caps still apply). The engines go on measuring, and what the log says about their levels starts with `mode off, nothing is challenged:`. `observe`: a dry run of `auto` that challenges nobody, but counts what `auto` would refuse; see [Mode `observe`](#mode-observe). `auto`: the adaptive levels decide. `always`: the effective level is at least 1 everywhere. |
 | `cookie`          | mapping                  | see below                        |            |         |
 | `challenge`       | mapping                  | see below                        |            |         |
 | `limits`          | mapping                  | see below                        |            |         |
@@ -214,9 +214,9 @@ levels with every threshold multiplied by `source_share`:
   request that crosses the line is the first one that needs a token, without waiting
   for the next tick. Only this group is challenged, with the difficulty of its level.
 * What a group sends while it has a level of its own does not count towards the shared
-  level of that engine; what it sent before does, in full. So the shared level sees
-  everything that got past the gates of single groups, and nothing that they already
-  deal with.
+  level of that engine; what it sent before does, in full. So the shared level is about
+  the traffic of all other groups together. It does not see what a group with a level of
+  its own gets through because its clients hold tokens (see the known effects below).
 * A group's rates are moving averages: they rise with a burst as those of the window do
   (500 requests at once are 50 per second with a window of 10 seconds), settle at the
   same value, and fade out gradually instead of leaving the window all at once.
@@ -233,9 +233,10 @@ levels with every threshold multiplied by `source_share`:
   `gated`. `/metrics` has the same numbers (PROTOCOL.md §7.9).
 
 One group alone, whatever it sends, can therefore neither raise the shared level nor,
-as long as `source_share` is at most half of `hysteresis`, keep it up. It contributes less
-than `2 × source_share` of a threshold: with the defaults fewer than 95 of the 200
-requests per second and 15 of the 30 upstream `404`s per second.
+as long as `source_share` is at most half of `hysteresis`, keep it up. (The exception is a
+level that has only `not_found_per_sec`: one group can keep it up, see below.) It
+contributes less than `2 × source_share` of a threshold: with the defaults fewer than 95 of
+the 200 requests per second and 15 of the 30 upstream `404`s per second.
 
 Known effects:
 
@@ -251,6 +252,22 @@ Known effects:
   Groups that flood on are soon gated by themselves, and the shared level then falls
   after `cooldown`. A smaller `source_share` takes more groups, but gates ordinary ones
   sooner.
+* **Networks that solve the puzzles get through, however many there are.** The gate of a
+  group does not stop its clients once they hold tokens. So networks that each exceed their
+  own threshold and solve the puzzles are each let through, up to the limits for verified
+  traffic: 50 requests per second for each token (`limits.per_token_rps`) and 300 for each
+  IP block (`limits.per_block_rps`; a /24, or a /64 of IPv6, of which a group has many).
+  Neither the shared level nor its difficulty reacts to that, whether it is one such
+  network or a hundred. With the defaults, 40 networks with 190 requests per second each
+  send 7 600 in all, stay at level 1 (16 bits), and the shared level stays at 0; all traffic
+  measured together would be at level 2 from 800 on. (If such requests counted, one network
+  could raise the level for everyone, and higher bits hardly slow down somebody who solves
+  puzzles in native code.) You can see it: `powgate_sources_gated` in `/metrics` is the
+  number of networks with a level of their own, and `powgate_engine_rate` is much higher
+  with `scope="total"` than with `scope="counted"`; in `/status`, look at `sources`, and at
+  `rps` next to `counted`. `powgate_requests_total` with `outcome="forwarded"` says how much
+  of it gets through. To let less through, lower `limits.per_block_rps`. With
+  `source_share: null` such traffic raises the level for everyone, as in v0.1.
 * **Everyone in a group shares its level.** Visitors in the same network as a flooder are
   challenged with it.
 * **A large group is not a flood, but looks like one.** An office, a campus, a carrier's
@@ -269,10 +286,12 @@ Known effects:
   `rps: 20` and the default `source_share` and `window` that is 50: one visitor who
   opens one page with 80 files gets 32 of these 81 requests refused, in the middle of
   the page (in v0.1: none). Rule of thumb for the whole site with these defaults: no
-  `rps` below 40, which puts the line at 100 requests. powgate logs the numbers of every
-  engine at startup, and it warns there and with `--check-config` if the line of the
-  global levels is below 100. Then raise `rps`, `window` or `source_share`, or set
-  `source_share: null`.
+  `rps` below 40, which puts the line at 100 requests. That also holds for a route with the
+  prefix `/`, which takes whole pages like the global levels. powgate logs the numbers of
+  every engine at startup, and it warns there and with `--check-config` if the line of the
+  global levels or of such a route is below 100. Then raise `rps`, `window` or
+  `source_share`, or set `source_share: null`. For other prefixes powgate cannot know
+  whether whole pages lie under them, with all of their files; you do.
 * **Very low thresholds gate at the first request.** If the same product,
   `source_share × threshold × window`, is 1 or less (a threshold of 0.4 per second with
   the defaults), the very first event crosses the line: every group is challenged from
@@ -326,7 +345,9 @@ How to read the result:
 
 * **The count is an upper bound.** With the gate closed, a visitor is asked once and then
   holds a token for `cookie.ttl`. In `observe` nobody gets a token, so everything they
-  request while the level is up counts.
+  request while the level is up counts. (The exception is a level that has only
+  `not_found_per_sec`: there `auto` can refuse more than that, for the last reason in the
+  next point.)
 * Refusals have effects of their own, which a dry run cannot show. A 404 scan that `auto`
   absorbs causes no more `404`s, so the level can fall while the scan goes on; in
   `observe` it stays up. And the refusals alone can hold up a level that has only

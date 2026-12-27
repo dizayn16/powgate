@@ -323,7 +323,8 @@ and the crawlers are all in it. Then look at three things:
    [`/status`](#admin-api), or `powgate_would_refuse_total` in [`/metrics`](#metrics). A
    week without an attack should end with 0. The number is an upper bound: with the gate
    on, a visitor is asked once and then holds a token for 30 minutes, while a dry run
-   counts everything they request.
+   counts everything they request. (Only a level that has nothing but `not_found_per_sec`
+   can refuse more with the gate on.)
 2. **Who it was**, if it is not 0. The log names client networks that would have been
    challenged alone (up to three per second) and every change of the level for everyone:
 
@@ -660,19 +661,30 @@ example `RUST_LOG=powgate=debug` or `RUST_LOG=warn`. At startup it says from whi
 on a single client group is challenged by itself, and warns if one page view can be
 enough for that, or if the mode is `observe`, which challenges nobody. Changes of the
 protection level and mode changes through the admin API are logged as warnings, as are a
-generated secret, a full connection limit (`limits.max_connections`), rate limiters that
-have reached `limits.max_keys`, and a peer that looks like your front proxy but is not in
-`trusted_proxies` (at most once in 10 minutes). Client groups that get a protection level
-of their own are logged as a warning too, in at most one line per second for the whole
-site and one for each route with its own levels: how many there are, and up to three of
-them with their rates:
+generated secret, a full connection limit (`limits.max_connections`), connections that
+cannot be accepted, for example because there are no file descriptors left, rate limiters
+that have reached `limits.max_keys` (each at most once a minute), and a peer that looks
+like your front proxy but is not in `trusted_proxies` (at most once in 10 minutes). Client
+groups that get a protection level of their own are logged as a warning too, in at most
+one line per second for the whole site and one for each route with its own levels: how
+many there are, and up to three of them with their rates:
 
 ```text
 global: 1 client group got a protection level of its own: 203.0.113.0/24 (level 2, 812.3 requests/s, 0.0 upstream 404s/s)
 ```
 
-In the mode `observe`, lines about levels start with `mode observe, nothing is challenged:`
-and say what would have happened.
+The modes `observe` and `off` challenge nobody. There, lines about levels start with
+`mode observe, nothing is challenged:` or `mode off, nothing is challenged:` and say what
+would have happened.
+
+powgate never waits for its log. If stderr is blocked, because whoever reads it does not
+keep up, up to 1 MB of lines wait in memory. Further lines are dropped, and so are lines
+that cannot be written at all. As soon as the log can be written again, it says how many
+are missing, in the place where they are missing:
+
+```text
+WARN powgate::log: lines of the log missing here: 37 (stderr was blocked, or writing to it failed)
+```
 
 ### Resource limits
 
@@ -751,12 +763,22 @@ from your application. What it does not do matters just as much:
   thresholds to at least twice your normal peak. And an attacker with addresses in more
   groups than `limits.max_keys` (100 000) fills the table that tells them apart; further
   groups are then only counted together, as in v0.1.
+- **Networks that solve the challenges get through, however many there are.** A network that
+  exceeds its own threshold is challenged by itself. If its clients solve the challenges,
+  it is let through, up to the limits for verified traffic: 50 requests/s per token and 300
+  per IP block. The level for everyone and its difficulty do not react to that, whether it
+  is one such network or a hundred. In `/metrics` you see such networks in
+  `powgate_sources_gated`, and in a `powgate_engine_rate` that is much higher with
+  `scope="total"` than with `scope="counted"`; in `/status`, look at `sources`, and at
+  `rps` next to `counted`. If that is too much for your application, lower
+  `limits.per_block_rps`. With `adaptive.source_share: null` this traffic raises the level
+  for everyone, as in v0.1.
 - **Low thresholds challenge ordinary visitors.** However small your site is, a threshold
   also has to leave room for what one browser requests for a page, which can be 100 files
   and more. Rule of thumb for the whole site, with the default `source_share` and
   `window`: no `rps` below 40. With `rps: 20`, a visitor who opens one page with 80 files
-  has 32 of these requests refused. powgate warns about such levels at startup and with
-  `--check-config`.
+  has 32 of these requests refused. The same goes for the levels of a route with the prefix
+  `/`. powgate warns about such levels at startup and with `--check-config`.
 - **Neighbours of a flooder are challenged with it.** A group is a network, not a
   person: everyone in the same `/24` or IPv6 `/48` shares its level.
 - **Escalation of the level for everyone takes a tick.** It changes on one-second ticks.
@@ -784,8 +806,9 @@ from your application. What it does not do matters just as much:
   challenged like any page. To give these requests more sensitive levels, add a
   `challenge` route for `/` with its own `adaptive` levels as the last route (it
   covers every path that no earlier route matches; without `adaptive` it would
-  change nothing), or rely on the global levels. Do not put a `ratelimit` route on
-  `/`: it would take every unmatched path away from the gate.
+  change nothing), or rely on the global levels. It covers your pages with all of their
+  files, too, so the rule of thumb for low thresholds (above) applies to it. Do not put a
+  `ratelimit` route on `/`: it would take every unmatched path away from the gate.
 - **IPv6 rotation.** Tokens and limits are bound to IP blocks: /24 for IPv4 and /64
   for IPv6 by default. Holders of large IPv6 allocations can rotate /64 blocks (a /48
   contains 65 536 of them), which multiplies every per-block budget and makes each

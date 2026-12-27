@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use http::StatusCode;
 
-use crate::support::{Connection, Gate, api, challenge_json, group, navigation, request};
+use crate::support::{
+    Connection, Gate, api, challenge_json, group, mint_token, navigation, request,
+};
 
 /// A group gets a level of its own with its 10th request or its 5th upstream 404
 /// within one second, a quarter of what raises the shared level. The long cooldown
@@ -142,6 +144,47 @@ async fn status_separates_what_counts_for_everyone() {
     assert_eq!(global["sources"]["tracked"], 2, "{status}");
     assert_eq!(global["sources"]["gated"], 1, "{status}");
     assert_eq!(global["sources"]["untracked_hits"], 0, "{status}");
+}
+
+/// Groups that exceed their own threshold and solve the puzzles get through, up to the limits
+/// for verified traffic. The shared level does not react to that (docs/CONFIG.md, "Known
+/// effects"), but `/status` shows it.
+#[tokio::test]
+async fn what_gated_groups_send_with_tokens_reaches_the_application_and_counts_for_nobody_else() {
+    // A window that holds everything the test sends. A group is gated by its 100th request at
+    // once, or its 102nd if a tick comes in between; 400 together raise the shared level.
+    const CONFIG: &str = "adaptive:\n  window: 40s\n  cooldown: 1h\n  levels:\n    \
+                          - { bits: 8, rps: 10 }\n";
+    const GROUPS: usize = 3;
+    for (share, level) in [("", 0), ("  source_share: null\n", 1)] {
+        let gate = Gate::start(&format!("{CONFIG}{share}")).await;
+        let (mut without_token, mut with_token) = (0, 0);
+        for i in 0..GROUPS {
+            let client = group(i);
+            let headers = [
+                ("x-forwarded-for", client.as_str()),
+                ("user-agent", "solver"),
+            ];
+            without_token += flood(&gate, "/", &headers, 110).await;
+            let cookie = mint_token(&gate, &client, "solver", 8).await;
+            let headers = [headers[0], headers[1], ("cookie", cookie.as_str())];
+            with_token += flood(&gate, "/", &headers, 150).await;
+        }
+        assert_eq!(with_token, GROUPS * 150, "all of it was let through");
+        assert_eq!(gate.upstream.hits(), without_token + with_token);
+        let per_sec = |n: usize| n as f64 / 40.0;
+        let status = gate
+            .status_when("everything is ticked", |status| {
+                status["global"]["rps"] == per_sec(GROUPS * 260)
+            })
+            .await;
+        let global = &status["global"];
+        assert_eq!(global["level"], level, "{status}");
+        if level == 0 {
+            assert_eq!(global["counted"]["rps"], per_sec(without_token), "{status}");
+            assert_eq!(global["sources"]["gated"], GROUPS, "{status}");
+        }
+    }
 }
 
 #[tokio::test]

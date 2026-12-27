@@ -1198,10 +1198,15 @@ client that goes away in the middle of the body still counts as `forwarded`.
   authenticating proxy would believe it from them too. List single addresses. A
   list that misses the front proxy makes all visitors one IP block, and one client
   group whose own level (§7.4) then concerns everyone.
-* **Concurrency.** The caps on connections, requests in flight and tunnels (§7.4,
-  §7.8, §7.10) bound what one client group, and all clients together, can hold
-  open, at every level, on every route and at the verify endpoint. A client that stops
-  reading is cut off by `timeouts.write_stall`, one that uploads too slowly by
+* **Concurrency.** The caps on requests in flight and tunnels (§7.4, §7.8) bound what one
+  client group can hold open, at every level, on every route and at the verify endpoint.
+  The cap on connections (§7.10) only bounds what all clients together can. A connection
+  without a request in flight, which is idle or has not sent a complete request head yet,
+  counts towards nothing else. It is closed after `timeouts.idle` or
+  `timeouts.header_read`, but until then a single client can hold all of
+  `limits.max_connections` that way, if it can connect to powgate itself. Behind a front
+  proxy these are the connections of the proxy, so let nobody else connect. A client that
+  stops reading is cut off by `timeouts.write_stall`, one that uploads too slowly by
   `timeouts.upload_min_rate` (after a 10-second grace), one whose submission does not
   arrive by `timeouts.header_read`, and an idle tunnel by `timeouts.tunnel_idle`. The
   clients of a group share its places, so one of them can use up those of the others; it

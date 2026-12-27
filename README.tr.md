@@ -335,7 +335,9 @@ motoru botları da kapsansın diye en az bir hafta böyle çalıştırın. Sonra
    [`/status`](#yönetim-apisi) içinde `would_refuse`, [`/metrics`](#metrikler) içinde
    `powgate_would_refuse_total` gösterir. Saldırısız geçen bir haftanın sonunda 0
    olmalıdır. Bu sayı bir üst sınırdır: koruma açıkken bir ziyaretçi challenge'ı bir kez
-   çözer ve 30 dakika boyunca token taşır; provada ise istediği her şey sayılır.
+   çözer ve 30 dakika boyunca token taşır; provada ise istediği her şey sayılır. (Tek
+   istisna, `not_found_per_sec` dışında eşiği olmayan seviyelerdir: koruma açıkken bunlar
+   daha fazlasını geri çevirebilir.)
 2. **Kimin istekleriydi?** Sayı 0 değilse loga bakın. Log, tek başına challenge görecek
    istemci ağlarını (saniyede en fazla üçünü) ve herkesin seviyesindeki her değişikliği
    yazar:
@@ -694,19 +696,30 @@ tek bir istemci grubunun hangi hızlardan itibaren yalnız kendisinin challenge 
 yazar; bunun için tek bir sayfa görüntülemesi yetiyorsa ya da mod, kimseye challenge
 göstermeyen `observe` ise uyarır. Koruma seviyesindeki değişiklikler ve yönetim API'siyle
 yapılan mod değişiklikleri uyarı (warn) olarak loglanır; üretilmiş bir anahtar, dolan
-bağlantı sınırı (`limits.max_connections`), `limits.max_keys` sınırına ulaşan hız
-sınırlayıcıları ve ön proxy'nize benzeyen ama `trusted_proxies` listesinde olmayan bir
-bağlantı da (en fazla 10 dakikada bir) uyarı üretir. Kendine ait bir koruma seviyesi alan
-istemci grupları da uyarı olarak loglanır; sitenin tamamı için ve kendi seviyeleri olan
-her rota için saniyede en fazla bir satır yazılır. Satırda kaç grup olduğu ve en fazla
-üçünün ağı ile hızları bulunur:
+bağlantı sınırı (`limits.max_connections`), örneğin dosya tanımlayıcısı kalmadığı için
+kabul edilemeyen bağlantılar, `limits.max_keys` sınırına ulaşan hız sınırlayıcıları (her
+biri dakikada en fazla bir kez) ve ön proxy'nize benzeyen ama `trusted_proxies` listesinde
+olmayan bir bağlantı da (en fazla 10 dakikada bir) uyarı üretir. Kendine ait bir koruma
+seviyesi alan istemci grupları da uyarı olarak loglanır; sitenin tamamı için ve kendi
+seviyeleri olan her rota için saniyede en fazla bir satır yazılır. Satırda kaç grup olduğu
+ve en fazla üçünün ağı ile hızları bulunur:
 
 ```text
 global: 1 client group got a protection level of its own: 203.0.113.0/24 (level 2, 812.3 requests/s, 0.0 upstream 404s/s)
 ```
 
-`observe` modunda seviyelerle ilgili satırlar `mode observe, nothing is challenged:` ile
-başlar ve ne olacağını (would) söyler, ne olduğunu değil.
+`observe` ve `off` modları kimseye challenge göstermez. Bu modlarda seviyelerle ilgili
+satırlar `mode observe, nothing is challenged:` ya da `mode off, nothing is challenged:`
+ile başlar ve ne olacağını (would) söyler, ne olduğunu değil.
+
+powgate logunu hiçbir zaman beklemez. Okuyan taraf yetişemediği için stderr tıkanırsa en
+fazla 1 MB'lık satır bellekte bekler. Bundan fazlası atılır; hiç yazılamayan satırlar da
+kaybolur. Log yeniden yazılabildiğinde kaç satırın eksik olduğunu, eksik oldukları yerde
+bildirir:
+
+```text
+WARN powgate::log: lines of the log missing here: 37 (stderr was blocked, or writing to it failed)
+```
 
 ### Kaynak sınırları
 
@@ -790,12 +803,22 @@ uygulamanızdan uzak tutar. Neyi yapmadığını da açıkça söylemek gerekir:
   `limits.max_keys` (100 000) sayısından daha çok grupta adresi olan bir saldırgan da
   grupları ayıran tabloyu doldurur; sonraki gruplar v0.1'deki gibi yalnızca birlikte
   sayılır.
+- **Challenge'ları çözen ağlar, sayıları ne olursa olsun geçer.** Kendi eşiğini aşan bir ağ
+  tek başına challenge görür. İstemcileri challenge'ları çözerse doğrulanmış trafiğin
+  sınırlarına kadar geçer: token başına saniyede 50, IP bloğu başına 300 istek. İster tek
+  bir ağ olsun ister yüz tane, ne herkesin seviyesi ne de bu seviyenin zorluğu buna tepki
+  verir. Böyle ağların sayısını `/metrics` içinde `powgate_sources_gated` verir; ayrıca
+  `powgate_engine_rate`, `scope="total"` için `scope="counted"` için olduğundan çok daha
+  yüksektir. `/status` içinde `sources` nesnesine ve `counted` yanındaki `rps` değerine
+  bakın. Bu kadarı uygulamanız için fazlaysa `limits.per_block_rps` değerini düşürün.
+  `adaptive.source_share: null` ile bu trafik v0.1'deki gibi herkesin seviyesini yükseltir.
 - **Düşük eşikler sıradan ziyaretçilere challenge gösterir.** Siteniz ne kadar küçük
   olursa olsun bir eşik, tek bir tarayıcının bir sayfa için gönderdiği isteklere de yer
   bırakmalıdır; bu 100 dosyayı bulabilir, hatta aşabilir. Varsayılan `source_share` ve
   `window` ile sitenin tamamı için pratik kural: `rps` değerini 40'ın altına indirmeyin.
   `rps: 20` ile 80 dosyalı tek bir sayfayı açan bir ziyaretçinin bu isteklerinden 32'si
-  geri çevrilir. powgate böyle seviyeler için açılışta ve `--check-config` ile uyarır.
+  geri çevrilir. Aynısı `/` önekli bir rotanın seviyeleri için de geçerlidir. powgate böyle
+  seviyeler için açılışta ve `--check-config` ile uyarır.
 - **Sel gönderenin komşuları da onunla birlikte challenge görür.** Grup bir kişi değil,
   bir ağdır: aynı `/24` ya da IPv6 `/48` içindeki herkes onun seviyesini paylaşır.
 - **Herkesin seviyesinin yükselmesi bir tick bekler.** Bu seviye saniyelik adımlarla
@@ -828,8 +851,9 @@ uygulamanızdan uzak tutar. Neyi yapmadığını da açıkça söylemek gerekir:
   seviyeler uygulamak için `/` önekli ve kendi `adaptive` seviyeleri olan bir
   `challenge` rotasını en son rota olarak ekleyin (önceki hiçbir rotanın eşleşmediği
   her yolu kapsar; `adaptive` olmadan hiçbir şeyi değiştirmezdi) ya da genel
-  seviyelere güvenin. `/` için bir `ratelimit` rotası tanımlamayın: eşleşmeyen her
-  yolu korumanın dışına alırdı.
+  seviyelere güvenin. Bu rota sayfalarınızı bütün dosyalarıyla birlikte kapsar; bu yüzden
+  yukarıda düşük eşikler için verilen pratik kural onun için de geçerlidir. `/` için bir
+  `ratelimit` rotası tanımlamayın: eşleşmeyen her yolu korumanın dışına alırdı.
 - **IPv6 rotasyonu.** Tokenlar ve sınırlar IP bloklarına bağlıdır: varsayılan olarak
   IPv4 için /24, IPv6 için /64. Büyük IPv6 bloklarına sahip olanlar /64 blokları
   sürekli değiştirebilir (bir /48 içinde 65.536 tane vardır); bu, blok başına her

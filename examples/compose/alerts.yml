@@ -11,6 +11,7 @@ groups:
     rules:
       # The gate is closed for everyone, on the whole site or on a route with levels of its
       # own: an attack, or thresholds that are too low.
+      # It does not fire for networks that are challenged alone (powgate_sources_gated).
       - alert: PowgateGateClosed
         expr: >
           max by (instance) (powgate_protection_level) > 0
