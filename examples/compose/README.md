@@ -90,6 +90,26 @@ level  requests/s   stopped/s  gate
 
 powgate also writes a line into the first terminal whenever the level changes.
 
+## Watch it in Prometheus
+
+[Prometheus](https://prometheus.io/) records what programs count and draws graphs of it.
+The demo starts without it, because it is another download of about 120 MB. Add it while
+the demo is running:
+
+```sh
+docker compose up --wait prometheus
+```
+
+Now run an attack and open these two pages. Reload them to see the latest numbers:
+
+- [The requests by what became of them](http://localhost:9090/query?g0.expr=sum%20by%20%28outcome%29%20%28rate%28powgate_requests_total%5B10s%5D%29%29%20%3E%200&g0.tab=graph&g0.range_input=5m).
+  "forwarded" reached the website, "challenged" got a puzzle instead.
+- [The alerts](http://localhost:9090/alerts). During a swarm, "PowgateGateClosed" is
+  pending: it only fires when the gate has been closed for a whole minute. Start a second
+  swarm right after the first one to see that.
+
+The alerts are in [`alerts.yml`](alerts.yml), as a start for your own site.
+
 ## See what happens without powgate
 
 Change `mode: auto` to `mode: off` in [`powgate.yaml`](powgate.yaml), run
@@ -102,15 +122,20 @@ are not, and some real attackers can solve puzzles.
 [Threat model and limitations](../../README.md#threat-model-and-limitations) says what
 powgate can do about them and what it cannot.
 
+`mode: observe` is something in between: every request reaches the website, but powgate
+goes on counting, and `watch` tells what it would do now. On a real site,
+[start with that](../../README.md#observe-first-then-protect).
+
 ## Stop and clean up
 
 Press Ctrl+C in both terminals, then run:
 
 ```sh
-docker compose down --rmi all
+docker compose --profile metrics down --rmi all
 ```
 
-This removes the containers, the networks and the images. Docker still keeps the
+This removes the containers, the networks and the images. (`--profile metrics` is there
+for Prometheus, which would go on running otherwise.) Docker still keeps the
 intermediate results of the build. `docker builder prune` deletes them, but for all your
 projects at once.
 
@@ -124,18 +149,21 @@ your browser -------- Caddy -------- powgate -------- website
                                       swarm
 ```
 
-| File                           | What it is                                         |
-|--------------------------------|----------------------------------------------------|
-| [`compose.yaml`](compose.yaml) | the containers and the networks between them       |
-| [`Caddyfile`](Caddyfile)       | Caddy, the web server that visitors connect to     |
-| [`powgate.yaml`](powgate.yaml) | powgate's configuration                            |
-| [`app/`](app)                  | the website: one page and a few lines of Python    |
-| [`attack.py`](attack.py)       | the two attackers                                  |
-| [`watch.py`](watch.py)         | asks powgate about the state of its gate           |
+| File                               | What it is                                         |
+|------------------------------------|----------------------------------------------------|
+| [`compose.yaml`](compose.yaml)     | the containers and the networks between them       |
+| [`Caddyfile`](Caddyfile)           | Caddy, the web server that visitors connect to     |
+| [`powgate.yaml`](powgate.yaml)     | powgate's configuration                            |
+| [`app/`](app)                      | the website: one page and a few lines of Python    |
+| [`attack.py`](attack.py)           | the two attackers                                  |
+| [`watch.py`](watch.py)             | asks powgate about the state of its gate           |
+| [`prometheus.yml`](prometheus.yml) | tells Prometheus where powgate's metrics are       |
+| [`alerts.yml`](alerts.yml)         | three alerts on these metrics                      |
 
 - **The attacks stay on your computer.** The attackers run in networks without a way
   out, and `attack.py` has no option for a target: it stops at once if anything but this
-  website answers. The website only accepts connections from the computer itself.
+  website answers. The website and Prometheus only accept connections from the computer
+  itself.
 - **You and the attackers live in different networks.** powgate treats the addresses of
   one network (a `/24`, for example `10.213.2.0` to `10.213.2.255`) as one group, because
   an attacker often has many addresses next to each other. That is why every network in
@@ -143,12 +171,12 @@ your browser -------- Caddy -------- powgate -------- website
 
 ### Do not copy this to a real site
 
-"DEMO ONLY" marks the settings in `powgate.yaml` that only make sense here. One of them
-would be dangerous elsewhere: **the swarm is in `trusted_proxies`.** One computer does
-not have a hundred networks, so this container may claim that its requests come from a
-hundred different places, and powgate believes it. On a real site, that list contains the
-address of your own front proxy and nothing else, because whoever is on it can pose as
-any visitor.
+"DEMO ONLY" marks the settings that only make sense here, most of them in
+`powgate.yaml`. One of them would be dangerous elsewhere: **the swarm is in
+`trusted_proxies`.** One computer does not have a hundred networks, so this container may
+claim that its requests come from a hundred different places, and powgate believes it. On
+a real site, that list contains the address of your own front proxy and nothing else,
+because whoever is on it can pose as any visitor.
 
 The [main README](../../README.md#quick-start) shows how to set up powgate for a real
 site.
@@ -156,7 +184,8 @@ site.
 ## If something does not work
 
 - **Something else uses port 8080:** create a file named `.env` in this directory with
-  the line `DEMO_PORT=8090`, start the demo again and open <http://localhost:8090>.
+  the line `DEMO_PORT=8090`, start the demo again and open <http://localhost:8090>. For
+  port 9090, the one of Prometheus, the line is `PROMETHEUS_PORT=9095`.
 - **"Pool overlaps with other one on this address space":** another Docker network uses
   one of the ranges that begin with `10.213`. `compose.yaml` says what to change.
 - **You updated the repository, but the demo is still the old one:** start it with

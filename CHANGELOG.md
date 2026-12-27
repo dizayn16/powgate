@@ -38,6 +38,25 @@ Before 1.0, minor versions may change the configuration, the wire protocol and t
   levels leave a group less than 100 requests at once, which a single page can take, or
   if a single request or upstream `404` is enough in any engine. `powgate --check-config`
   prints the same warnings to stderr; its status and stdout are as before.
+- Mode `observe`, a dry run of `auto`, in the configuration, `PUT /mode` and `/status`.
+  The engines and the gate decide as in `auto`, but the gate refuses nothing: what it
+  would refuse is forwarded and counted (`would_refuse` in `/status`,
+  `powgate_would_refuse_total` in `/metrics`), and the log says which levels would have
+  changed. powgate warns at startup and with `--check-config` that nothing is challenged in
+  this mode. Use it to check the thresholds on real traffic.
+- `GET`/`HEAD /metrics` in the Prometheus text format: every request on a non-reserved path
+  by the action of its route and its outcome, solution submissions, answers and errors of
+  the upstream, the protection levels and rates of every engine, connections, tunnels and
+  requests in flight next to their limits, and the keys of the rate limiters. Three alerts
+  to begin with are in `examples/compose/alerts.yml`.
+- `metrics_listen` (new, default `null`): a listener on any address that serves only
+  `/metrics` and `/healthz`, for a Prometheus or a probe in another container. It has no
+  authentication; keep it in a private network. The admin API serves `/metrics` as well.
+  The demo has an optional Prometheus that reads it.
+- A warning in the log, at most once in 10 minutes, when a peer that is not in
+  `trusted_proxies` sends `X-Forwarded-For` from a loopback, private, shared, link-local
+  or unique local address: most likely that is the front proxy, and without the entry all
+  visitors count as one client. Peers with public addresses are never named.
 
 ### Changed
 

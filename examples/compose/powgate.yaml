@@ -13,6 +13,12 @@ upstream: "http://app:3000"
 # answers inside powgate's own network namespace, which "watch" in compose.yaml shares.
 admin_listen: "127.0.0.1:9090"
 
+# Only the metrics and a health check, for "prometheus" in compose.yaml. There is no
+# password here either: Caddy, the website and the attacker "swarm" share a network with
+# powgate, so they could read them, too. compose.yaml does not publish this port, and a
+# real site must not do so either.
+metrics_listen: "0.0.0.0:9091"
+
 # Whom powgate believes about the address of a visitor (X-Forwarded-For). On a real site,
 # that is the front proxy and nobody else.
 trusted_proxies:
@@ -27,7 +33,8 @@ trusted_proxies:
 # makes every visitor pass the browser check again.
 
 # auto: the gate closes when the traffic looks like an attack, and opens again by itself.
-# off: it never closes. always: it never opens.
+# off: it never closes. always: it never opens. observe: it never closes, but powgate counts
+# what auto would have stopped.
 mode: auto
 
 adaptive:

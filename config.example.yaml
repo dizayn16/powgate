@@ -7,10 +7,16 @@ listen: "127.0.0.1:8080"
 # The application (required). Plain http:// only in v0.1.
 upstream: "http://127.0.0.1:3000"
 
-# Admin API: GET/HEAD /healthz and /status, PUT /mode. No authentication, so it
-# must be a loopback address; every local process can use it.
+# Admin API: GET/HEAD /healthz, /status and /metrics, PUT /mode. No authentication,
+# so it must be a loopback address; every local process can use it.
 # Default: null (disabled).
 admin_listen: "127.0.0.1:9090"
+
+# Only GET/HEAD /metrics (Prometheus) and /healthz, on any address, for a Prometheus
+# or a probe that cannot reach admin_listen, such as one in another container:
+# "0.0.0.0:9091". No authentication: whoever can connect sees the request rates, the
+# route prefixes and the mode. Never publish it to the internet.
+metrics_listen: null
 
 # Peers whose X-Forwarded-For / -Host / -Proto headers are believed, and the only
 # ones whose other X-Forwarded-*, X-Original-*, X-Host and client-IP headers (such
@@ -25,7 +31,9 @@ trusted_proxies: ["127.0.0.1/32", "::1/128"]
 # survive restarts). Default: null.
 secret_file: "/etc/powgate/secret"
 
-# off | auto | always (changeable at runtime through the admin API).
+# off | observe | auto | always (changeable at runtime through the admin API).
+# observe is a dry run of auto: nobody is challenged, but powgate counts what auto would
+# refuse. Start with it to see whether the thresholds below fit your traffic.
 mode: auto
 
 cookie:

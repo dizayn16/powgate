@@ -1,0 +1,15 @@
+# What Prometheus does in this demo: it fetches powgate's metrics and checks the alerts. A
+# real site needs the same, but not as often.
+
+global:
+  # DEMO ONLY: so often that you can watch an attack come and go. 15s is plenty for a real
+  # site, and the default for both is 1m.
+  scrape_interval: 2s
+  evaluation_interval: 2s
+
+rule_files: [alerts.yml]
+
+scrape_configs:
+  - job_name: powgate
+    static_configs:
+      - targets: ["powgate:9091"]  # metrics_listen in powgate.yaml

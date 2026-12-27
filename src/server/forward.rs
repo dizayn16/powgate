@@ -20,6 +20,7 @@ use super::headers::{
     KEEP_ALIVE, PROXY_CONNECTION, X_FORWARDED_FOR, X_FORWARDED_HOST, X_FORWARDED_PROTO,
     X_ORIGINAL_URL, X_REAL_IP, X_REWRITE_URL, lines,
 };
+use super::metrics::{Answer, Outcome, StatusClass, UpstreamError};
 use super::respond;
 use super::state::State;
 use super::tunnel::Tunnel;
@@ -154,12 +155,12 @@ pub(crate) async fn forward(
     body: Incoming,
     target: PathAndQuery,
     forwarding: Forwarding,
-) -> Response<ResBody> {
+) -> Answer<Outcome> {
     let tunnel = match upgrade_offer(&parts) {
         Some(protocols) => {
             let Some(slot) = state.capacity.tunnel(forwarding.visitor.concurrency_key) else {
                 tracing::debug!("upgrade refused: tunnel limit reached");
-                return respond::too_many_tunnels();
+                return Answer::new(Outcome::TooManyTunnels, respond::too_many_tunnels());
             };
             Some(PendingTunnel {
                 protocols,
@@ -189,7 +190,7 @@ pub(crate) async fn forward(
     uri.authority = Some(state.upstream.clone());
     uri.path_and_query = Some(target);
     let Ok(uri) = Uri::from_parts(uri) else {
-        return respond::bad_request();
+        return Answer::new(Outcome::BadRequest, respond::bad_request());
     };
     parts.uri = uri;
     parts.version = Version::HTTP_11;
@@ -204,15 +205,28 @@ pub(crate) async fn forward(
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
             tracing::debug!("upstream request failed: {error}");
-            return respond::json_error(StatusCode::BAD_GATEWAY, "bad_gateway");
+            if clock.client_failed() {
+                // The upstream request was given up because the rest of the client's body
+                // will never come. That says nothing about the upstream, and most likely
+                // nobody is there any more to read the answer.
+                return Answer::new(Outcome::Aborted, bad_gateway());
+            }
+            return upstream_failed(
+                state,
+                if error.is_connect() {
+                    UpstreamError::Connect
+                } else {
+                    UpstreamError::InvalidResponse
+                },
+            );
         }
         Err(Expired::Upstream) => {
             tracing::debug!("upstream response head timed out");
-            return respond::json_error(StatusCode::GATEWAY_TIMEOUT, "gateway_timeout");
+            return upstream_failed(state, UpstreamError::Timeout);
         }
         Err(Expired::Client) => {
             tracing::debug!("the client stalled its request body");
-            return respond::request_timeout();
+            return Answer::new(Outcome::RequestTimeout, respond::request_timeout());
         }
     };
     if forwarding.recorded {
@@ -231,7 +245,7 @@ pub(crate) async fn forward(
         }) = tunnel
         else {
             tracing::debug!("upstream switched protocols without an upgrade request");
-            return respond::json_error(StatusCode::BAD_GATEWAY, "bad_gateway");
+            return upstream_failed(state, UpstreamError::InvalidResponse);
         };
         let upstream = hyper::upgrade::on(&mut response);
         let (mut parts, _) = response.into_parts();
@@ -247,7 +261,7 @@ pub(crate) async fn forward(
             stop: conn.stop.clone(),
         };
         tokio::spawn(tunnel.run());
-        return Response::from_parts(parts, ResBody::empty());
+        return passed_on(state, Response::from_parts(parts, ResBody::empty()));
     }
 
     let (mut parts, body) = response.into_parts();
@@ -255,7 +269,35 @@ pub(crate) async fn forward(
     // hyper adapts the version to the client's request; never echo an HTTP/1.0
     // upstream's version to an HTTP/1.1 client.
     parts.version = Version::HTTP_11;
-    Response::from_parts(parts, ResBody::upstream(body))
+    passed_on(state, Response::from_parts(parts, ResBody::upstream(body)))
+}
+
+/// Counts and passes on the upstream's answer (its status is that of `response`).
+fn passed_on(state: &State, response: Response<ResBody>) -> Answer<Outcome> {
+    state
+        .metrics
+        .upstream_responses
+        .add(StatusClass::of(response.status()));
+    Answer::new(Outcome::Forwarded, response)
+}
+
+/// Counts and answers a request that got no usable answer from the upstream.
+fn upstream_failed(state: &State, error: UpstreamError) -> Answer<Outcome> {
+    state.metrics.upstream_errors.add(error);
+    match error {
+        UpstreamError::Connect | UpstreamError::InvalidResponse => {
+            Answer::new(Outcome::BadGateway, bad_gateway())
+        }
+        UpstreamError::Timeout => Answer::new(
+            Outcome::GatewayTimeout,
+            respond::json_error(StatusCode::GATEWAY_TIMEOUT, "gateway_timeout"),
+        ),
+    }
+}
+
+/// `502 {"error":"bad_gateway"}`.
+fn bad_gateway() -> Response<ResBody> {
+    respond::json_error(StatusCode::BAD_GATEWAY, "bad_gateway")
 }
 
 /// The `Upgrade` lines of an upgrade request: HTTP/1.1, a `Connection` token

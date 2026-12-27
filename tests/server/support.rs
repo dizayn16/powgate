@@ -2,6 +2,7 @@
 //! small HTTP clients (hyper for ordinary requests, raw TCP for the rest).
 
 use std::convert::Infallible;
+use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,9 +25,11 @@ use powgate::pow::{self, Challenge, VerifyRequest};
 use powgate::server::Server;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
+
+use crate::scrape::Scrape;
 
 /// Host header sent by default.
 pub const HOST: &str = "app.example";
@@ -249,7 +252,11 @@ async fn upstream_handler(
         .iter()
         .map(|(name, value)| json!([name.as_str(), String::from_utf8_lossy(value.as_bytes())]))
         .collect();
-    let body = request.into_body().collect().await.unwrap().to_bytes();
+    // A client that breaks off its body does not wait for the echo.
+    let body = match request.into_body().collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(_) => Bytes::new(),
+    };
     let echo = json!({
         "method": method,
         "target": target,
@@ -309,6 +316,8 @@ impl Echo {
 pub struct Gate {
     pub addr: SocketAddr,
     pub admin: SocketAddr,
+    /// Only with `metrics_listen`, see [`METRICS`].
+    pub metrics: Option<SocketAddr>,
     pub upstream: Upstream,
     pub secret: Secret,
     stop: Option<oneshot::Sender<()>>,
@@ -332,6 +341,23 @@ pub fn group(i: usize) -> String {
     format!("198.{}.{}.1", 18 + i / 256, i % 256)
 }
 
+/// An ephemeral metrics listener.
+pub const METRICS: &str = "metrics_listen: \"127.0.0.1:0\"\n";
+
+/// Sends `count` requests concurrently, each on its own connection and from a client
+/// group of its own: load that no group is to blame for.
+pub async fn distributed_load(gate: &Gate, path: &str, count: usize) {
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..count {
+        let client = group(i);
+        let request = api(path, &[("x-forwarded-for", client.as_str())]);
+        tasks.spawn(send(gate.addr, request));
+    }
+    while let Some(reply) = tasks.join_next().await {
+        reply.unwrap();
+    }
+}
+
 /// `mode: always` with one cheap level (8 bits), for gate tests.
 pub const ALWAYS: &str = "mode: always\nadaptive:\n  levels:\n    - { bits: 8, rps: 1000000 }\n";
 
@@ -350,6 +376,7 @@ impl Gate {
         let server = Server::bind(config, secret.clone()).await.unwrap();
         let addr = server.local_addr();
         let admin = server.admin_addr().unwrap();
+        let metrics = server.metrics_addr();
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(server.serve(async {
             let _ = stopped.await;
@@ -357,6 +384,7 @@ impl Gate {
         Gate {
             addr,
             admin,
+            metrics,
             upstream,
             secret,
             stop: Some(stop),
@@ -387,6 +415,38 @@ impl Gate {
             .await;
         assert_eq!(reply.status, StatusCode::OK);
         reply.json()
+    }
+
+    /// `PUT /mode`.
+    pub async fn set_mode(&self, mode: &str) {
+        let put = request("PUT", "/mode", &[("host", "localhost")], mode);
+        assert_eq!(self.admin(put).await.status, StatusCode::NO_CONTENT);
+    }
+
+    /// `/metrics` of the admin listener. It includes everything that has been answered
+    /// before the call, because powgate serves a text for at most 250 ms.
+    pub async fn scrape(&self) -> Scrape {
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        let reply = self
+            .admin(request("GET", "/metrics", &[("host", "localhost")], ""))
+            .await;
+        assert_eq!(reply.status, StatusCode::OK);
+        Scrape::parse(&reply.text())
+    }
+
+    /// Scrapes until `condition` holds and returns that scrape; panics after 10 s.
+    pub async fn scrape_when(&self, what: &str, condition: impl Fn(&Scrape) -> bool) -> Scrape {
+        let started = std::time::Instant::now();
+        loop {
+            let scrape = self.scrape().await;
+            if condition(&scrape) {
+                return scrape;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{what}: {scrape:#?}"
+            );
+        }
     }
 
     /// Polls `/status` until `condition` holds and returns that document; panics after
@@ -603,6 +663,25 @@ pub fn craft_challenge(
     Challenge::new(secret, &ctx, bits, ts, [7; 16])
 }
 
+/// Obtains a token of `bits` for the client `ip` with `user_agent` at the verify endpoint,
+/// without a challenge page: that works in every mode. Returns the cookie pair.
+pub async fn mint_token(gate: &Gate, ip: &str, user_agent: &str, bits: u8) -> String {
+    let challenge = craft_challenge(&gate.secret, ip, HOST, Some(user_agent), bits, now());
+    let body = VerifyRequest {
+        ts: challenge.ts,
+        bits,
+        rand: challenge.rand,
+        seed: challenge.seed,
+        nonces: pow::solve(&challenge.seed, bits),
+    }
+    .to_json();
+    let headers = [("x-forwarded-for", ip), ("user-agent", user_agent)];
+    let reply = gate.send(verify_request(&headers, &body)).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    let set_cookie = reply.header("set-cookie");
+    set_cookie.split(';').next().unwrap().to_owned()
+}
+
 /// Unix seconds.
 pub fn now() -> u64 {
     std::time::SystemTime::now()
@@ -638,12 +717,41 @@ pub async fn read_head(stream: &mut TcpStream) -> String {
     String::from_utf8(head).unwrap()
 }
 
-/// A local address that refuses connections: an ephemeral port that was bound and
-/// released again. (A socket that stays bound without listening would reserve the
-/// port, but macOS lets connections to it time out instead of refusing them.)
+/// A local address that refuses every connection at once, until the tests end.
+///
+/// The port stays taken: the kernel may give a free one to a parallel test at any moment,
+/// and then that test's server answers. What takes it is a socket that does not listen. It
+/// is connected elsewhere, because macOS lets connections to a merely bound one time out.
 pub async fn closed_port() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap()
+    let elsewhere = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let connected = socket.connect(elsewhere.local_addr().unwrap());
+    let connected = connected.await.unwrap();
+    let addr = connected.local_addr().unwrap();
+    // Never closed: a guard for the caller to keep could be dropped too early by mistake.
+    std::mem::forget((connected, elsewhere));
+    addr
+}
+
+/// It depends on the operating system whether [`closed_port`] keeps its promises.
+#[tokio::test]
+async fn a_closed_port_refuses_connections_and_stays_taken() {
+    let addr = closed_port().await;
+    let connect = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr));
+    let error = connect.await.expect("no answer").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
+    let error = TcpSocket::new_v4().unwrap().bind(addr).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::AddrInUse);
+}
+
+/// Asserts that nobody listens any more where the server accepted `connection`, which it
+/// has closed since. The end that is still open here keeps the port taken, so that no
+/// parallel test can be listening there now.
+pub async fn assert_nobody_listens(connection: &TcpStream) {
+    let addr = connection.peer_addr().unwrap();
+    let error = TcpStream::connect(addr).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
 }
 
 /// Waits until the server closes `stream` (reading and discarding whatever it still

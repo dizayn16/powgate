@@ -1,5 +1,6 @@
 upstream: "http://[::1]:3000"
 admin_listen: null
+metrics_listen: null
 secret_file: ~
 limits: { per_block_rps: null, per_block_burst: null }
 timeouts: { upload_min_rate: null, upload: }

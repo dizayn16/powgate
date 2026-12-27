@@ -79,6 +79,8 @@ struct UploadState {
     waiting_since: Option<Instant>,
     /// Whether the body is complete (or there is none).
     finished: bool,
+    /// Whether the client broke the body off, so that it will never be complete.
+    failed: bool,
 }
 
 /// Progress of one forwarded request, shared between [`UploadBody`] (polled by the
@@ -102,8 +104,15 @@ impl UploadClock {
                 waited: Duration::ZERO,
                 waiting_since: None,
                 finished,
+                failed: false,
             }),
         })
+    }
+
+    /// Whether the client broke its body off: it went away or sent an invalid one. An
+    /// upstream request that fails after that has failed because of it.
+    pub(crate) fn client_failed(&self) -> bool {
+        self.lock().failed
     }
 
     /// The state stays consistent between statements, so a poisoned lock is
@@ -132,6 +141,11 @@ impl UploadClock {
         state.received = state.received.saturating_add(bytes);
         state.progress = now;
         state.finished |= end;
+    }
+
+    /// The body ended with an error of the client's.
+    fn on_failure(&self) {
+        self.lock().failed = true;
     }
 
     fn verdict(&self, limits: &UploadLimits, now: Instant) -> Verdict {
@@ -253,7 +267,11 @@ impl Body for UploadBody {
                             .map_or(0, |data| u64::try_from(data.len()).unwrap_or(u64::MAX)),
                         this.inner.is_end_stream(),
                     ),
-                    Some(Err(_)) | None => (0, true),
+                    Some(Err(_)) => {
+                        this.clock.on_failure();
+                        (0, true)
+                    }
+                    None => (0, true),
                 };
                 this.clock.on_frame(bytes, end);
                 Poll::Ready(frame.map(|frame| frame.map_err(BoxError::from)))
@@ -335,6 +353,7 @@ mod tests {
             waited: Duration::from_secs(waited),
             waiting_since: since.map(|s| origin + Duration::from_secs(s)),
             finished: false,
+            failed: false,
         }
     }
 
@@ -352,6 +371,18 @@ mod tests {
             allowed_wait(u64::MAX, NonZeroU64::MIN),
             Duration::from_millis(u64::MAX)
         );
+    }
+
+    #[test]
+    fn only_a_failure_of_the_client_counts_as_one() {
+        let clock = UploadClock::new(false);
+        clock.on_wait();
+        clock.on_frame(3, false);
+        clock.on_frame(0, true);
+        assert!(!clock.client_failed(), "a complete body");
+        assert!(!UploadClock::new(true).client_failed(), "no body");
+        clock.on_failure();
+        assert!(clock.client_failed());
     }
 
     #[test]

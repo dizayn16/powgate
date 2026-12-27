@@ -12,6 +12,7 @@ use hyper::body::{Body as _, Incoming};
 
 use super::body::ResBody;
 use super::headers::first;
+use super::metrics::{Answer, Verification, VerificationTally};
 use super::respond::{self, Reason};
 use super::state::{State, unix_now};
 use super::visitor::Visitor;
@@ -23,40 +24,59 @@ use crate::token;
 /// The path of the verify endpoint.
 pub(crate) const PATH: &str = "/.powgate/verify";
 
+/// Answers a request, which `tally` counts.
 pub(crate) async fn handle(
     state: &State,
     peer: SocketAddr,
     parts: Parts,
     body: Incoming,
+    tally: VerificationTally,
 ) -> Response<ResBody> {
+    let answer = answer(state, peer, parts, body).await;
+    tally.close(answer)
+}
+
+async fn answer(
+    state: &State,
+    peer: SocketAddr,
+    parts: Parts,
+    body: Incoming,
+) -> Answer<Verification> {
+    let bad_request = || Answer::new(Verification::BadRequest, respond::bad_request());
     // Step 1.
     if parts.method != Method::POST {
-        return respond::method_not_allowed("POST");
+        return Answer::new(
+            Verification::MethodNotAllowed,
+            respond::method_not_allowed("POST"),
+        );
     }
     // Step 2: the limiter only needs the IP block.
     let visitor = Visitor::identify(state, peer, &parts.headers);
     if let Admission::Limited { retry_after_secs } = state.limits.check_verify(visitor.block.key())
     {
-        return state
-            .pages
-            .too_many_requests(Reason::RateLimited, retry_after_secs, None);
+        return Answer::new(
+            Verification::RateLimited,
+            state
+                .pages
+                .too_many_requests(Reason::RateLimited, retry_after_secs, None),
+        );
     }
     // Step 3.
     if !pow::is_json_content_type(first(&parts.headers, &CONTENT_TYPE)) {
-        return respond::bad_request();
+        return bad_request();
     }
     // Step 4.
     let Some(body) = read_body(body, MAX_VERIFY_BODY_LEN, state.config.timeouts.header_read).await
     else {
-        return respond::bad_request();
+        return bad_request();
     };
     // Step 5.
     let Ok(request) = VerifyRequest::parse(&body) else {
-        return respond::bad_request();
+        return bad_request();
     };
     // Step 6.
     let Ok(ctx) = visitor.context(&parts.headers, &parts.uri) else {
-        return respond::bad_request();
+        return bad_request();
     };
     // Steps 7 to 10.
     let now = unix_now();
@@ -70,7 +90,7 @@ pub(crate) async fn handle(
             tracing::debug!(error = error.code(), "challenge solution refused");
             let status =
                 StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::BAD_REQUEST);
-            return respond::json_error(status, error.code());
+            return Answer::new(error.into(), respond::json_error(status, error.code()));
         }
     };
     // Step 11.
@@ -85,14 +105,14 @@ pub(crate) async fn handle(
     );
     // The cookie name is an RFC 6265 token and the token is ASCII, so this holds.
     let Ok(set_cookie) = HeaderValue::try_from(set_cookie) else {
-        return respond::internal_error();
+        return Answer::new(Verification::InternalError, respond::internal_error());
     };
     let mut response = Response::new(ResBody::empty());
     *response.status_mut() = StatusCode::NO_CONTENT;
     let headers = response.headers_mut();
     headers.insert(SET_COOKIE, set_cookie);
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+    Answer::new(Verification::Ok, response)
 }
 
 /// Reads a request body of at most `limit` bytes within `deadline`. `None` if the

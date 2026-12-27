@@ -13,15 +13,15 @@ listed here.
   defaults. Duplicate keys are errors too.
 * Every key is optional except `upstream`. To use a default, leave the key out.
 * `null` (written `null`, `~` or as an empty value) is accepted only for
-  `admin_listen`, `secret_file`, `limits.per_block_rps`, `limits.per_block_burst`,
-  `source_share` (in `adaptive` and in a route's `adaptive` block),
-  `timeouts.upload_min_rate` and `timeouts.upload`; for any other key it is an
-  error. `admin_listen: null`, `secret_file: null` and `timeouts.upload: null` mean
-  the same as leaving the key out. `limits.per_block_rps: null` disables the
-  per-IP-block cap, whereas leaving it out keeps the default of 300;
-  `limits.per_block_burst` may only be `null` when the cap is disabled (see
-  [`limits`](#limits)). Likewise `timeouts.upload_min_rate: null` turns the minimum
-  upload rate off, whereas leaving it out keeps the default of 1024, and
+  `admin_listen`, `metrics_listen`, `secret_file`, `limits.per_block_rps`,
+  `limits.per_block_burst`, `source_share` (in `adaptive` and in a route's `adaptive`
+  block), `timeouts.upload_min_rate` and `timeouts.upload`; for any other key it is an
+  error. `admin_listen: null`, `metrics_listen: null`, `secret_file: null` and
+  `timeouts.upload: null` mean the same as leaving the key out.
+  `limits.per_block_rps: null` disables the per-IP-block cap, whereas leaving it out
+  keeps the default of 300; `limits.per_block_burst` may only be `null` when the cap is
+  disabled (see [`limits`](#limits)). Likewise `timeouts.upload_min_rate: null` turns the
+  minimum upload rate off, whereas leaving it out keeps the default of 1024, and
   `adaptive.source_share: null` turns off the measuring of single client groups,
   whereas leaving it out keeps the default of 0.25.
 * Errors name the key path, for example `adaptive.levels[1].bits` or
@@ -45,10 +45,11 @@ listed here.
 |-------------------|--------------------------|----------------------------------|------------|---------|
 | `listen`          | socket address           | `"127.0.0.1:8080"`               | port 0 allowed (ephemeral port, for tests) | Address of the proxy listener. The front proxy (Caddy, Nginx) connects here. |
 | `upstream`        | string (URL)             | **required**                     | `http://host[:port]` with an optional trailing `/`; scheme case-insensitive; `host` is a DNS name or IPv4 address (`[A-Za-z0-9.-]`, 1 to 253 characters) or a bracketed IPv6 literal; port 1–65535, default 80; no user info, no path other than `/`, no query, no fragment. `https://` is rejected in v0.1. | The application. powgate forwards to it over plain HTTP/1.1. |
-| `admin_listen`    | socket address or null   | null (disabled)                  | must be a loopback address (`127.0.0.0/8` or `::1`); must differ from `listen` unless both use port 0 | Admin API (PROTOCOL.md §7.9): `GET`/`HEAD` `/healthz` and `/status`, `PUT /mode`. It has no authentication, hence loopback only, and its `Host` check stops only DNS rebinding from web pages: every local process can use it, and so can a server-side request forgery (SSRF) bug in another service on the machine. Leave it unset where that is not acceptable. Its connections do not count against `limits.max_connections`. |
-| `trusted_proxies` | list of networks         | `["127.0.0.1/32", "::1/128"]`    | at most 1024 entries; may be empty | Peers whose `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` are believed (see PROTOCOL.md §3), and the only peers whose forwarding, client-IP and identity headers reach the application: every other `X-Forwarded-*` header (such as `X-Forwarded-Port`, or `X-Forwarded-User` from an authenticating proxy), every `X-Original-*` header, `X-Host`, and client-IP headers such as `True-Client-IP` are removed from requests of other peers (PROTOCOL.md §7.8). With an empty list these headers are ignored or removed, and every client is identified by its TCP address. List the front proxy's own addresses (`/32`, `/128`), never a network that other hosts or containers can connect from: they could fake any client address and, with an `allowlist`, bypass the gate. If the front proxy's address is missing, every visitor counts as the proxy: one IP block that shares every per-block limit and cap, and one client group that is challenged as a whole at a fraction of the thresholds (see [`adaptive`](#adaptive), `source_share`). |
+| `admin_listen`    | socket address or null   | null (disabled)                  | must be a loopback address (`127.0.0.0/8` or `::1`); must differ from `listen` unless both use port 0 | Admin API (PROTOCOL.md §7.9): `GET`/`HEAD` `/healthz`, `/status` and `/metrics`, `PUT /mode`. It has no authentication, hence loopback only, and its `Host` check stops only DNS rebinding from web pages: every local process can use it, and so can a server-side request forgery (SSRF) bug in another service on the machine. Leave it unset where that is not acceptable. Its connections do not count against `limits.max_connections`. |
+| `metrics_listen`  | socket address or null   | null (disabled)                  | any address; must differ from `listen` and `admin_listen` unless its port is 0 | A listener that serves only `GET`/`HEAD` of `/metrics` (Prometheus text format) and `/healthz` (PROTOCOL.md §7.9), for a Prometheus or a probe that cannot reach the loopback address of `admin_listen`, such as one in another container. It works with and without `admin_listen`. **There is no authentication and no `Host` check: whoever can connect can read your request rates, route prefixes and the mode. Bind it to a private network and never publish it to the internet.** It serves one request per connection, and at most 32 connections at once and 320 per second; these do not count against `limits.max_connections`, so nobody can take places away from visitors here. The `timeouts` apply as to every connection. |
+| `trusted_proxies` | list of networks         | `["127.0.0.1/32", "::1/128"]`    | at most 1024 entries; may be empty | Peers whose `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` are believed (see PROTOCOL.md §3), and the only peers whose forwarding, client-IP and identity headers reach the application: every other `X-Forwarded-*` header (such as `X-Forwarded-Port`, or `X-Forwarded-User` from an authenticating proxy), every `X-Original-*` header, `X-Host`, and client-IP headers such as `True-Client-IP` are removed from requests of other peers (PROTOCOL.md §7.8). With an empty list these headers are ignored or removed, and every client is identified by its TCP address. List the front proxy's own addresses (`/32`, `/128`), never a network that other hosts or containers can connect from: they could fake any client address and, with an `allowlist`, bypass the gate. If the front proxy's address is missing, every visitor counts as the proxy: one IP block that shares every per-block limit and cap, and one client group that is challenged as a whole at a fraction of the thresholds (see [`adaptive`](#adaptive), `source_share`). To point this out, powgate logs a warning, at most once in 10 minutes, when a peer that is not in the list sends `X-Forwarded-For` and has an address that is not public (loopback, private, shared `100.64.0.0/10`, link-local or IPv6 unique local); it names the peer. Peers with public addresses are never named: any client can send the header. |
 | `secret_file`     | string (path) or null    | null                             | checked when the secret is loaded (see [Secret](#secret)) | File holding the HMAC secret. Ignored when `POWGATE_SECRET` is set. |
-| `mode`            | `off` \| `auto` \| `always` | `auto`                        | exactly one of these lowercase words (unquoted `off` works) | Initial protection mode; the admin API can change it at runtime. `off`: never challenge (`ratelimit` routes and the concurrency caps still apply). `auto`: the adaptive levels decide. `always`: the effective level is at least 1 everywhere. |
+| `mode`            | `off` \| `observe` \| `auto` \| `always` | `auto`           | exactly one of these lowercase words (unquoted `off` works) | Initial protection mode; the admin API can change it at runtime. `off`: never challenge (`ratelimit` routes and the concurrency caps still apply). `observe`: a dry run of `auto` that challenges nobody, but counts what `auto` would refuse; see [Mode `observe`](#mode-observe). `auto`: the adaptive levels decide. `always`: the effective level is at least 1 everywhere. |
 | `cookie`          | mapping                  | see below                        |            |         |
 | `challenge`       | mapping                  | see below                        |            |         |
 | `limits`          | mapping                  | see below                        |            |         |
@@ -83,7 +84,7 @@ listed here.
 | `per_block_burst`       | integer or null | `600` | 1–1 000 000; must be absent or `null` when `per_block_rps` is `null`, and must not be `null` otherwise | Burst of the per-IP-block cap. |
 | `verify_per_ip_per_min` | integer | `300`   | 1–1 000 000 | Solution submissions per IP block per minute (also the burst). Verifying is cheap; a low value can lock out a carrier's CGNAT range during an attack. |
 | `max_keys`              | integer | `100000` | 1–10 000 000 | Most keys (tokens or IP blocks) one limiter holds, and most client groups one adaptive engine measures separately; see below. |
-| `max_connections`       | integer | `4096`  | 1–1 000 000 | Most client connections the proxy listener holds at once, upgraded (WebSocket) connections included. At the cap powgate stops accepting: new connections wait in the kernel's accept queue until one closes, and powgate logs a warning (at most once a minute). The admin listener is not counted. |
+| `max_connections`       | integer | `4096`  | 1–1 000 000 | Most client connections the proxy listener holds at once, upgraded (WebSocket) connections included. At the cap powgate stops accepting: new connections wait in the kernel's accept queue until one closes, and powgate logs a warning (at most once a minute). The admin and metrics listeners are not counted. |
 | `per_block_in_flight`   | integer | `256`   | 1–1 000 000 | Most forwarded requests of one client group at once (see `ipv6_concurrency_prefix`), from forwarding until the response is complete. Beyond it a request gets `429 rate_limited` with `Retry-After: 1` (PROTOCOL.md §7.4). |
 | `max_tunnels`           | integer | `1024`  | 1–1 000 000 | Most upgraded (WebSocket) connections at once. Beyond it an upgrade request gets `503` with `{"error":"too_many_tunnels"}` and `Retry-After: 30` (PROTOCOL.md §7.8). |
 | `per_block_tunnels`     | integer | `256`   | 1–1 000 000 | Most upgraded connections of one client group at once; beyond it, the same `503`. |
@@ -106,8 +107,8 @@ connection (client and upstream), so allow about 2 × `max_connections` open fil
 (`ulimit -n`, or `LimitNOFILE=` in a systemd unit). The per-block caps count client
 groups: users behind one CGNAT address, or in one IPv6 /48 by default, share them,
 and if `trusted_proxies` misses the front proxy, all visitors are one group and
-share them. `/status` reports the open connections, tunnels and requests in flight
-(PROTOCOL.md §7.9).
+share them. `/status` and `/metrics` report the open connections, tunnels and requests
+in flight (PROTOCOL.md §7.9).
 
 **Memory bound.** Every limiter (per token, per block, verify, and each `ratelimit`
 route) holds at most `max_keys` keys. When a new key arrives at capacity, the
@@ -127,7 +128,8 @@ all of them, on a background thread; for 100 000 groups that takes about a milli
 on a current processor. A group is forgotten after about two windows of silence (later
 if it has sent much), and memory goes back once most groups are gone. Groups that find
 the table full are not measured separately; what they send counts towards the level for
-everyone, and `/status` reports how many of their events there were (`untracked_hits`).
+everyone, and `/status` (`untracked_hits`) and `/metrics`
+(`powgate_untracked_events_total`) report how many of their events there were.
 
 ### `adaptive`
 
@@ -198,8 +200,8 @@ Behaviour (full definition in `src/adaptive.rs`):
   becomes calm.
 * The engine works in one-second ticks: rates, the shared level and the calm timers
   only change at a tick (a group's own level also rises in between, see below). The
-  metrics that the admin endpoint `/status` reports are those of the last tick, so
-  they can be up to one second old.
+  rates that `/status` and `/metrics` report are those of the last tick, so they can be
+  up to one second old.
 
 #### Client groups
 
@@ -228,7 +230,7 @@ levels with every threshold multiplied by `source_share`:
   there are, and up to three of them as networks (`203.0.113.0/24`) with their rates.
   `/status` only shows numbers: `counted` holds the rates that the shared level is
   computed from, next to the totals, and `sources` how many groups are `tracked` and
-  `gated` (PROTOCOL.md §7.9).
+  `gated`. `/metrics` has the same numbers (PROTOCOL.md §7.9).
 
 One group alone, whatever it sends, can therefore neither raise the shared level nor,
 as long as `source_share` is at most half of `hysteresis`, keep it up. It contributes less
@@ -297,6 +299,42 @@ Known effects:
   through briefly at the start of every pulse that follows a drop of the level.
 * Upgraded (WebSocket) connections opened before the level rose stay open while
   they carry traffic; `timeouts.tunnel_idle` closes idle ones.
+
+#### Mode `observe`
+
+A dry run of `auto`, to find out on real traffic whether the thresholds fit before anybody
+is challenged. The engines measure, client groups get levels of their own and every
+request is decided exactly as in `auto`, tokens included; but the gate refuses nothing,
+and the application receives what it would receive in mode `off`.
+
+* A request that `auto` would answer with the challenge page or with
+  `429 challenge_required` is forwarded and counted, as `navigation` or as `other`:
+  `would_refuse` in `/status`, `powgate_would_refuse_total` in `/metrics`. (So is one
+  that `auto` would answer with `400`, because its host is too long for a token; its
+  method and headers decide which of the two it is.)
+* `ratelimit` routes and the concurrency caps work as always. The limits for verified
+  traffic (`per_token_rps`, `per_block_rps`) are a part of the gate: they are not applied,
+  and powgate does not say whether they would have been reached.
+* `/status` shows the levels as computed, but `required` is 0, because nothing is
+  required.
+* When a level changes, or a client group would get one of its own, the line in the log
+  starts with `mode observe, nothing is challenged:` and says what "would" happen.
+* powgate warns that nothing is challenged in this mode: at startup, with
+  `--check-config`, and when the admin API sets it.
+
+How to read the result:
+
+* **The count is an upper bound.** With the gate closed, a visitor is asked once and then
+  holds a token for `cookie.ttl`. In `observe` nobody gets a token, so everything they
+  request while the level is up counts.
+* Refusals have effects of their own, which a dry run cannot show. A 404 scan that `auto`
+  absorbs causes no more `404`s, so the level can fall while the scan goes on; in
+  `observe` it stays up. And the refusals alone can hold up a level that has only
+  `not_found_per_sec` (see the known effects above); in `observe` it falls.
+* `adaptive.levels`, `source_share` and the other keys are read at startup, so changing
+  them takes a restart; changing the mode does not. The levels carry over from one mode
+  to the next: if one is above 0 when you change from `observe` to `auto`, the gate closes
+  at once.
 
 ### `path_normalization`
 
@@ -379,6 +417,8 @@ solve one new challenge.
 * `adaptive.levels[*].bits` and every route's `adaptive.levels[*].bits` ≤
   `adaptive.max_bits`.
 * `admin_listen` ≠ `listen` (unless both use port 0).
+* `metrics_listen` ≠ `listen` and `metrics_listen` ≠ `admin_listen` (unless its port is
+  0).
 * Route prefixes: no route may start with the prefix of an earlier route, which is
   tried first; list the more specific route first. After a `pass` route this only
   counts at a segment boundary, as for its matching: after `/oauth/callback`, the

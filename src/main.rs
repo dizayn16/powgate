@@ -78,6 +78,9 @@ fn check_config(path: &Path) -> ExitCode {
         }
     };
     // A warning is no error: neither stdout nor the status depends on it.
+    if let Some(warning) = config.mode.warning() {
+        eprintln!("{}: warning: {warning}", path.display());
+    }
     for warning in config.client_group_notes().warnings {
         eprintln!("{}: warning: {warning}", path.display());
     }

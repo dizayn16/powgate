@@ -7,7 +7,9 @@ use hyper::body::Incoming;
 use serde_json::{Value, json};
 
 use super::body::ResBody;
+use super::exposition;
 use super::headers::first;
+use super::metrics::Label as _;
 use super::respond;
 use super::state::State;
 use super::verify::read_body;
@@ -27,7 +29,8 @@ pub(crate) async fn handle(state: &State, parts: Parts, body: Incoming) -> Respo
     match parts.uri.path() {
         "/healthz" if read_only => healthz(),
         "/status" if read_only => status(state),
-        "/healthz" | "/status" => respond::method_not_allowed("GET, HEAD"),
+        "/metrics" if read_only => exposition::metrics(state).await,
+        "/healthz" | "/status" | "/metrics" => respond::method_not_allowed("GET, HEAD"),
         "/mode" if parts.method == Method::PUT => set_mode(state, body).await,
         "/mode" => respond::method_not_allowed("PUT"),
         _ => respond::not_found(),
@@ -35,7 +38,7 @@ pub(crate) async fn handle(state: &State, parts: Parts, body: Incoming) -> Respo
 }
 
 /// `200 ok\n`.
-fn healthz() -> Response<ResBody> {
+pub(crate) fn healthz() -> Response<ResBody> {
     let mut response = Response::new(ResBody::full("ok\n"));
     let headers = response.headers_mut();
     headers.insert(
@@ -46,8 +49,8 @@ fn healthz() -> Response<ResBody> {
     response
 }
 
-/// `200` with the mode, every engine and the limiter statistics (informational; the
-/// shape may change before 1.0).
+/// `200` with the mode, the would-be refusals of mode `observe`, every engine and the
+/// limiter statistics (informational; the shape may change before 1.0).
 fn status(state: &State) -> Response<ResBody> {
     let adaptive = &state.adaptive;
     let snapshot = adaptive.snapshot();
@@ -60,7 +63,7 @@ fn status(state: &State) -> Response<ResBody> {
                 index: *index,
                 action: ActionKind::Challenge,
             };
-            let required = adaptive.shared_requirement(route);
+            let required = adaptive.shared_requirement(snapshot.mode, route);
             let mut value = engine_json(engine, engine_snapshot, required);
             if let Value::Object(object) = &mut value {
                 object.insert("index".to_owned(), json!(index));
@@ -72,6 +75,14 @@ fn status(state: &State) -> Response<ResBody> {
             Some(value)
         })
         .collect();
+    // Since the start: what the gate would have refused in mode `auto`, but did not in mode
+    // `observe`.
+    let would_refuse: Value = state
+        .metrics
+        .would_refuse
+        .iter()
+        .map(|(kind, count)| (kind.as_str().to_owned(), json!(count)))
+        .collect();
     let limits = state.limits.stats();
     let capacity = &state.capacity;
     let (requests_in_flight, blocks_in_flight) = capacity.in_flight_stats();
@@ -79,10 +90,11 @@ fn status(state: &State) -> Response<ResBody> {
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_secs": state.started.elapsed().as_secs(),
         "mode": snapshot.mode.as_str(),
+        "would_refuse": would_refuse,
         "global": engine_json(
             adaptive.global(),
             &snapshot.global,
-            adaptive.shared_requirement(RouteMatch::Default),
+            adaptive.shared_requirement(snapshot.mode, RouteMatch::Default),
         ),
         "routes": routes,
         "limiters": {
@@ -111,8 +123,9 @@ fn status(state: &State) -> Response<ResBody> {
 /// One engine: its shared level (mode not applied) and window rates; `counted`, the
 /// part of those rates that the level is computed from; `sources`, how many client
 /// groups it tracks and how many of them have a level of their own; and `required`, the
-/// level and difficulty that requests it counts must meet once the mode is applied,
-/// unless their group's own level asks for more. Networks are only named in the log.
+/// level and difficulty that requests it counts must meet once the mode is applied
+/// (nothing in the modes `off` and `observe`), unless their group's own level asks for
+/// more. Networks are only named in the log.
 fn engine_json(engine: &Engine, snapshot: &EngineSnapshot, required: Requirement) -> Value {
     json!({
         "level": snapshot.level,
@@ -135,7 +148,7 @@ fn engine_json(engine: &Engine, snapshot: &EngineSnapshot, required: Requirement
     })
 }
 
-/// `PUT /mode`: `off`, `auto` or `always`, surrounding ASCII whitespace ignored.
+/// `PUT /mode`: `off`, `observe`, `auto` or `always`, surrounding ASCII whitespace ignored.
 async fn set_mode(state: &State, body: Incoming) -> Response<ResBody> {
     let mode = read_body(body, MAX_MODE_BODY_LEN, state.config.timeouts.header_read)
         .await
@@ -151,6 +164,9 @@ async fn set_mode(state: &State, body: Incoming) -> Response<ResBody> {
     state.adaptive.set_mode(mode);
     if previous != mode {
         tracing::warn!("protection mode changed from {previous} to {mode} through the admin API");
+        if let Some(warning) = mode.warning() {
+            tracing::warn!("{warning}");
+        }
     }
     let mut response = Response::new(ResBody::empty());
     *response.status_mut() = StatusCode::NO_CONTENT;

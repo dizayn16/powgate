@@ -223,9 +223,18 @@
 //! * [`Mode::Auto`]: `level = max(Lg, Lr)`, `bits = max(bits_g(Lg), bits_r(Lr))`.
 //! * [`Mode::Always`]: the same with `Lg' = max(Lg, 1)` and, if the request has a
 //!   route engine, `Lr' = max(Lr, 1)`; so the effective level is at least 1.
+//! * [`Mode::Observe`]: nothing is required either, but [`Adaptive::record_request`]
+//!   also says what mode `auto` would require, and that it is not enforced
+//!   ([`Demand::enforced`]).
 //!
 //! Engines keep computing levels in every mode (for `/status`); the mode only
 //! affects the requirement.
+//!
+//! [`Adaptive::record_request`] reads the mode exactly once, and the server reads it
+//! nowhere else for a request. So a request that is decided while the mode changes is
+//! treated as in the old mode or as in the new one, never by a mixture of the two: with
+//! two reads, a change from `observe` to `off` could enforce what `observe` only
+//! watches, and refuse a request that neither mode refuses.
 
 #[cfg(test)]
 mod bench;
@@ -258,6 +267,9 @@ pub const MAX_SOURCE_SHARE: f64 = 0.5;
 pub enum Mode {
     /// Never challenge (rate-limit routes still apply).
     Off,
+    /// A dry run of [`Mode::Auto`]: decide like it, but refuse nothing and only count
+    /// what it would refuse.
+    Observe,
     /// Challenge according to the adaptive levels (the default).
     #[default]
     Auto,
@@ -266,12 +278,29 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// `"off"`, `"auto"` or `"always"`.
+    /// Every mode, from the most permissive one to the strictest.
+    pub const ALL: [Mode; 4] = [Mode::Off, Mode::Observe, Mode::Auto, Mode::Always];
+
+    /// `"off"`, `"observe"`, `"auto"` or `"always"`.
     pub fn as_str(self) -> &'static str {
         match self {
             Mode::Off => "off",
+            Mode::Observe => "observe",
             Mode::Auto => "auto",
             Mode::Always => "always",
+        }
+    }
+
+    /// What an operator must not overlook about this mode, if there is anything: for the
+    /// log and for `--check-config`.
+    pub fn warning(self) -> Option<&'static str> {
+        match self {
+            Mode::Observe => Some(
+                "mode observe is a dry run: nothing is challenged. powgate forwards what mode \
+                 auto would refuse and only counts it; ratelimit routes and the resource limits \
+                 apply as always",
+            ),
+            Mode::Off | Mode::Auto | Mode::Always => None,
         }
     }
 }
@@ -282,9 +311,9 @@ impl fmt::Display for Mode {
     }
 }
 
-/// Error for a string that is not exactly `off`, `auto` or `always`.
+/// Error for a string that is not exactly `off`, `observe`, `auto` or `always`.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("invalid mode {0:?}: expected \"off\", \"auto\" or \"always\"")]
+#[error("invalid mode {0:?}: expected \"off\", \"observe\", \"auto\" or \"always\"")]
 pub struct ParseModeError(pub String);
 
 impl FromStr for Mode {
@@ -292,12 +321,10 @@ impl FromStr for Mode {
 
     /// Exact, case-sensitive match; no trimming.
     fn from_str(s: &str) -> Result<Mode, ParseModeError> {
-        match s {
-            "off" => Ok(Mode::Off),
-            "auto" => Ok(Mode::Auto),
-            "always" => Ok(Mode::Always),
-            other => Err(ParseModeError(other.to_owned())),
-        }
+        Mode::ALL
+            .into_iter()
+            .find(|mode| mode.as_str() == s)
+            .ok_or_else(|| ParseModeError(s.to_owned()))
     }
 }
 
@@ -353,6 +380,34 @@ impl Requirement {
     /// Whether the gate is closed (`level > 0`).
     pub fn is_active(self) -> bool {
         self.level > 0
+    }
+}
+
+/// What the gate asks of a request: what it has to prove, and whether it is held to it.
+/// Both come from one read of the mode (see the module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Demand {
+    /// What the request has to prove; in mode `observe`, what it would have to prove in
+    /// mode `auto`.
+    pub requirement: Requirement,
+    /// Whether the gate may refuse the request for it. `false` only in mode `observe`.
+    pub enforced: bool,
+}
+
+impl Demand {
+    /// For requests that the gate has nothing to do with.
+    pub const NONE: Demand = Demand {
+        requirement: Requirement::NONE,
+        enforced: true,
+    };
+
+    /// What the request really has to prove: nothing if it is not enforced.
+    fn required(self) -> Requirement {
+        if self.enforced {
+            self.requirement
+        } else {
+            Requirement::NONE
+        }
     }
 }
 
@@ -959,6 +1014,7 @@ fn mode_to_u8(mode: Mode) -> u8 {
         Mode::Off => 0,
         Mode::Auto => 1,
         Mode::Always => 2,
+        Mode::Observe => 3,
     }
 }
 
@@ -966,6 +1022,7 @@ fn mode_from_u8(value: u8) -> Mode {
     match value {
         0 => Mode::Off,
         2 => Mode::Always,
+        3 => Mode::Observe,
         _ => Mode::Auto,
     }
 }
@@ -1019,11 +1076,12 @@ impl Adaptive {
 
     /// Records the arrival of a request of `source` that matched `route`, in the
     /// engines that [`Adaptive::record`] names, and returns what the request has to
-    /// prove. One step for both, so that the request which takes its source over a
-    /// threshold is itself the first one that is gated, and no tick can come between
-    /// what the engines counted and what the gate does.
-    pub fn record_request(&self, route: RouteMatch, source: u128) -> Requirement {
-        self.require(route, |engine| engine.record_request(source))
+    /// prove and whether that is enforced. One step for all of it, so that the request
+    /// which takes its source over a threshold is itself the first one that is gated, no
+    /// tick can come between what the engines counted and what the gate does, and no
+    /// change of the mode between what is required and whether it is.
+    pub fn record_request(&self, route: RouteMatch, source: u128) -> Demand {
+        self.demand(self.mode(), route, |engine| engine.record_request(source))
     }
 
     /// Records `event` of a request of `source` that matched `route`: ignored for
@@ -1055,37 +1113,42 @@ impl Adaptive {
     }
 
     /// The requirement for a request of `source` that matched `route`; see the module
-    /// docs. [`Requirement::NONE`] for `pass` and `ratelimit` routes. Records nothing.
+    /// docs. [`Requirement::NONE`] for `pass` and `ratelimit` routes, and for every
+    /// route in the modes that require nothing (`off`, `observe`). Records nothing.
     pub fn requirement(&self, route: RouteMatch, source: u128) -> Requirement {
-        self.require(route, |engine| engine.source_level(source))
+        self.demand(self.mode(), route, |engine| engine.source_level(source))
+            .required()
     }
 
-    /// The requirement for a request that matched `route` and whose source has no
-    /// level of its own. Lock-free.
-    pub fn shared_requirement(&self, route: RouteMatch) -> Requirement {
-        self.require(route, |_| 0)
+    /// The requirement in `mode` for a request that matched `route` and whose source has
+    /// no level of its own. Lock-free. The mode is a parameter so that a caller who asks
+    /// about several routes gets answers for one and the same mode.
+    pub fn shared_requirement(&self, mode: Mode, route: RouteMatch) -> Requirement {
+        self.demand(mode, route, |_| 0).required()
     }
 
-    /// Combines the mode, the shared levels and the source's own levels. `own_level`
+    /// Combines `mode`, the shared levels and the source's own levels. `own_level`
     /// tells the latter; it is called once for every engine that measures `route`,
     /// whatever the mode.
-    fn require(&self, route: RouteMatch, own_level: impl Fn(&Engine) -> u8) -> Requirement {
+    fn demand(&self, mode: Mode, route: RouteMatch, own_level: impl Fn(&Engine) -> u8) -> Demand {
         let Some(route_engine) = self.challenge_route_engine(route) else {
-            return Requirement::NONE;
+            return Demand::NONE;
         };
-        let mode = self.mode();
         let mut requirement = Requirement::NONE;
         for engine in std::iter::once(&self.global).chain(route_engine) {
             let level = own_level(engine).max(engine.level());
             let level = match mode {
                 Mode::Off => 0,
-                Mode::Auto => level,
+                Mode::Observe | Mode::Auto => level,
                 Mode::Always => level.max(1),
             };
             requirement.level = requirement.level.max(level);
             requirement.bits = requirement.bits.max(engine.bits_at(level));
         }
-        requirement
+        Demand {
+            requirement,
+            enforced: mode != Mode::Observe,
+        }
     }
 
     /// The global engine.
@@ -1138,13 +1201,24 @@ mod tests {
 
     #[test]
     fn mode_round_trip() {
-        for m in [Mode::Off, Mode::Auto, Mode::Always] {
+        let a = adaptive(&default_config(), &[], Mode::Auto);
+        for m in Mode::ALL {
             assert_eq!(m.as_str().parse::<Mode>(), Ok(m));
             assert_eq!(m.to_string(), m.as_str());
+            assert_eq!(mode_from_u8(mode_to_u8(m)), m);
+            a.set_mode(m);
+            assert_eq!((a.mode(), a.snapshot().mode), (m, m));
         }
-        assert!("Auto".parse::<Mode>().is_err());
-        assert!(" auto".parse::<Mode>().is_err());
-        assert!("".parse::<Mode>().is_err());
+        assert_eq!(
+            Mode::ALL.map(Mode::as_str),
+            ["off", "observe", "auto", "always"]
+        );
+        for invalid in ["Auto", " auto", "Observe", "observed", ""] {
+            let error = invalid.parse::<Mode>().unwrap_err().to_string();
+            for m in Mode::ALL {
+                assert!(error.contains(&format!("\"{m}\"")), "{error}");
+            }
+        }
         assert_eq!(Mode::default(), Mode::Auto);
     }
 
@@ -1734,6 +1808,14 @@ mod tests {
         Requirement { level, bits }
     }
 
+    /// What [`Adaptive::record_request`] returns in the modes that enforce it.
+    fn enforced(level: u8, bits: u8) -> Demand {
+        Demand {
+            requirement: req(level, bits),
+            enforced: true,
+        }
+    }
+
     #[test]
     fn pass_and_ratelimit_traffic_is_ignored() {
         let a = adaptive(&default_config(), &routes(), Mode::Auto);
@@ -1811,6 +1893,19 @@ mod tests {
         assert_eq!(a.snapshot().mode, Mode::Off);
         for r in gated {
             assert_eq!(a.requirement(r, SOURCE), Requirement::NONE);
+            assert_eq!(a.record_request(r, SOURCE), enforced(0, 0));
+        }
+        // Mode observe requires nothing either, but tells what auto would.
+        a.set_mode(Mode::Observe);
+        for (r, bits) in [(RouteMatch::Default, 20), (SEARCH, 20), (BLOG, 20)] {
+            assert_eq!(a.requirement(r, SOURCE), Requirement::NONE);
+            assert_eq!(a.shared_requirement(Mode::Observe, r), Requirement::NONE);
+            assert_eq!(a.shared_requirement(Mode::Auto, r), req(2, bits));
+            let observed = Demand {
+                requirement: req(2, bits),
+                enforced: false,
+            };
+            assert_eq!(a.record_request(r, SOURCE), observed);
         }
         a.set_mode(Mode::Auto);
         assert_eq!(a.requirement(RouteMatch::Default, SOURCE), req(2, 20));
@@ -1819,11 +1914,93 @@ mod tests {
         assert_eq!(a.requirement(RouteMatch::Default, SOURCE), req(2, 20));
 
         // The gate never applies to pass and ratelimit routes.
-        for mode in [Mode::Off, Mode::Auto, Mode::Always] {
+        for mode in Mode::ALL {
             a.set_mode(mode);
-            assert_eq!(a.requirement(PASS, SOURCE), Requirement::NONE);
-            assert_eq!(a.requirement(RATELIMIT, SOURCE), Requirement::NONE);
+            for r in [PASS, RATELIMIT] {
+                assert_eq!(a.requirement(r, SOURCE), Requirement::NONE);
+                assert_eq!(a.record_request(r, SOURCE), Demand::NONE);
+            }
         }
+    }
+
+    /// The engines hear and do the same in mode `observe` as in `auto`, whatever the
+    /// traffic: levels, rates, sources, and what each request would have to prove.
+    #[test]
+    fn observe_computes_what_auto_does() {
+        let routes = routes();
+        let config = AdaptiveConfig::default();
+        let [auto, observe] =
+            [Mode::Auto, Mode::Observe].map(|mode| adaptive(&config, &routes, mode));
+        let mut levels = Vec::new();
+        for now in 1..=30 {
+            // A flood from one source, load from many small ones, and 404s.
+            for (route, source, n) in [(SEARCH, 1, 40), (BLOG, 2, 90)]
+                .into_iter()
+                .chain((10..60).map(|source| (RouteMatch::Default, source, now % 12)))
+            {
+                for _ in 0..n {
+                    let demand = auto.record_request(route, source);
+                    let observed = observe.record_request(route, source);
+                    assert!(demand.enforced && !observed.enforced);
+                    assert_eq!(demand.requirement, observed.requirement);
+                    for a in [&auto, &observe] {
+                        a.record(route, Event::UpstreamStatus(404), source);
+                    }
+                }
+            }
+            assert_eq!(auto.tick(now), observe.tick(now));
+            let (a, o) = (auto.snapshot(), observe.snapshot());
+            assert_eq!((&a.global, &a.routes), (&o.global, &o.routes));
+            levels.push((a.global.level, a.global.sources.gated));
+        }
+        // The traffic was one that both kinds of level react to.
+        assert!(levels.iter().any(|&(level, _)| level == 0), "{levels:?}");
+        assert!(
+            levels.iter().any(|&(level, gated)| level > 0 && gated > 0),
+            "{levels:?}"
+        );
+    }
+
+    /// Neither `off` nor `observe` refuses anything, so nothing may be refused while the
+    /// mode changes from one to the other either: a demand that is enforced (as in `off`)
+    /// and asks for something (as `observe` computes it) would be a mixture of the two.
+    #[test]
+    fn a_change_of_mode_never_mixes_two_modes() {
+        let a = adaptive(&default_config(), &[], Mode::Off);
+        record_n(&a, RouteMatch::Default, Event::Request, 8000);
+        a.tick(1);
+        assert_eq!(a.global().level(), 2);
+        let done = AtomicBool::new(false);
+        let (mut open, mut observed, mut mixed) = (0, 0, 0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    a.set_mode(Mode::Observe);
+                    a.set_mode(Mode::Off);
+                }
+            });
+            // Until both modes were met often enough, however the threads are scheduled.
+            let started = std::time::Instant::now();
+            while mixed == 0
+                && (open < 100_000 || observed < 100_000)
+                && started.elapsed() < Duration::from_secs(30)
+            {
+                match a.record_request(RouteMatch::Default, SOURCE) {
+                    Demand::NONE => open += 1,
+                    Demand {
+                        requirement: Requirement { level: 2, bits: 20 },
+                        enforced: false,
+                    } => observed += 1,
+                    _ => mixed += 1,
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(
+            mixed, 0,
+            "next to {open} in mode off and {observed} in observe"
+        );
+        assert!(open > 1000 && observed > 1000, "{open}, {observed}");
     }
 
     #[test]
@@ -1913,9 +2090,9 @@ mod tests {
         // The 25th request on /search is the first that has to prove something: what
         // the route's own table asks for.
         for _ in 0..24 {
-            assert_eq!(a.record_request(search, FLOODER), Requirement::NONE);
+            assert_eq!(a.record_request(search, FLOODER), Demand::NONE);
         }
-        assert_eq!(a.record_request(search, FLOODER), req(1, 18));
+        assert_eq!(a.record_request(search, FLOODER), enforced(1, 18));
         // Only the flooder, and only on that route.
         assert_eq!(a.requirement(search, FLOODER), req(1, 18));
         assert_eq!(a.requirement(search, VISITOR), Requirement::NONE);
@@ -1927,12 +2104,12 @@ mod tests {
         // The global engine has seen the same 25 requests; the 500th in all takes the
         // flooder to level 1 there, the 2000th to level 2.
         for _ in 0..474 {
-            assert_eq!(
-                a.record_request(RouteMatch::Default, FLOODER),
-                Requirement::NONE
-            );
+            assert_eq!(a.record_request(RouteMatch::Default, FLOODER), Demand::NONE);
         }
-        assert_eq!(a.record_request(RouteMatch::Default, FLOODER), req(1, 16));
+        assert_eq!(
+            a.record_request(RouteMatch::Default, FLOODER),
+            enforced(1, 16)
+        );
         // Level and bits are maximized over both engines.
         assert_eq!(a.requirement(search, FLOODER), req(1, 18));
         for _ in 0..1500 {
@@ -1945,7 +2122,7 @@ mod tests {
         // flooder for both engines but changes no shared level.
         for route in [RouteMatch::Default, search] {
             assert_eq!(a.requirement(route, VISITOR), Requirement::NONE);
-            assert_eq!(a.shared_requirement(route), Requirement::NONE);
+            assert_eq!(a.shared_requirement(Mode::Auto, route), Requirement::NONE);
         }
         let ticks = a.tick(1);
         let gated = ticks
@@ -1954,22 +2131,29 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(gated, [(None, 1), (Some(0), 1)]);
         assert_eq!(changes(ticks), []);
-        assert_eq!(a.record_request(search, VISITOR), Requirement::NONE);
+        assert_eq!(a.record_request(search, VISITOR), Demand::NONE);
 
         // The mode applies to the source's levels as to the shared ones.
         a.set_mode(Mode::Off);
-        assert_eq!(a.record_request(search, FLOODER), Requirement::NONE);
+        assert_eq!(a.record_request(search, FLOODER), Demand::NONE);
+        a.set_mode(Mode::Observe);
+        let observed = Demand {
+            requirement: req(2, 20),
+            enforced: false,
+        };
+        assert_eq!(a.record_request(search, FLOODER), observed);
+        assert_eq!(a.requirement(search, FLOODER), Requirement::NONE);
         a.set_mode(Mode::Always);
         assert_eq!(a.requirement(search, FLOODER), req(2, 20));
         assert_eq!(a.requirement(RouteMatch::Default, VISITOR), req(1, 16));
-        assert_eq!(a.shared_requirement(search), req(1, 18));
+        assert_eq!(a.shared_requirement(Mode::Always, search), req(1, 18));
         // The gate never applies to these routes, and nothing is recorded there.
         for route in [PASS, RATELIMIT] {
-            assert_eq!(a.record_request(route, FLOODER), Requirement::NONE);
+            assert_eq!(a.record_request(route, FLOODER), Demand::NONE);
             assert_eq!(a.requirement(route, FLOODER), Requirement::NONE);
         }
         a.tick(2);
-        assert_eq!(a.snapshot().global.rps, 200.2);
+        assert_eq!(a.snapshot().global.rps, 200.3);
     }
 
     #[test]

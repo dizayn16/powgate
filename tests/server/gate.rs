@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use crate::support::{
-    ALWAYS, Connection, Gate, Reply, api, challenge_json, challenge_text, group, navigation, now,
-    request, send, solve, verify_request,
+    ALWAYS, Connection, Gate, Reply, api, challenge_json, challenge_text, distributed_load,
+    navigation, now, request, send, solve, verify_request,
 };
 use http::StatusCode;
 
@@ -410,20 +410,6 @@ async fn mode_off_never_challenges() {
         gate.send(api("/api/x", &CLIENT)).await.status,
         StatusCode::TOO_MANY_REQUESTS
     );
-}
-
-/// Sends `count` requests concurrently, each on its own connection and from a client
-/// group of its own: load that no group is to blame for.
-async fn distributed_load(gate: &Gate, path: &str, count: usize) {
-    let mut tasks = tokio::task::JoinSet::new();
-    for i in 0..count {
-        let client = group(i);
-        let request = api(path, &[("x-forwarded-for", client.as_str())]);
-        tasks.spawn(send(gate.addr, request));
-    }
-    while let Some(reply) = tasks.join_next().await {
-        reply.unwrap();
-    }
 }
 
 /// Asserts that a visitor who has sent nothing before is challenged on `path`;

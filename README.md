@@ -35,8 +35,10 @@ gate off again.
   third-party requests.
 
 > **Status: v0.1, experimental.** powgate is young and has not had an external
-> security audit. The configuration, the wire protocol and the `/status` output may
-> change before 1.0. Try it on a staging site first.
+> security audit. The configuration, the wire protocol, the `/status` output and the
+> metrics may change before 1.0. Try it on a staging site first, and then
+> [observe your real traffic](#observe-first-then-protect) before you let it challenge
+> anybody.
 
 ## Contents
 
@@ -104,7 +106,9 @@ Each level has thresholds and a difficulty. The defaults:
 - Routes can have their own, more sensitive levels. A request needs the highest of the
   difficulties that apply to it.
 - The mode `off` never challenges, `auto` (the default) follows the levels, and
-  `always` keeps at least level 1 everywhere. The mode can be changed at runtime.
+  `always` keeps at least level 1 everywhere. `observe` is a dry run of `auto`: it
+  challenges nobody, but counts whom `auto` would have challenged. The mode can be changed
+  at runtime.
 
 The full rules are in [docs/CONFIG.md](docs/CONFIG.md#adaptive).
 
@@ -224,7 +228,9 @@ powgate does not terminate TLS. Put it behind Caddy or Nginx and make sure that:
   tokens' binding. They are also one client group for the protection levels, so
   everyone is challenged as soon as the whole site reaches a quarter of a threshold
   (50 requests/s with the defaults); the log then names the proxy's network as a
-  group that got a level of its own. If the list is too broad, clients can fake
+  group that got a level of its own. Even before that, powgate logs a warning if a
+  private or loopback address that is not in the list sends `X-Forwarded-For`: that is
+  most likely your proxy. If the list is too broad, clients can fake
   their address, and with an `allowlist` that is a complete bypass of the gate.
   Prefer single addresses (`/32`, `/128`); trust a network only if nothing but your
   proxies can connect from it.
@@ -294,6 +300,54 @@ the real token and the visitor is challenged again and again. Use the prefix onl
 every request reaches powgate over HTTPS (with `X-Forwarded-Proto: https` from a
 trusted proxy): over plain HTTP powgate sets the cookie without `Secure`, the
 browser rejects it, and the challenge repeats.
+
+### Observe first, then protect
+
+Only your own traffic can tell whether the default thresholds fit your site. So go live
+with a dry run:
+
+```yaml
+mode: observe
+```
+
+In this mode powgate does everything it does in `auto`, except challenge: it forwards the
+requests that `auto` would have refused, and only counts them. So neither your visitors
+nor your application notice the gate. The rate limits of `ratelimit` routes and the
+[resource limits](#resource-limits) work as in every mode. Apart from them, nothing is
+protected: a flood gets through, as with `off`.
+
+Give it at least a week, so that your busiest hours, your newsletter, backups, monitoring
+and the crawlers are all in it. Then look at three things:
+
+1. **How much would have been refused** since the start: `would_refuse` in
+   [`/status`](#admin-api), or `powgate_would_refuse_total` in [`/metrics`](#metrics). A
+   week without an attack should end with 0. The number is an upper bound: with the gate
+   on, a visitor is asked once and then holds a token for 30 minutes, while a dry run
+   counts everything they request.
+2. **Who it was**, if it is not 0. The log names client networks that would have been
+   challenged alone (up to three per second) and every change of the level for everyone:
+
+   ```text
+   mode observe, nothing is challenged: global: 1 client group would get a protection level of its own: 203.0.113.0/24 (level 1, 61.2 requests/s, 0.0 upstream 404s/s)
+   mode observe, nothing is challenged: global protection level would rise from 0 to 1 (16 bits): 214.0 requests/s, 0.3 upstream 404s/s, 0.0 gated/s
+   ```
+
+   Put a network you know, such as your office or your monitoring, into `allowlist`, and
+   the address of your front proxy into `trusted_proxies`. If it was ordinary visitors,
+   raise the thresholds. If it was an attack, this is what the gate is for.
+3. **Your normal peak**: `rps` of `global` in `/status` at a busy hour, or with Prometheus
+   `max_over_time(powgate_engine_rate{engine="global",kind="requests",scope="total"}[7d])`.
+   The `rps` of level 1 should be at least twice as high.
+
+Then set `mode: auto` and restart powgate, or change it without a restart (and in the file
+as well, or the next restart begins another dry run):
+
+```sh
+curl -X PUT --data auto http://127.0.0.1:9090/mode
+```
+
+[docs/CONFIG.md](docs/CONFIG.md#mode-observe) says exactly what a dry run does and what it
+cannot show.
 
 ### What the application receives
 
@@ -392,6 +446,9 @@ docker run -d --name powgate --restart unless-stopped \
   reachable from inside the container's network namespace, and the image has no
   shell or `curl`. Use a helper container that shares the namespace, for example
   `docker run --rm --network container:powgate curlimages/curl -s http://127.0.0.1:9090/status`.
+- **Metrics and health checks:** with `metrics_listen: "0.0.0.0:9091"`, the other
+  containers of the network can read `/metrics` and `/healthz` (and nothing else) at
+  `http://powgate:9091`. Do not publish this port with `-p`; see [Metrics](#metrics).
 - If you prefer `secret_file` to `POWGATE_SECRET`, the mounted file must be readable
   by UID 65532.
 
@@ -404,9 +461,10 @@ keys are errors, so a typo never falls back to a default silently.
 | Key                                  | Controls                                                      |
 |--------------------------------------|---------------------------------------------------------------|
 | `listen`, `upstream`, `admin_listen` | where powgate listens and which application it protects       |
+| `metrics_listen`                     | an optional listener that serves only `/metrics` and `/healthz` |
 | `trusted_proxies`                    | whose `X-Forwarded-*` headers are believed                    |
 | `secret_file`                        | the HMAC secret (`POWGATE_SECRET` takes precedence)           |
-| `mode`                               | `off`, `auto` or `always`                                     |
+| `mode`                               | `off`, `observe`, `auto` or `always`                          |
 | `adaptive`                           | window, cooldown, hysteresis, levels (difficulty, thresholds), and the share of a threshold at which one client group is challenged alone |
 | `routes`                             | what to do with which paths                                   |
 | `path_normalization`                 | path prefixes that the application strips before routing (front controllers) |
@@ -534,16 +592,18 @@ roadmap. Requests whose `Host` header is not a loopback name (`localhost`,
 attacks from web pages.
 
 ```sh
-curl http://127.0.0.1:9090/healthz                    # "ok"
-curl http://127.0.0.1:9090/status                     # mode, levels, rates, limiter and connection statistics (JSON)
-curl -X PUT --data always http://127.0.0.1:9090/mode  # challenge now, for example during an incident
-curl -X PUT --data auto   http://127.0.0.1:9090/mode  # back to automatic
-curl -X PUT --data off    http://127.0.0.1:9090/mode  # never challenge
+curl http://127.0.0.1:9090/healthz                     # "ok"
+curl http://127.0.0.1:9090/status                      # mode, levels, rates, limiter and connection statistics (JSON)
+curl http://127.0.0.1:9090/metrics                     # the same and more for Prometheus
+curl -X PUT --data always  http://127.0.0.1:9090/mode  # challenge now, for example during an incident
+curl -X PUT --data auto    http://127.0.0.1:9090/mode  # back to automatic
+curl -X PUT --data observe http://127.0.0.1:9090/mode  # challenge nobody, but count whom auto would challenge
+curl -X PUT --data off     http://127.0.0.1:9090/mode  # never challenge
 ```
 
-`/healthz` and `/status` answer `GET` and `HEAD`. `PUT /mode` takes a body of at
-most 64 bytes: `off`, `auto` or `always`, surrounding whitespace ignored, whatever
-the `Content-Type` (so `curl --data` works). It answers `204` and takes effect
+`/healthz`, `/status` and `/metrics` answer `GET` and `HEAD`. `PUT /mode` takes a body of
+at most 64 bytes: `off`, `observe`, `auto` or `always`, surrounding whitespace ignored,
+whatever the `Content-Type` (so `curl --data` works). It answers `204` and takes effect
 immediately, but it is not saved: after a restart, powgate starts in the `mode` of
 the configuration file. `/status` is meant for people and may change before 1.0;
 its rates are those of the last one-second tick. For the whole site and for every route
@@ -551,24 +611,68 @@ with its own levels it shows the total rates, the part of them that counts towar
 level for everyone (`counted`), and how many client groups are measured and how many of
 them have a level of their own (`sources`). Its `connections` object shows open
 connections and tunnels next to their caps, and the requests in flight with the
-number of IP blocks they come from.
+number of IP blocks they come from. `would_refuse` counts the requests that the mode
+`auto` would have refused while the mode was `observe`.
+
+### Metrics
+
+`/metrics` shows what powgate counts in the Prometheus text format: requests by what
+became of them, solution submissions, answers and errors of your application, the
+protection levels and request rates, and connections, tunnels and requests in flight next
+to their limits. [docs/PROTOCOL.md](docs/PROTOCOL.md#79-admin-api-and-metrics) describes
+every metric. There are no client addresses or networks among them.
+
+A Prometheus on the same machine can read it from the admin API. For one that runs in
+another container or on another machine, and for the probes of a container platform, there
+is a listener that serves only `/metrics` and `/healthz`:
+
+```yaml
+metrics_listen: "0.0.0.0:9091"   # any address; off unless set
+```
+
+It has no authentication: whoever can connect sees your request rates, your route prefixes
+and the mode. Keep it in a private network, and **never publish it to the internet**.
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: powgate
+    static_configs:
+      - targets: ["powgate:9091"]      # another container: metrics_listen
+      # - targets: ["127.0.0.1:9090"]  # the same machine: admin_listen
+```
+
+(9090 is also the default port of Prometheus itself. If both run on one machine, give one
+of them another port.)
+
+Three alerts to begin with are in
+[`examples/compose/alerts.yml`](examples/compose/alerts.yml): the gate is closed for
+everyone, the application does not answer, and connections are running out. The
+[demo](examples/compose/README.md#watch-it-in-prometheus) has a Prometheus that uses them,
+so you can watch them during an attack on your own computer.
+
+`/healthz` answers as long as powgate itself runs; it says nothing about your application.
 
 ### Logging
 
 powgate logs to stderr at level `info` by default. Set `RUST_LOG` to change it, for
 example `RUST_LOG=powgate=debug` or `RUST_LOG=warn`. At startup it says from which rates
 on a single client group is challenged by itself, and warns if one page view can be
-enough for that. Changes of the protection level
-and mode changes through the admin API are logged as warnings, as are a generated
-secret, a full connection limit (`limits.max_connections`) and rate limiters that
-have reached `limits.max_keys`. Client groups that get a protection level of their own
-are logged as a warning too, in at most one line per second for the whole site and one
-for each route with its own levels: how many there are, and up to three of them with
-their rates:
+enough for that, or if the mode is `observe`, which challenges nobody. Changes of the
+protection level and mode changes through the admin API are logged as warnings, as are a
+generated secret, a full connection limit (`limits.max_connections`), rate limiters that
+have reached `limits.max_keys`, and a peer that looks like your front proxy but is not in
+`trusted_proxies` (at most once in 10 minutes). Client groups that get a protection level
+of their own are logged as a warning too, in at most one line per second for the whole
+site and one for each route with its own levels: how many there are, and up to three of
+them with their rates:
 
 ```text
 global: 1 client group got a protection level of its own: 203.0.113.0/24 (level 2, 812.3 requests/s, 0.0 upstream 404s/s)
 ```
+
+In the mode `observe`, lines about levels start with `mode observe, nothing is challenged:`
+and say what would have happened.
 
 ### Resource limits
 
@@ -577,7 +681,7 @@ clients and `pass` routes are not exempt.
 
 | Key                          | Default | Caps                                           | At the cap |
 |------------------------------|---------|------------------------------------------------|------------|
-| `limits.max_connections`     | 4096    | open client connections (the admin API is not counted) | powgate stops accepting; new connections wait in the kernel's queue until one closes |
+| `limits.max_connections`     | 4096    | open client connections (without those of `admin_listen` and `metrics_listen`) | powgate stops accepting; new connections wait in the kernel's queue until one closes |
 | `limits.per_block_in_flight` | 256     | forwarded requests of one client group at once | `429 rate_limited` with `Retry-After: 1` |
 | `limits.max_tunnels`         | 1024    | WebSocket (upgraded) connections at once       | `503 {"error":"too_many_tunnels"}` with `Retry-After: 30` |
 | `limits.per_block_tunnels`   | 256     | WebSocket connections of one client group at once | the same `503` |
@@ -599,7 +703,8 @@ clients and `pass` routes are not exempt.
 - **One group for everyone:** if `trusted_proxies` does not match your front proxy,
   all visitors count as one client group. They share the per-block caps, and they are
   all challenged together at a quarter of the thresholds, by default from 50 requests/s
-  for the whole site on. Correct `trusted_proxies`; as a stopgap,
+  for the whole site on. The log warns about it if the proxy connects from a private or
+  loopback address. Correct `trusted_proxies`; as a stopgap,
   `adaptive.source_share: null` brings the full thresholds back.
 - **Slow uploads:** `timeouts.upstream` (60 seconds) is a progress timeout: a
   request body may pause for up to that long (a longer pause gets
@@ -754,9 +859,15 @@ powgate is designed to process as little data as possible:
   network (such as `203.0.113.0/24` or `2001:db8:1::/48`, not the full address) with its
   rates; at most three networks per second for the whole site and for each route with
   its own levels. If you set `cookie.ipv4_prefix` to 32, the "network" is a single
-  address. At the default log level nothing else in powgate's log points to a client; at
-  `debug` it also contains the addresses that connect to powgate, normally those of your
-  front proxy.
+  address.
+- **One full address, but never a public one.** If a peer that is not in `trusted_proxies`
+  sends `X-Forwarded-For` from a loopback, private or link-local address, powgate logs that
+  address, at most one in 10 minutes, because it is most likely your front proxy. In a
+  local network it can be the device of a user. Apart from this and the networks above,
+  nothing in powgate's log points to a client at the default log level; at `debug` it also
+  contains the addresses that connect to powgate, normally those of your front proxy.
+- **Numbers only in the metrics.** `/metrics` and `/status` contain no addresses and no
+  networks.
 
 As context, not legal advice: a single strictly necessary security cookie without
 tracking or third-party requests is usually easy to account for under data
@@ -793,7 +904,6 @@ Ideas for releases after v0.1, in no particular order and without promises:
 
 - ForwardAuth / `auth_request` mode, so that powgate can run beside a proxy
 - a WebAssembly solver, and memory-hard puzzles (Argon2 or scrypt) as an option
-- a Prometheus `/metrics` endpoint
 - triggers based on upstream latency and the rate of `5xx` responses
 - search engine address lists (Google, Bing) and reverse DNS verification
 - built-in TLS with rustls and ACME
