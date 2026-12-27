@@ -14,6 +14,14 @@ kendiliğinden açar: tarayıcılar, istekleri uygulamaya ulaşmadan önce kısa
 SHA-256 proof-of-work (iş kanıtı) bulmacası çözer. Trafik sakinleşince koruma yine
 kendiliğinden kapanır.
 
+<p align="center">
+  <img src="docs/images/demo.gif" width="660" alt="Demonun kaydı. Üstte, sunucusuna ulaşan istekleri grafikle gösteren bir web sitesi: saniyede bir istek. Altta, yüz ağdan gelen bir saldırının başladığı terminal. Grafik saniyede 200 isteğe fırlar, tarayıcı yaklaşık bir saniye &quot;Just a moment…&quot; sayfasını gösterir ve site geri gelir. Terminal saniyede 200 bulmaca bildirirken grafik yeniden saniyede bir isteğe iner.">
+</p>
+
+Yüz ağ, powgate'in arkasındaki bir web sitesine saldırıyor. Koruma üçüncü saniyede
+devreye giriyor: saldırganlar artık yalnızca bulmaca alıyor, ziyaretçinin tarayıcısı ise
+bir bulmaca çözüp devam ediyor. [Kendiniz deneyin](#deneyin).
+
 - **Saldırı olana kadar görünmez.** Koruma seviyesi 0'dayken powgate, `ratelimit`
   rotaları için tanımladığınız hız sınırları ile bağlantı, işlenmekte olan istek ve
   tünel sınırları dışında sıradan bir proxy'dir.
@@ -41,12 +49,41 @@ kendiliğinden kapanır.
 > önce değişebilir. Önce bir test (staging) sitesinde deneyin, sonra da kimseye challenge
 > göstermeden [gerçek trafiğinizi izleyin](#önce-izleyin-sonra-koruyun).
 
+## Deneyin
+
+[Docker](https://docs.docker.com/get-started/get-docker/) ve Docker Compose ile, powgate'in
+arkasındaki küçük bir web sitesine kendi bilgisayarınızda saldırabilirsiniz:
+
+```sh
+git clone https://github.com/dizayn16/powgate.git
+cd powgate/examples/compose
+docker compose up
+```
+
+<http://localhost:8080> adresini açın ve saldırıları aynı dizinde ikinci bir terminalden
+başlatın:
+
+```sh
+docker compose run --rm flood   # tek istemci, saniyede 300 istek
+docker compose run --rm swarm   # yüz ağ, her birinden saniyede iki istek
+```
+
+powgate ilk saldırıyı kaynağında durdurur ve siz hiçbir şey fark etmezsiniz. İkincisinde
+koruma herkes için devreye girer: tarayıcınız bir bulmaca çözer, sonra sayfa kaldığı yerden
+devam eder.
+
+powgate kaynak kodundan derlendiği için ilk açılış birkaç dakika sürer. Ne gördüğünüzü,
+korumayı terminalde ya da Prometheus'ta nasıl izleyebileceğinizi
+[demonun README'si](examples/compose/README.md) anlatır (İngilizce).
+
 ## İçindekiler
 
+- [Deneyin](#deneyin)
 - [Nasıl çalışır](#nasıl-çalışır)
 - [Hızlı başlangıç](#hızlı-başlangıç)
 - [Yapılandırma](#yapılandırma)
 - [Yönetim ve loglar](#yönetim-ve-loglar)
+- [Performans](#performans)
 - [Tehdit modeli ve sınırlar](#tehdit-modeli-ve-sınırlar)
 - [Gizlilik](#gizlilik)
 - [Anubis ile karşılaştırma](#anubis-ile-karşılaştırma)
@@ -769,6 +806,23 @@ powgate SIGTERM ya da SIGINT alınca dinlediği portları kapatır, boştaki ba�
 ve WebSocket tünellerini hemen kapatır ve işlenmekte olan isteklere bitmeleri için en
 fazla 10 saniye tanır; ardından hâlâ açık olanları, örneğin server-sent events
 akışlarını kapatır. İkinci bir sinyal alırsa hemen çıkar.
+
+## Performans
+
+powgate'in maliyeti ve tepki hızı; varsayılan seviyelerle bir Apple M5 üzerinde ölçüldü. Yük
+üreteci, powgate ve uygulama aynı makinede çalıştığı için bu sayılarda ağ gecikmesi yoktur.
+
+| Soru | Yanıt |
+|------|-------|
+| Kimse challenge görmezken bir istek ne kadar uzun sürer? | medyanda yaklaşık 28 µs, 99. yüzdelikte 35 µs daha uzun |
+| Saniyede kaç istek geçer? | 32 bağlantıyla 93.000, powgate olmadan 187.000. Üç program da aynı on çekirdeği paylaştığı için bu bir alt sınırdır |
+| Tek bir istemci ağı 12 saniye boyunca saniyede 1.000 istek gönderiyor. Kaçı uygulamaya ulaşır? | 12.000 istekten yaklaşık 500'ü, hepsi ilk yarım saniyede |
+| Bu sırada her saniye bir sayfa açan 20 ziyaretçi ne fark eder? | hiçbir şey: 240 sayfanın hepsi challenge olmadan hemen gelir |
+| Her biri saniyede yalnızca 5 istek gönderen ağlara karşı koruma ne zaman devreye girer? | 80 ağla 5,6, 160 ağla 2,9, 320 ağla 1,9 saniye sonra. Ondan sonra hiçbir istekleri uygulamaya ulaşmaz |
+
+`cargo run --release --example loadgen -- all` bunları kendi makinenizde yaklaşık iki
+dakikada ölçer. Çıktının tamamı [docs/BENCHMARKS.md](docs/BENCHMARKS.md) içindedir
+(İngilizce).
 
 ## Tehdit modeli ve sınırlar
 
