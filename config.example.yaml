@@ -59,7 +59,8 @@ limits:
                             # the kernel's queue. Each can take up to about 0.2 MB
                             # (about 0.8 GB at 4096) and 2 file descriptors, so
                             # lower this on a small server.
-  per_block_in_flight: 256  # forwarded requests of one client group at once; then 429
+  per_block_in_flight: 256  # forwarded requests and submitted solutions of one client
+                            # group at once; then 429
   max_tunnels: 1024         # WebSocket connections at once; then 503
   per_block_tunnels: 256    # WebSocket connections of one client group; then 503
   ipv6_concurrency_prefix: 48  # the client group of an IPv6 client for the two
@@ -112,7 +113,7 @@ routes:
 allowlist: []
 
 timeouts:
-  header_read: 10s   # to receive a request head
+  header_read: 10s   # to receive a request head, or the body of a submitted solution
   upstream: 60s      # without progress: 504 if the application does not answer,
                      # 408 if the client's request body stalls
   upload_min_rate: 1024  # bytes/s that a request body must average once the client

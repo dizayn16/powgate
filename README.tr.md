@@ -716,7 +716,7 @@ uygulanır: izin listesindeki istemciler ve `pass` rotaları da muaf değildir.
 | Anahtar                      | Varsayılan | Neyi sınırlar                                  | Sınıra ulaşınca |
 |------------------------------|------------|------------------------------------------------|-----------------|
 | `limits.max_connections`     | 4096       | açık istemci bağlantıları (`admin_listen` ve `metrics_listen` bağlantıları sayılmaz) | powgate yeni bağlantı kabul etmeyi bırakır; yeni bağlantılar biri kapanana kadar çekirdeğin kuyruğunda bekler |
-| `limits.per_block_in_flight` | 256        | bir istemci grubunun aynı anda iletilmekte olan istekleri | `Retry-After: 1` ile `429 rate_limited` |
+| `limits.per_block_in_flight` | 256        | bir istemci grubunun aynı anda iletilmekte olan istekleri ve çözüm gönderimleri | `Retry-After: 1` ile `429 rate_limited` |
 | `limits.max_tunnels`         | 1024       | aynı anda açık WebSocket (upgrade edilmiş) bağlantıları | `Retry-After: 30` ile `503 {"error":"too_many_tunnels"}` |
 | `limits.per_block_tunnels`   | 256        | bir istemci grubunun aynı anda açık WebSocket bağlantıları | aynı `503` |
 | `timeouts.write_stall`       | 30s        | istemciye yazmanın en fazla ne kadar tıkalı kalabileceği | bağlantı kapatılır; server-sent events gibi sessiz akışlar etkilenmez |

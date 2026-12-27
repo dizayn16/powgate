@@ -982,6 +982,21 @@ mod tests {
     }
 
     #[test]
+    fn every_bit_of_the_seed_counts() {
+        let req = solved(8);
+        for bit in 0..8 * SEED_LEN {
+            let mut tampered = req;
+            tampered.seed[bit / 8] ^= 1 << (bit % 8);
+            // Not `InvalidSolution`, which the puzzles would make of a seed that passes.
+            assert_eq!(
+                check(&tampered, &ctx(), TS),
+                Err(VerifyError::ContextMismatch),
+                "bit {bit}"
+            );
+        }
+    }
+
+    #[test]
     fn authentic_bits_outside_the_range_count_as_expired() {
         let (secret, ctx) = (secret(), ctx());
         for bits in [0u8, 6, 7, 23, 32, 255] {

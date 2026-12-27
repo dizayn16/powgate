@@ -663,18 +663,23 @@ pub fn craft_challenge(
     Challenge::new(secret, &ctx, bits, ts, [7; 16])
 }
 
-/// Obtains a token of `bits` for the client `ip` with `user_agent` at the verify endpoint,
-/// without a challenge page: that works in every mode. Returns the cookie pair.
-pub async fn mint_token(gate: &Gate, ip: &str, user_agent: &str, bits: u8) -> String {
+/// The verify body with which the client `ip` with `user_agent` gets a token of `bits`,
+/// without a challenge page: that works in every mode.
+pub fn solution(gate: &Gate, ip: &str, user_agent: &str, bits: u8) -> String {
     let challenge = craft_challenge(&gate.secret, ip, HOST, Some(user_agent), bits, now());
-    let body = VerifyRequest {
+    VerifyRequest {
         ts: challenge.ts,
         bits,
         rand: challenge.rand,
         seed: challenge.seed,
         nonces: pow::solve(&challenge.seed, bits),
     }
-    .to_json();
+    .to_json()
+}
+
+/// Submits a [`solution`] and returns the cookie pair with the token.
+pub async fn mint_token(gate: &Gate, ip: &str, user_agent: &str, bits: u8) -> String {
+    let body = solution(gate, ip, user_agent, bits);
     let headers = [("x-forwarded-for", ip), ("user-agent", user_agent)];
     let reply = gate.send(verify_request(&headers, &body)).await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());

@@ -40,7 +40,8 @@ const PLACEHOLDER_RETRY_AFTER: &str = "{{POWGATE_RETRY_AFTER}}";
 pub(crate) enum Reason {
     /// Decision `TooManyRequests`: no satisfying token.
     ChallengeRequired,
-    /// A rate limiter refused the request.
+    /// A rate limiter refused the request, or its IP block has no place left for a
+    /// request in flight.
     RateLimited,
 }
 

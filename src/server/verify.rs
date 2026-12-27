@@ -13,7 +13,7 @@ use hyper::body::{Body as _, Incoming};
 use super::body::ResBody;
 use super::headers::first;
 use super::metrics::{Answer, Verification, VerificationTally};
-use super::respond::{self, Reason};
+use super::respond::{self, IN_FLIGHT_RETRY_AFTER_SECS, Reason};
 use super::state::{State, unix_now};
 use super::visitor::Visitor;
 use crate::clientip::Scheme;
@@ -36,13 +36,13 @@ pub(crate) async fn handle(
     tally.close(answer)
 }
 
+/// Steps 1 and 2: whether the submission is read at all.
 async fn answer(
     state: &State,
     peer: SocketAddr,
     parts: Parts,
     body: Incoming,
 ) -> Answer<Verification> {
-    let bad_request = || Answer::new(Verification::BadRequest, respond::bad_request());
     // Step 1.
     if parts.method != Method::POST {
         return Answer::new(
@@ -61,6 +61,32 @@ async fn answer(
                 .too_many_requests(Reason::RateLimited, retry_after_secs, None),
         );
     }
+    // Still step 2: a place among the client group's requests in flight, as for a request
+    // that is forwarded. From here on the client can keep powgate waiting for the body, and
+    // the limiter alone does not bound how many connections it holds that way: it counts
+    // per IP block, of which an IPv6 client group has thousands.
+    let Some(slot) = state.capacity.in_flight(visitor.concurrency_key) else {
+        tracing::debug!("submission refused: the client group has too many requests in flight");
+        return Answer::new(
+            Verification::InFlightLimited,
+            state
+                .pages
+                .too_many_requests(Reason::RateLimited, IN_FLIGHT_RETRY_AFTER_SECS, None),
+        );
+    };
+    let mut answer = judge(state, visitor, parts, body).await;
+    answer.hold(slot);
+    answer
+}
+
+/// Steps 3 to 11: reads the submission and judges it.
+async fn judge(
+    state: &State,
+    visitor: Visitor,
+    parts: Parts,
+    body: Incoming,
+) -> Answer<Verification> {
+    let bad_request = || Answer::new(Verification::BadRequest, respond::bad_request());
     // Step 3.
     if !pow::is_json_content_type(first(&parts.headers, &CONTENT_TYPE)) {
         return bad_request();

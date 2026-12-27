@@ -72,6 +72,14 @@ Before 1.0, minor versions may change the configuration, the wire protocol and t
 - The adaptive engines no longer measure the requests of allowlisted clients. The gate
   never stops them, so they must not raise the level for others.
 
+### Security
+
+- In v0.1.0, a single IPv6 client group (a `/48` by default) could hold all connections of
+  `limits.max_connections` and so keep every visitor waiting, by submitting solutions to
+  `/.powgate/verify` whose bodies arrive slowly. A submission now takes one of its client
+  group's `limits.per_block_in_flight` places, like a forwarded request, before powgate
+  reads its body, and gets `429 rate_limited` with `Retry-After: 1` if there is none left.
+
 ## [0.1.0] - 2026-12-19
 
 The first release.

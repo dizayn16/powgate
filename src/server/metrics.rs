@@ -119,14 +119,17 @@ labels! {
     }
 
     /// `result` of `powgate_verifications_total`: `ok`, or the error code of the answer
-    /// (PROTOCOL.md §5.4).
+    /// (PROTOCOL.md §5.4) where nothing else is said.
     Verification {
         Ok = "ok",
         BadRequest = "bad_request",
         Expired = "expired",
         ContextMismatch = "context_mismatch",
         InvalidSolution = "invalid_solution",
+        /// `429 rate_limited` from the verify limiter.
         RateLimited = "rate_limited",
+        /// `429 rate_limited` because of `limits.per_block_in_flight`.
+        InFlightLimited = "in_flight_limited",
         MethodNotAllowed = "method_not_allowed",
         InternalError = "internal_error",
         /// The client went away before there was an answer.
