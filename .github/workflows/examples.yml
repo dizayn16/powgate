@@ -505,6 +505,25 @@ jobs:
           docker compose stop powgate
           node test.mjs stopped
 
+      # Before 1.23, Nginx only looks at the first line of a header that comes twice, and
+      # distributions still ship such versions. The variable wins over the one in .env.
+      - name: Visitors of the setup of the guide with an old Nginx
+        if: matrix.proxy == 'nginx'
+        working-directory: examples/forward-auth/site
+        env:
+          PROXY_IMAGE: nginx:1.22.1-alpine
+          SITE: https://example.com:8443
+          SERVER: 127.0.0.1
+        run: |
+          docker compose --profile mode down
+          docker compose up --detach
+          curl --silent --show-error --fail --insecure --output /dev/null \
+            --retry 30 --retry-delay 1 --retry-all-errors \
+            --connect-to example.com:8443:127.0.0.1:8443 https://example.com:8443/healthz
+          docker compose exec -T proxy nginx -v 2>&1 | grep 'nginx/1\.22\.1'
+          node ../test.mjs
+          node test.mjs
+
       - name: Logs of the setup of the guide
         if: always() && steps.guide.outcome != 'skipped'
         working-directory: examples/forward-auth/site

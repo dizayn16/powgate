@@ -389,6 +389,10 @@ server {
         proxy_pass http://127.0.0.1:3000;
         proxy_set_header Host       $host;
         proxy_set_header X-Real-IP  $remote_addr;
+        # Before Nginx 1.23, the "if" above only see the first line of a header, and a second one
+        # would get through. Then every location that leads to an application needs these.
+        proxy_set_header X-Original-URL "";
+        proxy_set_header X-Rewrite-URL  "";
         # For WebSockets.
         proxy_http_version 1.1;
         proxy_set_header Upgrade    $http_upgrade;
@@ -431,6 +435,8 @@ server {
 
 - **A location with an `error_page` of its own** takes over none from the `server` block. Repeat
   `error_page 401 = @powgate;` there, or its visitors see a bare `401` instead of the challenge.
+  Leave out any other `error_page` for `401`: of several in the same block Nginx takes the first,
+  and if that is one of your site, visitors see its page instead of the challenge.
 - **Do not send a `400` to a named location** (`error_page 400 = @name;`). Nginx would go on
   there with a request that the first three `if` have just refused.
 - **Never use `satisfy any` here.** powgate's yes would then open what a password protects.
@@ -519,7 +525,7 @@ A browser solves the challenge by itself and shows the page. If it does not work
 | A challenge page without style that never ends | The proxy does not send `/.powgate/` to `listen`, or asks about it. The log says so. |
 | The challenge comes back after it was solved | powgate learns another host or another address of the visitor in the check than at `/.powgate/verify`. Or the browser does not keep the cookie: see `cookie.name` in [CONFIG.md](CONFIG.md#cookie). |
 | An error page of your site instead of the challenge | Traefik: `errors` stands in front of `ask-powgate`. Caddy: `intercept` stands around the `handle` blocks. |
-| `401` instead of the challenge | Traefik: `maxResponseBodySize` is too small. Nginx: `error_page 401` is missing, perhaps because the location has an `error_page` of its own. |
+| `401` instead of the challenge | Traefik: `maxResponseBodySize` is too small. Nginx: `error_page 401 = @powgate;` is missing, perhaps because the location has an `error_page` of its own, or stands below another one for `401`. |
 | Every page counts twice | Nginx: the line with `$powgate_status` is missing. |
 | All visitors are challenged together | powgate sees one address for all of them: see [Behind a CDN](#behind-a-cdn). |
 
@@ -538,6 +544,7 @@ What the setups above need, and what it means if your version does not have it:
 | Traefik: `aliasHeadersStrategy` | v3.7.12, v2.11.56 | If your application reads `X_Original_URL` as `X-Original-URL`, add every spelling with underscores to `forget-made-up-headers`. |
 | Traefik: `maxResponseBodySize` | v3.6.9, v2.11.38 | Leave it out. |
 | Traefik: `traefik.docker.allownonrunning` | v3.6.0 | Your sites answer `404` while powgate is stopped. |
-| Caddy drops headers with underscores in their names | v2.11.4 | The same, with a `request_header` in `(ask-powgate)` for each. |
+| Caddy drops headers with underscores in their names, and those with dots, which PHP reads the same way | v2.11.4, dots v2.11.5 | If your application reads `X_Original_URL` or `X.Original.URL` as `X-Original-URL`, add a `request_header` for every such spelling to `(ask-powgate)`. |
+| Nginx: `$http_x_original_url` has all lines of the header, and not only the first | v1.23.0 | Put the lines about `X-Original-URL` and `X-Rewrite-URL` in `location /` into every other location that leads to an application, too. With `fastcgi_pass`, they are `fastcgi_param HTTP_X_ORIGINAL_URL "";` and `fastcgi_param HTTP_X_REWRITE_URL "";`. |
 
-The setup for Nginx uses nothing that is newer than `auth_request` itself (1.5.4).
+The setup for Nginx has been tested with 1.18 and later.
