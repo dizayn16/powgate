@@ -39,7 +39,7 @@ adaptive:
     # Default: a puzzle of 16 bits at 200 requests per second, and of 20 bits at 800. One
     # level is enough here. It has 20 bits, so that you can see the browser at work: a
     # puzzle of 16 bits is solved before the eye catches it.
-    - { bits: 20, rps: 60 }
+    - { bits: 20, rps: 80 }
 
 routes:
   # For the health check in compose.yaml: a program cannot pass a browser check, so a path

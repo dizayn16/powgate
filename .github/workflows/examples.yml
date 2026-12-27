@@ -62,7 +62,14 @@ jobs:
 
       # Returns when the health check of Caddy has reached the website through powgate.
       - name: Start
-        run: docker compose up --wait --wait-timeout 120
+        run: |
+          docker compose up --wait --wait-timeout 120
+          # Caddy complains about a file that `caddy fmt` would change, and so the first
+          # thing a visitor of the demo sees would be a warning.
+          if docker compose logs caddy | grep 'not formatted'; then
+            echo "::error file=examples/compose/Caddyfile::run \"caddy fmt\" on it"
+            exit 1
+          fi
 
       - name: The page arrives, without a challenge and without a cookie
         run: |
