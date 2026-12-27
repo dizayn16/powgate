@@ -5,7 +5,7 @@ entryPoints:
     # Plain HTTP, because this example never leaves your computer.
     address: ":8080"
     http:
-      # Not about powgate: some applications take X_Forwarded_For for X-Forwarded-For.
+      # Some applications read X_Original_URL as X-Original-URL, which dynamic.yaml deletes.
       aliasHeadersStrategy: delete
     # Behind a CDN or another proxy, add its networks here, and to trusted_proxies in
     # powgate.yaml as well. Otherwise all visitors have its address.

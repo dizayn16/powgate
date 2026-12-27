@@ -113,7 +113,18 @@ fn described_request(proxy: FrontProxy, headers: &HeaderMap) -> Result<(Method, 
     let uri = only_line(headers, names.uri)?;
     let method = only_line(headers, names.method)?;
     if !uri.starts_with(b"/") {
-        return Err(Unclear::NoPath(names.uri));
+        // A visitor can bring this about, too. Nginx, which its configuration tells what to
+        // send, makes `?x` of `GET http://app.example?x`. The others are not told, and pass on
+        // the `*` of `GET *`, and the `x` of `GET app:x`.
+        let visitors = match proxy {
+            FrontProxy::Nginx => uri.starts_with(b"?"),
+            FrontProxy::Traefik | FrontProxy::Caddy => !uri.is_empty(),
+        };
+        return Err(if visitors {
+            Unclear::NoTarget(names.uri)
+        } else {
+            Unclear::NoPath(names.uri)
+        });
     }
     // `Uri` reads a target as it does for a request line, so what is no target there is none
     // here. But it takes a fragment for no part of it, and cuts it off. In front of the
@@ -144,16 +155,16 @@ fn only_line<'a>(headers: &'a HeaderMap, name: &'static str) -> Result<&'a [u8],
 enum Unclear {
     Missing(&'static str),
     Repeated(&'static str),
-    /// The target does not start with `/`.
+    /// The target does not start with `/`, and no visitor can bring that about.
     NoPath(&'static str),
-    /// The rest of the target is not one that powgate accepts in a request line.
+    /// The target is not one that powgate accepts in a request line. It may be just what a
+    /// visitor has sent.
     NoTarget(&'static str),
     NoMethod(&'static str),
 }
 
 impl Unclear {
-    /// Whether the front proxy is to blame for it. A target that starts like one may be just
-    /// what a visitor has sent: Nginx passes it on byte by byte.
+    /// Whether the front proxy is to blame for it.
     fn is_the_proxys(self) -> bool {
         !matches!(self, Unclear::NoTarget(_))
     }
@@ -339,22 +350,27 @@ mod tests {
     fn what_is_no_target_is_refused() {
         for proxy in PROXIES {
             let Names { uri: name, method } = Names::of(proxy);
+            let empty = describe(proxy, b"", b"GET").unwrap_err();
+            assert_eq!(empty, Unclear::NoPath(name));
+            assert!(empty.is_the_proxys());
+            // Nginx only sends these if its configuration is wrong. Through the others, a
+            // visitor can send them all: with `GET *`, `GET app:a/b`, `GET app:http://...`
             for target in [
-                &b""[..],
-                b"*",
-                b"?x",
+                &b"*"[..],
                 b"a/b",
                 b"http://app.example/",
                 b"app.example:443",
                 b"https://app.example/hooks/x",
             ] {
                 let problem = describe(proxy, target, b"GET").unwrap_err();
-                assert_eq!(problem, Unclear::NoPath(name), "{target:?}");
-                assert!(problem.is_the_proxys());
+                let nginx = proxy == FrontProxy::Nginx;
+                assert_eq!(problem.is_the_proxys(), nginx, "{proxy}: {target:?}");
             }
             // These can come from a visitor.
             for target in [
-                &b"/#"[..],
+                &b"?x"[..],
+                b"?",
+                b"/#",
                 b"/hooks/#/../../admin",
                 b"/a?b#c",
                 b"/a b",

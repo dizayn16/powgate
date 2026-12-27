@@ -7,8 +7,10 @@ powgate has nothing against it. Visitors see the same: nothing at all until ther
 attack, and then the challenge.
 
 This guide has the complete setups for [Traefik](#traefik), [Caddy](#caddy) and
-[Nginx](#nginx). Each of them is also in [`examples/forward-auth`](../examples/forward-auth)
-as a Docker Compose file that you can start and try; CI runs them with the real proxies.
+[Nginx](#nginx), for Traefik 3.8, Caddy 2.11 and Nginx 1.30 ([older versions](#older-versions)
+lack some of it). CI takes the snippets from this page and tests them with the real proxies.
+Smaller setups that you can start and try are in
+[`examples/forward-auth`](../examples/forward-auth), with Docker Compose.
 
 - [Which of the two](#which-of-the-two)
 - [How it works](#how-it-works)
@@ -19,6 +21,7 @@ as a Docker Compose file that you can start and try; CI runs them with the real 
 - [Behind a CDN](#behind-a-cdn)
 - [Several sites](#several-sites)
 - [Check your setup](#check-your-setup)
+- [Older versions](#older-versions)
 
 ## Which of the two
 
@@ -36,14 +39,16 @@ This is what powgate cannot do beside a proxy:
 | Caps on requests in flight and on WebSocket connections | yes | no: they are between the proxy and the application |
 | Timeouts for slow uploads and for an application that does not answer | yes | no: set them in the proxy |
 | The application never sees powgate's cookie | yes | no: it arrives with the other cookies, and can be ignored |
-| Headers that a visitor makes up (`X-Forwarded-User`, `X-Original-URL`, ...) are removed from the request to the application | yes | no: that is up to the proxy |
+| Headers that a visitor makes up (`X-Forwarded-User`, ...) are removed from the request to the application | yes | only those that lead around the gate, by the setups below; the others are up to the proxy |
 | Requests that the proxy does not ask about | there are none | not protected and not counted |
 
 **If powgate is down, no request gets through in either setup**, not even one for a `pass`
-route. Beside a proxy, visitors then get a `500` from Traefik and Nginx, and a `502` from
-Caddy; CI stops powgate to check that. They get it at once if the proxy can tell that nobody
-is there. If powgate's host does not react at all, the proxy waits before it gives up:
-Traefik up to 30 seconds, Caddy up to 3, and Nginx up to 3 in [the setup below](#nginx).
+route; CI stops powgate to check that. Beside a proxy, visitors then get a `500` from Traefik
+and Nginx, and a `502` from Caddy, usually at once, because the connection is refused. If
+there is no reaction at all, the proxy gives up after a while: Caddy and Nginx after 3 seconds
+if they cannot connect, and after 5 if powgate accepts the connection but does not answer
+(Caddy then says `504`); Traefik after 30. With [labels](#labels), Traefik can also say `404`
+while powgate has no container at all, for example because nobody has started it yet.
 
 ## How it works
 
@@ -60,23 +65,32 @@ Traefik up to 30 seconds, Caddy up to 3, and Nginx up to 3 in [the setup below](
 
 The check is a request without a body. It has the headers of the visitor, among them the
 cookie, and two more in which the proxy says what the visitor wants: method and URL. powgate
-decides about it as it does in the data path. [PROTOCOL.md](PROTOCOL.md#711-checks-of-a-front-proxy-forward-auth)
-has the details.
+decides about it as it does in the data path.
+[PROTOCOL.md](PROTOCOL.md#711-checks-of-a-front-proxy-forward-auth) has the details.
 
-Three things make this safe, and all of them are up to the setup of the proxy:
+Whether this is safe is up to the setup of the proxy. There are five rules. The snippets below
+keep them; if you change something, [check your setup](#check-your-setup) again.
 
-1. **The proxy asks about everything.** The route with the check is the default, and the only
-   route without one is `/.powgate/`, which leads to powgate and nowhere else.
+1. **The proxy asks about everything.** Only `/.powgate/` is exempt, and that leads to powgate
+   and nowhere else.
 2. **The proxy itself says what it asks about.** Whatever a visitor sends in the headers for
    method and URL must not get to powgate.
-3. **Only the proxy can ask.** powgate answers the peers in `trusted_proxies`, and nobody
-   else should be able to connect to `forward_auth.listen` in the first place.
+3. **Nobody answers in powgate's place.** An error page, a cache or a rewrite of your site
+   could make a yes of "no answer", or take the place of the challenge.
+4. **The application gets the request that powgate has judged, and only that.** Some
+   applications take `X-Original-URL` or `X-Rewrite-URL` for the URL: `GET /webhooks/x` with
+   `X-Original-URL: /admin` would be judged as the one page and answered with the other. And in
+   a connection that has been switched to HTTP/2 (`Upgrade: h2c`), a visitor can send further
+   requests that nobody asks about. In the data path, powgate prevents both itself.
+5. **Only the proxy can ask.** powgate answers the peers in `trusted_proxies`, and nobody else
+   should be able to connect to `forward_auth.listen` in the first place.
 
 ## powgate
 
 Replace `upstream` in powgate's configuration:
 
 ```yaml
+# /etc/powgate/config.yaml
 listen: "127.0.0.1:8080"          # the proxy sends everything under /.powgate/ here
 
 forward_auth:                     # instead of upstream
@@ -99,36 +113,60 @@ admin_listen: "127.0.0.1:9090"
 
 ## Traefik
 
-With the file provider:
+The static configuration needs one line more than usual:
 
 ```yaml
+# /etc/traefik/traefik.yaml
+entryPoints:
+  websecure:
+    address: ":443"
+    http:
+      # Some applications read X_Original_URL as X-Original-URL, which is deleted below.
+      aliasHeadersStrategy: delete
+
+providers:
+  file:
+    directory: /etc/traefik/dynamic
+```
+
+And the dynamic one, with the file provider ([labels](#labels) are below):
+
+```yaml
+# /etc/traefik/dynamic/powgate.yaml
 http:
   routers:
     example:
       rule: "Host(`example.com`)"
-      # In this order, and before any middleware that changes the path.
+      # In this order and before all others: powgate has to judge the path as the visitor has
+      # sent it, and nothing may change its answers.
       middlewares: [forget-made-up-headers, ask-powgate]
       service: example
-      tls: {}
+      tls: &tls {}   # your certResolver, options, ...
 
-    # For all sites at once, so with the same "tls" and entry points as their routers.
+    # powgate's own paths, without a check, because visitors need them to get through one. For
+    # the same hosts and with the same "tls" as your site: otherwise Traefik can answer 421.
     powgate:
-      rule: "Path(`/.powgate`) || PathPrefix(`/.powgate/`)"
+      rule: "Host(`example.com`) && (Path(`/.powgate`) || PathPrefix(`/.powgate/`))"
       priority: 10000   # before every other router, however long its rule is
       service: powgate
-      tls: {}
+      tls: *tls
 
   middlewares:
     forget-made-up-headers:
       headers:
         customRequestHeaders:   # an empty value deletes the header
+          # Traefik says in these two what it asks about, and would keep those of a visitor who
+          # comes through a CDN.
           X-Forwarded-Uri: ""
           X-Forwarded-Method: ""
+          # Some applications take these two for the URL, which powgate has not judged then.
+          X-Original-Url: ""
+          X-Rewrite-Url: ""
     ask-powgate:
       forwardAuth:
         address: "http://127.0.0.1:8081/"
-        trustForwardHeader: true
-        maxResponseBodySize: 65536
+        trustForwardHeader: true     # tell powgate what the entry point knows about the visitor
+        maxResponseBodySize: 65536   # powgate's pages have 2 KB
 
   services:
     example:
@@ -137,23 +175,6 @@ http:
     powgate:
       loadBalancer:
         servers: [{ url: "http://127.0.0.1:8080" }]
-```
-
-The same as labels of the powgate container; every application then needs only
-`traefik.http.routers.<name>.middlewares=powgate`:
-
-```yaml
-labels:
-  - "traefik.http.routers.powgate.rule=Path(`/.powgate`) || PathPrefix(`/.powgate/`)"
-  - "traefik.http.routers.powgate.priority=10000"
-  - "traefik.http.routers.powgate.tls=true"
-  - "traefik.http.services.powgate.loadbalancer.server.port=8080"
-  - "traefik.http.middlewares.powgate-forget.headers.customrequestheaders.X-Forwarded-Uri="
-  - "traefik.http.middlewares.powgate-forget.headers.customrequestheaders.X-Forwarded-Method="
-  - "traefik.http.middlewares.powgate-ask.forwardauth.address=http://powgate:8081/"
-  - "traefik.http.middlewares.powgate-ask.forwardauth.trustforwardheader=true"
-  - "traefik.http.middlewares.powgate-ask.forwardauth.maxresponsebodysize=65536"
-  - "traefik.http.middlewares.powgate.chain.middlewares=powgate-forget,powgate-ask"
 ```
 
 **Never leave out the first middleware.** Traefik tells powgate method and URL in
@@ -167,16 +188,57 @@ way around the gate, and powgate cannot notice it. The middleware deletes both h
 that Traefik sets them itself. Use it even without a CDN: nobody will think of it on the day
 you add one.
 
-More about the options:
+**The router `powgate` needs your hosts, and the same `tls` as your site.** For a router
+without a host, Traefik always assumes its default TLS options. If your site has others
+(`tls.options`, or `http.tls.options` of the entry point), Traefik answers everything under
+`/.powgate/` with `421 Misdirected Request`: visitors see the challenge, but cannot solve it.
+Without TLS, or if no router has such options, the rule can do without the hosts, and then one
+router is enough for all sites:
+``Path(`/.powgate`) || PathPrefix(`/.powgate/`)``.
+
+**What looks at answers belongs behind `ask-powgate`**, such as `errors`, `retry` and
+`circuitBreaker`. In front of it, `errors` would put its own page in the place of the
+challenge, which is a `503`, and `retry` would ask several times.
+
+Traefik drops offers of `h2c` by itself, so there is nothing to do about them.
+
+### Labels
+
+The same as labels of powgate's container; the line for the entry point stays in the static
+configuration. Every application then only needs
+`traefik.http.routers.<name>.middlewares=powgate`, and its host in the rule here:
+
+```yaml
+# compose.yaml, for the service powgate
+labels:
+  # Otherwise Traefik forgets all of this while powgate is stopped, and your sites answer 404.
+  - "traefik.docker.allownonrunning=true"
+  # For the same hosts and with the same "tls" as your sites: otherwise Traefik can answer 421.
+  - "traefik.http.routers.powgate.rule=Host(`example.com`) && (Path(`/.powgate`) || PathPrefix(`/.powgate/`))"
+  - "traefik.http.routers.powgate.priority=10000"
+  - "traefik.http.routers.powgate.tls=true"
+  - "traefik.http.services.powgate.loadbalancer.server.port=8080"
+  # Nobody but Traefik may say what it asks about, and no header may stand in for the URL.
+  - "traefik.http.middlewares.powgate-forget.headers.customrequestheaders.X-Forwarded-Uri="
+  - "traefik.http.middlewares.powgate-forget.headers.customrequestheaders.X-Forwarded-Method="
+  - "traefik.http.middlewares.powgate-forget.headers.customrequestheaders.X-Original-Url="
+  - "traefik.http.middlewares.powgate-forget.headers.customrequestheaders.X-Rewrite-Url="
+  - "traefik.http.middlewares.powgate-ask.forwardauth.address=http://powgate:8081/"
+  - "traefik.http.middlewares.powgate-ask.forwardauth.trustforwardheader=true"
+  - "traefik.http.middlewares.powgate-ask.forwardauth.maxresponsebodysize=65536"
+  - "traefik.http.middlewares.powgate.chain.middlewares=powgate-forget,powgate-ask"
+```
+
+### More about Traefik
 
 - The router `powgate` has to match wherever your applications can be reached, or
   `/.powgate/` is not found there and nobody can solve a challenge. A router with `tls` only
-  takes HTTPS, and one without it only HTTP, unless its entry point sets `http.tls`: then
-  leave `tls` out.
+  takes HTTPS, and one without it only HTTP. If the entry point sets `http.tls`, leave `tls` out
+  of both routers.
 - `trustForwardHeader: false` would set all of these headers anew, too. But it is deprecated,
   and behind a CDN every visitor would have the address of the CDN.
 - `maxResponseBodySize`: Traefik recommends a limit, and makes a `401` of an answer that is
-  larger. powgate's pages have about 2 KB.
+  larger.
 - Leave `preserveRequestMethod` and `forwardBody` off. powgate needs neither. If powgate
   closes a connection just when Traefik uses it, for example because powgate restarts, Traefik
   repeats a check on a new one, but only a `GET` without a body.
@@ -188,24 +250,47 @@ More about the options:
 ## Caddy
 
 ```caddyfile
+# /etc/caddy/Caddyfile
+
+# The question, and what belongs to it. Every block that leads to an application imports this.
+(ask-powgate) {
+	forward_auth 127.0.0.1:8081 {
+		uri /
+		# powgate answers at once. Without a limit, a powgate that hangs would keep visitors
+		# waiting for ever.
+		transport http {
+			response_header_timeout 5s
+		}
+	}
+	# Some applications take these two for the URL, which powgate has not judged then.
+	request_header -X-Original-URL
+	request_header -X-Rewrite-URL
+	# Only a WebSocket may make something else of a connection. In one with HTTP/2 (h2c), a
+	# visitor could send requests that nobody asks about.
+	@no_websocket not vars_regexp {header.Upgrade} (?i)^websocket$
+	request_header @no_websocket -Upgrade
+}
+
 example.com {
+	# powgate's own paths, without a check, because visitors need them to get through one.
 	@powgate path /.powgate /.powgate/*
 	handle @powgate {
 		reverse_proxy 127.0.0.1:8080
 	}
 
+	# Everything else, so that nothing can be forgotten.
 	handle {
-		forward_auth 127.0.0.1:8081 {
-			uri /
+		import ask-powgate
+		reverse_proxy 127.0.0.1:3000 {
+			header_up X-Real-IP {client_ip}
 		}
-		reverse_proxy 127.0.0.1:3000
 	}
 }
 ```
 
 Caddy always sets `X-Forwarded-Method` and `X-Forwarded-Uri` itself, whatever a visitor sends.
-If you add a `handle` for some paths, write it after the one for `@powgate`, and put a
-`forward_auth` into it as well.
+If you add a `handle` for some paths, write it after the one for `@powgate`, and import
+`ask-powgate` into it as well.
 
 **Nothing may change the path before the check.** powgate has to judge the URL that the
 visitor has asked for, because your `routes` are written for these URLs. Caddy does not run
@@ -214,16 +299,26 @@ directives in the order in which you write them: `rewrite`, `uri` and `try_files
 them, put everything into a `route` block, which keeps the order:
 
 ```caddyfile
+# /etc/caddy/Caddyfile, in the block of example.com
 handle /shop/* {
 	route {
-		forward_auth 127.0.0.1:8081 {
-			uri /
-		}
+		import ask-powgate
 		uri strip_prefix /shop
-		reverse_proxy 127.0.0.1:3000
+		reverse_proxy 127.0.0.1:3000 {
+			header_up X-Real-IP {client_ip}
+		}
 	}
 }
 ```
+
+**`handle_errors` has to ask, too, if it leads to an application.** A powgate that is down is
+an error like any other. A block such as `handle_errors { reverse_proxy 127.0.0.1:3001 }`, for
+an older server that takes over, would let everybody in at that moment. Import `ask-powgate`
+there as well: then it takes over for the application, but not for powgate.
+
+**`intercept` belongs into a `handle` block**, next to `import ask-powgate`. There, Caddy runs
+it after the check. Around the `handle` blocks, it would take powgate's challenge, which is a
+`503`, for an error of the application, and show something else instead.
 
 ## Nginx
 
@@ -232,26 +327,38 @@ handle /shop/* {
 away that powgate would show. So powgate describes the page in a header, `X-Powgate-Answer`,
 and Nginx fetches it with a second request.
 
-In a file of its own, for example `/etc/nginx/powgate.conf`:
-
 ```nginx
-# What powgate has to know about a visitor.
+# /etc/nginx/powgate.conf
+# Every location that leads to powgate includes this file.
+
+# What powgate has to know about a visitor. If the three locations did not say the same,
+# powgate would refuse the solutions of its own challenges.
 proxy_set_header Host              $host;
 proxy_set_header X-Forwarded-Host  $host;
 proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
 proxy_set_header X-Forwarded-Proto $scheme;
 
-# Keep the connection to powgate open, and give up soon if powgate is down.
+# Nobody may answer in powgate's place: an error page of your site with "=200", or a cached
+# answer, would be a yes. A location that has an error_page of its own takes over none from
+# outside, so here is one that never applies.
+error_page             599 /;
+proxy_intercept_errors off;
+proxy_cache            off;
+
+# Keep the connections open, and give up soon: powgate answers at once, or it is down.
 proxy_http_version    1.1;
 proxy_set_header      Connection "";
 proxy_connect_timeout 3s;
+proxy_read_timeout    5s;
 ```
 
-In the `http` block:
-
 ```nginx
+# /etc/nginx/conf.d/example.com.conf
+
 upstream powgate       { server 127.0.0.1:8080; keepalive 8; }
 upstream powgate_check { server 127.0.0.1:8081; keepalive 8; }
+
+map $http_upgrade $connection_upgrade { default upgrade; "" ""; }
 
 server {
     listen 443 ssl;
@@ -259,18 +366,39 @@ server {
     ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
 
-    location / {
-        auth_request     /powgate-check;
-        auth_request_set $powgate_answer $upstream_http_x_powgate_answer;
-        error_page 401 = @powgate;
+    # Ask powgate about everything: every location takes over these lines. powgate says 200, or
+    # 401 and which page to show instead.
+    auth_request     /powgate-check;
+    auth_request_set $powgate_answer $upstream_http_x_powgate_answer;
+    error_page 401 = @powgate;
+    # Nginx asks again whenever it goes on in another location, for example after try_files. This
+    # remembers a yes, so that every request counts once.
+    auth_request_set $powgate_status "$powgate_status$upstream_status";
 
+    # Some applications take these two for the URL, which powgate has not judged then.
+    if ($http_x_original_url != "") { return 400; }
+    if ($http_x_rewrite_url != "") { return 400; }
+    # Only a WebSocket may make something else of a connection. In one with HTTP/2 (h2c), a
+    # visitor could send requests that nobody asks about.
+    if ($http_upgrade !~* "^(websocket)?$") { return 400; }
+    # A "rewrite" of your site must not touch the ways to powgate: keep it below this line.
+    if ($uri ~ "^/(powgate-check$|\.powgate/)") { break; }
+
+    # Your site.
+    location / {
         proxy_pass http://127.0.0.1:3000;
-        # ... and whatever your application needs
+        proxy_set_header Host       $host;
+        proxy_set_header X-Real-IP  $remote_addr;
+        # For WebSockets.
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade    $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
     }
 
-    # The question.
+    # The question. $request_uri is what the visitor has sent, and not what Nginx makes of it.
     location = /powgate-check {
         internal;
+        if ($powgate_status = 200) { return 204; }  # asked already, see above
         proxy_pass http://powgate_check/;
         include    /etc/nginx/powgate.conf;
         proxy_set_header X-Original-URI    $request_uri;
@@ -282,15 +410,16 @@ server {
     # The page of a request that powgate has refused.
     location @powgate {
         auth_request off;
+        if ($powgate_answer = "") { return 401; }  # not powgate's, but for example a password's
         proxy_pass http://powgate;
         include    /etc/nginx/powgate.conf;
         proxy_set_header X-Powgate-Answer $powgate_answer;
         proxy_pass_request_body off;
         proxy_set_header Content-Length "";
-        proxy_intercept_errors off;
     }
 
-    # powgate's own paths. "^~" puts them before locations with a regular expression.
+    # powgate's own paths, without a check, because visitors need them to get through one. "^~"
+    # puts them before every location with a regular expression, such as one for *.js.
     location ^~ /.powgate/ {
         auth_request off;
         proxy_pass http://powgate;
@@ -300,28 +429,23 @@ server {
 }
 ```
 
-- **All three locations that lead to powgate include the same file.** powgate must learn the
-  same host and the same address in each of them, or it refuses the solution of its own
-  challenge, again and again. And a location with a `proxy_set_header` of its own takes over
-  none from outside: without the file, the headers of the visitor would get through to
-  powgate.
-- Nginx looks up the name of powgate only when it starts. If powgate runs in a container, give
-  it a fixed address, too, as the example does. Or reload Nginx whenever the container has been
-  created anew, for example by an update: at another address, Nginx does not find it, and every
-  request ends with a `500`. And do not leave out `proxy_connect_timeout`: while the container
-  is stopped, nobody is at its address, and every request could wait for 60 seconds, the default.
-- Use `$request_uri` for `X-Original-URI`, which is what the visitor has sent. `$uri` is what
-  Nginx makes of it, already decoded.
-- Do not leave out `^~`. Otherwise a location like `~ \.(js|css)$` would take the script and
-  the style sheet of the challenge page away from powgate.
-- If you have several locations, each needs the first three lines. You can also write these
-  once into the `server` block: that is what `auth_request off` is for.
-- `proxy_intercept_errors off` in `@powgate` keeps an error page of your own from replacing
-  the challenge.
-- `error_page 401` catches every `401` that Nginx itself makes in that location, also that of
-  `auth_basic`, and with `proxy_intercept_errors on` that of your application. The visitor
-  then gets a `404` from powgate instead of the question for a password. Do not combine these
-  with the check in the same location.
+- **A location with an `error_page` of its own** takes over none from the `server` block. Repeat
+  `error_page 401 = @powgate;` there, or its visitors see a bare `401` instead of the challenge.
+- **Do not send a `400` to a named location** (`error_page 400 = @name;`). Nginx would go on
+  there with a request that the first three `if` have just refused.
+- **Never use `satisfy any` here.** powgate's yes would then open what a password protects.
+  Without it, both have to agree, which is what you want.
+- **A location has only one `auth_request`.** If you use one of your own for a login, powgate
+  does not protect that location.
+- **Files that Nginx has itself** are behind the gate as well. If nobody attacks them, they can
+  do without: `auth_request off;`. Do that for `/.well-known/acme-challenge/`, if you have it, or
+  your certificate cannot be renewed while the gate is closed.
+- **Without TLS**, a few clients offer `h2c` or other protocols by themselves, such as
+  `curl --http2` and Java's `HttpClient`, and get a `400` from the third `if`.
+- **If powgate runs in a container**, give it a fixed address, too, as the example does. Or
+  reload Nginx whenever the container has been created anew, for example by an update: Nginx
+  looks up the name of powgate only when it starts, and at another address it does not find it,
+  so that every request ends with a `500`.
 - Nginx reads the body of a refused upload to its end (up to `client_max_body_size`) before it
   fetches the page. powgate gets none of it.
 
@@ -344,7 +468,11 @@ Traefik, do not forget [the middleware](#traefik) that deletes made-up headers.
 ## Several sites
 
 One powgate can answer for all sites of a proxy. Every host then needs the route for
-`/.powgate/`, because the challenge is solved on the site that shows it. Two things to know:
+`/.powgate/`, because the challenge is solved on the site that shows it. With Traefik, its rule
+lists them all, ``(Host(`a.example`) || Host(`b.example`)) && (...)``, and hosts with other TLS
+options get a router of their own. With Nginx, every `server` block needs the lines from
+`auth_request` to `break` and the three locations: put them into a file, and include it. Two
+things to know:
 
 - **The sites share the levels.** An attack on one of them that closes the gate for everyone
   closes it for the visitors of all. A flood from a single network only concerns that network,
@@ -359,7 +487,8 @@ little: a few megabytes of memory while nothing happens.
 
 ## Check your setup
 
-Close the gate for a moment, and look at the site from outside:
+Do this after every change of the proxy's configuration. Close the gate for a moment, and look
+at the site from outside:
 
 ```sh
 curl -X PUT --data always http://127.0.0.1:9090/mode
@@ -374,20 +503,41 @@ curl -i -H 'Accept: text/html' -H 'X-Original-URI: /webhooks/x' https://example.
 curl -X PUT --data auto http://127.0.0.1:9090/mode
 ```
 
+Then stop powgate, and ask for a page, for a picture and for a `pass` route. Each has to end
+with a `500` or a `502`, and never with something of your site. Last, compare `/metrics` before
+and after you have asked for one page: `powgate_requests_total` has to grow by one.
+
 A browser solves the challenge by itself and shows the page. If it does not work:
 
 | What you see | What is wrong |
 |-|-|
 | `403` for every request | The address of the proxy is not in `trusted_proxies`. The log names it, unless it is a public address; `powgate_requests_total` has `outcome="forbidden"`. |
 | `400` for every request, with Nginx `500` | The proxy does not describe its requests as `forward_auth.proxy` says. The log says which header is missing. |
-| `500` for every request with Traefik and Nginx, `502` with Caddy | The proxy cannot reach powgate. Is it running, and does the proxy ask at the address in `forward_auth.listen`? (Nginx names the status of the check in its error log, here `502` or `504`.) |
+| `500` for every request with Traefik and Nginx, `502` or `504` with Caddy | The proxy cannot reach powgate. Is it running, and does the proxy ask at the address in `forward_auth.listen`? (Nginx names the status of the check in its error log, here `502` or `504`.) |
+| `404` for every request | Traefik with [labels](#labels): powgate has no container, or a stopped one without `allownonrunning`, or two with different labels. |
+| `421` for everything under `/.powgate/` | Traefik: the router `powgate` has other TLS options than your site. It needs [the hosts of your site and the same `tls`](#traefik). |
 | A challenge page without style that never ends | The proxy does not send `/.powgate/` to `listen`, or asks about it. The log says so. |
 | The challenge comes back after it was solved | powgate learns another host or another address of the visitor in the check than at `/.powgate/verify`. Or the browser does not keep the cookie: see `cookie.name` in [CONFIG.md](CONFIG.md#cookie). |
-| `401` instead of the challenge | Traefik: `maxResponseBodySize` is too small. Nginx: `error_page 401` is missing. |
-| `404` with `{"error":"not_found"}` instead of the challenge | Nginx: `X-Powgate-Answer` does not arrive in `@powgate`. |
+| An error page of your site instead of the challenge | Traefik: `errors` stands in front of `ask-powgate`. Caddy: `intercept` stands around the `handle` blocks. |
+| `401` instead of the challenge | Traefik: `maxResponseBodySize` is too small. Nginx: `error_page 401` is missing, perhaps because the location has an `error_page` of its own. |
+| Every page counts twice | Nginx: the line with `$powgate_status` is missing. |
 | All visitors are challenged together | powgate sees one address for all of them: see [Behind a CDN](#behind-a-cdn). |
 
 `/metrics` counts what became of the checks: `powgate_requests_total` with
 `outcome="allowed"`, `"challenged"` and so on. The alert about connections in
 [`examples/compose/alerts.yml`](../examples/compose/alerts.yml) needs a twin here, with
 `powgate_check_connections` and `powgate_check_connections_limit`.
+
+## Older versions
+
+What the setups above need, and what it means if your version does not have it:
+
+| | Since | Before |
+|-|-|-|
+| Traefik drops offers of `h2c` | v3.7.13, v2.11.57 | If your application accepts them, visitors can get around the gate. |
+| Traefik: `aliasHeadersStrategy` | v3.7.12, v2.11.56 | If your application reads `X_Original_URL` as `X-Original-URL`, add every spelling with underscores to `forget-made-up-headers`. |
+| Traefik: `maxResponseBodySize` | v3.6.9, v2.11.38 | Leave it out. |
+| Traefik: `traefik.docker.allownonrunning` | v3.6.0 | Your sites answer `404` while powgate is stopped. |
+| Caddy drops headers with underscores in their names | v2.11.4 | The same, with a `request_header` in `(ask-powgate)` for each. |
+
+The setup for Nginx uses nothing that is newer than `auth_request` itself (1.5.4).

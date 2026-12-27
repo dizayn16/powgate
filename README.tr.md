@@ -363,8 +363,9 @@ başlıklar, proxy bunları silmezse uygulamanıza ulaşır. Proxy'nin sormadı�
 korunmaz. Bu yüzden seçme şansınız varsa powgate'i trafiğin geçtiği yolun üzerine koyun.
 
 [docs/FORWARD-AUTH.md](docs/FORWARD-AUTH.md) (İngilizce) ikisini karşılaştırır ve her
-proxy için eksiksiz bir kurulum verir; [`examples/forward-auth`](examples/forward-auth)
-aynı kurulumları Docker Compose ile içerir.
+proxy için eksiksiz bir kurulum verir. Bu kurulumu bütün olarak alın: burada proxy'nin
+yapılandırması da kapının bir parçasıdır. [`examples/forward-auth`](examples/forward-auth)
+denemek için Docker Compose ile daha küçük kurulumlar içerir.
 
 ### Önce izleyin, sonra koruyun
 

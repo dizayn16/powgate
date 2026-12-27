@@ -1,0 +1,21 @@
+# ------ Up to here, this is docs/FORWARD-AUTH.md. What follows is what else a site has.
+
+# An older server that takes over when the application fails. As the guide says, it has to ask.
+handle_errors {
+	import ask-powgate
+	reverse_proxy 127.0.0.1:3000
+}
+
+# A part where it also takes over if the application answers with an error. In a "handle" block,
+# Caddy runs "intercept" after the check, in whatever order the lines are. So it does not see
+# powgate's challenge, which is a 503.
+handle /old/* {
+	intercept {
+		@broken status 5xx
+		handle_response @broken {
+			reverse_proxy 127.0.0.1:3000
+		}
+	}
+	import ask-powgate
+	reverse_proxy 127.0.0.1:3000
+}

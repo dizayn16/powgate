@@ -432,10 +432,11 @@ fn a_front_proxy_that_is_not_set_up_right_is_pointed_out() {
     let uri = |uri: &str| {
         format!("X-Forwarded-For: {SECRET}\r\nX-Original-Method: GET\r\nX-Original-URI: {uri}\r\n")
     };
-    // What a correct setup can produce as well: a refusal, a target that is none, a path that
-    // Nginx resolves to another one.
+    // What a correct setup can produce as well: a refusal, a target that is none (`?x` for
+    // `GET http://app.example?x`), a path that Nginx resolves to another one.
     for (target, status) in [
         ("/page", 401),
+        ("?x", 400),
         ("/page#fragment", 400),
         ("/<page>", 400),
         ("/.powgate/../admin", 404),

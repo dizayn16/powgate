@@ -7,6 +7,25 @@
 	}
 }
 
+# The question, and what belongs to it. Every block that leads to an application imports this.
+(ask-powgate) {
+	forward_auth powgate:8081 {
+		uri /
+		# powgate answers at once. Without a limit, a powgate that hangs would keep visitors
+		# waiting for ever.
+		transport http {
+			response_header_timeout 5s
+		}
+	}
+	# Some applications take these two for the URL, which powgate has not judged then.
+	request_header -X-Original-URL
+	request_header -X-Rewrite-URL
+	# Only a WebSocket may make something else of a connection. In one with HTTP/2 (h2c), a
+	# visitor could send requests that nobody asks about.
+	@no_websocket not vars_regexp {header.Upgrade} (?i)^websocket$
+	request_header @no_websocket -Upgrade
+}
+
 # Plain HTTP, because this example never leaves your computer. On a real site, write your
 # domain here instead of ":8080", and Caddy takes care of HTTPS.
 :8080 {
@@ -20,12 +39,10 @@
 	# Everything else, so nothing can be forgotten. If something in here changes the path, such
 	# as "uri strip_prefix", it has to come after the check: use "route" to fix the order.
 	handle {
-		forward_auth powgate:8081 {
-			uri /
-		}
+		import ask-powgate
 		reverse_proxy app:3000 {
-			# Not about powgate: how this website learns the address of a visitor.
-			header_up X-Real-IP {remote_host}
+			# How this website learns the address of a visitor.
+			header_up X-Real-IP {client_ip}
 		}
 	}
 }

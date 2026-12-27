@@ -1,0 +1,10 @@
+# Only for the test, see compose.labels.yaml.
+
+entryPoints:
+  websecure:
+    address: ":8080"
+    http:
+      aliasHeadersStrategy: delete
+
+providers:
+  docker: {}

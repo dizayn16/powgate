@@ -163,14 +163,13 @@ async fn shutdown_closes_every_listener_at_once() {
     .await;
 
     let server = gate.begin_shutdown();
-    let begun = Instant::now();
+    // It takes a second to try that often. Counting tries instead of seconds gives powgate, which
+    // shares this thread, its turns on a machine that is busy with something else.
+    let mut tries = 0;
     for (listener, addr, _) in &held {
         while TcpStream::connect(addr).await.is_ok() {
-            let elapsed = begun.elapsed();
-            assert!(
-                elapsed < Duration::from_secs(1),
-                "{listener} is open after {elapsed:?}"
-            );
+            tries += 1;
+            assert!(tries < 100, "{listener} is still open");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         // The port was taken all the time, so no parallel test has answered or will.

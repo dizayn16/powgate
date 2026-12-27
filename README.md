@@ -349,7 +349,9 @@ unless the proxy removes them. And requests that the proxy does not ask about ar
 protected. So the data path is the better place if you have the choice.
 
 [docs/FORWARD-AUTH.md](docs/FORWARD-AUTH.md) compares the two and has a complete setup for
-each proxy; [`examples/forward-auth`](examples/forward-auth) has them with Docker Compose.
+each proxy. Take it as a whole: here, the configuration of the proxy is a part of the gate.
+[`examples/forward-auth`](examples/forward-auth) has smaller setups to try out, with Docker
+Compose.
 
 ### Observe first, then protect
 

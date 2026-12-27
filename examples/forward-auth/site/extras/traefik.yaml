@@ -1,0 +1,28 @@
+# What else a site has, next to the file from docs/FORWARD-AUTH.md.
+
+# TLS options other than the default ones. A router with others than those of the connection
+# answers 421.
+tls:
+  options:
+    modern:
+      minVersion: VersionTLS12
+      sniStrict: false
+
+http:
+  routers:
+    # A part whose prefix the application does not know, with an error page.
+    shop:
+      rule: "Host(`example.com`) && PathPrefix(`/shop/`)"
+      middlewares: [forget-made-up-headers, ask-powgate, error-page, without-shop]
+      service: example
+      tls: { options: modern }
+
+  middlewares:
+    without-shop:
+      stripPrefix:
+        prefixes: ["/shop"]
+    error-page:
+      errors:
+        status: ["500-599"]
+        service: example
+        query: "/"

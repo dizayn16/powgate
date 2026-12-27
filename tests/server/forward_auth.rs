@@ -3,7 +3,7 @@
 //! compares the decisions with those of a powgate in front of an application.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{Request, StatusCode};
@@ -86,6 +86,42 @@ fn counts(expected: &[(&str, &str, u64)]) -> Vec<(String, String, u64)> {
     counts
 }
 
+/// Repeats a request until a limit of one per second refuses it: the second one, unless this
+/// machine was too busy to send it within a second. Returns how many have passed, and the
+/// refusal.
+async fn until_limited(ask: impl AsyncFn() -> Reply) -> (u64, Reply) {
+    let began = Instant::now();
+    for passed in 0..20 {
+        let reply = ask().await;
+        if !reply.status.is_success() {
+            // The first one passes, and one more for every second since then.
+            let most = 1 + began.elapsed().as_secs();
+            assert!((1..=most).contains(&passed), "{passed} passed: {reply:?}");
+            return (passed, reply);
+        }
+    }
+    panic!("nothing is refused");
+}
+
+/// Sends checks from many client groups until the level for everyone has risen, for which a
+/// slow machine may need more than one attempt. Returns the answers.
+async fn raise_the_level(gate: &Gate, proxy: &str) -> Vec<Reply> {
+    let mut replies = Vec::new();
+    for _ in 0..10 {
+        for i in 0..60 {
+            let client = crate::support::group(i);
+            let client = [("x-forwarded-for", client.as_str())];
+            replies.push(gate.ask(check(proxy, "GET", "/", &client)).await);
+        }
+        // The next tick.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        if gate.status().await["global"]["level"] == 1 {
+            return replies;
+        }
+    }
+    panic!("the load has no effect");
+}
+
 // ---------------------------------------------------------------------------
 // The check
 // ---------------------------------------------------------------------------
@@ -130,8 +166,8 @@ async fn refusals_for_traefik_and_caddy_are_what_the_visitor_gets() {
         assert_eq!(form.status, StatusCode::TOO_MANY_REQUESTS);
         assert!(form.text().contains(r#"data-reason="challenge_required""#));
 
-        assert_yes(&gate.ask(check(proxy, "GET", "/api/x", &CLIENT)).await);
-        let limited = gate.ask(check(proxy, "GET", "/api/x", &CLIENT)).await;
+        let api = async || gate.ask(check(proxy, "GET", "/api/x", &CLIENT)).await;
+        let (_, limited) = until_limited(api).await;
         limited.assert_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
 }
@@ -151,8 +187,7 @@ async fn refusals_for_nginx_are_a_401_that_describes_the_page() {
         let reply = ask(method, "/page", accept).await;
         assert_described(&reply, "challenge_required=30");
     }
-    assert_yes(&ask("GET", "/api/x", html).await);
-    let limited = ask("GET", "/api/x", html).await;
+    let (_, limited) = until_limited(async || ask("GET", "/api/x", html).await).await;
     let description = limited.header("x-powgate-answer");
     assert!(
         ["rate_limited=1", "rate_limited=2"].contains(&&description[..]),
@@ -393,13 +428,9 @@ async fn observe_lets_everything_through_and_counts_what_auto_would_refuse() {
             ),
         )
         .await;
-        for i in 0..60 {
-            let client = crate::support::group(i);
-            let client = [("x-forwarded-for", client.as_str())];
-            assert_yes(&gate.ask(check(proxy, "GET", "/", &client)).await);
+        for reply in raise_the_level(&gate, proxy).await {
+            assert_yes(&reply);
         }
-        gate.status_when("the level rises", |status| status["global"]["level"] == 1)
-            .await;
         let before = gate.status().await["would_refuse"].clone();
         let html = [CLIENT[0], CLIENT[1], ("accept", "text/html")];
         for (method, headers) in [("GET", &html[..]), ("POST", &html), ("GET", &CLIENT)] {
@@ -409,9 +440,7 @@ async fn observe_lets_everything_through_and_counts_what_auto_would_refuse() {
         let more = |kind: &str| after[kind].as_u64().unwrap() - before[kind].as_u64().unwrap();
         assert_eq!((more("navigation"), more("other")), (1, 2));
         // The limit of a route has nothing to do with the gate.
-        assert_yes(&gate.ask(check(proxy, "GET", "/api/x", &CLIENT)).await);
-        let limited = gate.ask(check(proxy, "GET", "/api/x", &CLIENT)).await;
-        assert!(!limited.status.is_success(), "{limited:?}");
+        until_limited(async || gate.ask(check(proxy, "GET", "/api/x", &CLIENT)).await).await;
     }
 }
 
@@ -643,8 +672,8 @@ async fn the_description_of_a_page_is_no_authorization() {
     let reply = gate.send(verify_request(&CLIENT, &solution)).await;
     let cookie = reply.header("set-cookie");
     let cookie = cookie.split(';').next().unwrap();
-    assert_yes(&gate.ask(check("nginx", "GET", "/", &html(cookie))).await);
-    let limited = gate.ask(check("nginx", "GET", "/", &html(cookie))).await;
+    let page = async || gate.ask(check("nginx", "GET", "/", &html(cookie))).await;
+    let (_, limited) = until_limited(page).await;
     assert!(
         limited
             .header("x-powgate-answer")
@@ -675,13 +704,20 @@ async fn every_check_counts_once_and_its_page_does_not() {
         let host = "h".repeat(1025);
         let no_context = [("host", host.as_str())];
         let long = format!("/hooks/{}", "a".repeat(powgate::policy::MAX_PATH_LEN));
+        let ask = async |method: &str, target: &str, headers: &[(&str, &str)]| {
+            let reply = gate.ask(check(proxy, method, target, headers)).await;
+            if let Some(description) = reply.headers.get("x-powgate-answer") {
+                let answer = [("x-powgate-answer", description.to_str().unwrap())];
+                let page = gate.send(page_request(method, target, &answer)).await;
+                assert!([429, 503].contains(&page.status.as_u16()), "{page:?}");
+            }
+            reply
+        };
+        let (on_the_route, _) = until_limited(async || ask("GET", "/api/x", &CLIENT).await).await;
+        let (with_token, _) = until_limited(async || ask("GET", "/", &token).await).await;
         for (method, target, headers) in [
             ("GET", "/hooks/x", &CLIENT[..]),
-            ("GET", "/api/x", &CLIENT),
-            ("GET", "/api/x", &CLIENT),
             ("GET", "/", &allowlisted),
-            ("GET", "/", &token),
-            ("GET", "/", &token),
             ("GET", "/", &html),
             ("HEAD", "/", &html),
             ("POST", "/", &html),
@@ -690,20 +726,15 @@ async fn every_check_counts_once_and_its_page_does_not() {
             ("GET", "/.powgate/x", &CLIENT),
             ("GET", "no path", &CLIENT),
         ] {
-            let reply = gate.ask(check(proxy, method, target, headers)).await;
-            if let Some(description) = reply.headers.get("x-powgate-answer") {
-                let answer = [("x-powgate-answer", description.to_str().unwrap())];
-                let page = gate.send(page_request(method, target, &answer)).await;
-                assert!([429, 503].contains(&page.status.as_u16()), "{page:?}");
-            }
+            ask(method, target, headers).await;
         }
         assert_eq!(
             outcomes(&gate).await,
             counts(&[
                 ("pass", "allowed", 1),
-                ("ratelimit", "allowed", 1),
+                ("ratelimit", "allowed", on_the_route),
                 ("ratelimit", "rate_limited", 1),
-                ("challenge", "allowed", 2),
+                ("challenge", "allowed", with_token + 1),
                 ("challenge", "rate_limited", 1),
                 ("challenge", "challenged", 2),
                 ("challenge", "challenge_required", 1),
@@ -827,24 +858,26 @@ async fn neither_listener_can_starve_the_other() {
 
 #[tokio::test]
 async fn check_connections_have_the_timeouts_of_every_connection() {
-    let gate = Gate::start_beside("caddy", "timeouts:\n  header_read: 1s\n  idle: 3s\n").await;
+    let gate = Gate::start_beside("caddy", "timeouts:\n  header_read: 1s\n  idle: 5s\n").await;
+    // Both times begin after this moment, however long it takes to get there.
+    let began = Instant::now();
     let mut silent = TcpStream::connect(gate.check.unwrap()).await.unwrap();
     let mut idle = TcpStream::connect(gate.check.unwrap()).await.unwrap();
     let question = "GET / HTTP/1.1\r\nHost: x\r\nX-Forwarded-Uri: /\r\n\
                     X-Forwarded-Method: GET\r\n\r\n";
     idle.write_all(question.as_bytes()).await.unwrap();
     read_head(&mut idle).await;
-    let elapsed = time_until_closed(&mut silent).await;
+    time_until_closed(&mut silent).await;
+    let elapsed = began.elapsed();
     assert!(
-        elapsed >= Duration::from_millis(900) && elapsed < Duration::from_millis(2500),
+        elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(5),
         "{elapsed:?}"
     );
-    // The connection in the pool of the proxy lives as long as `timeouts.idle`.
-    let elapsed = elapsed + time_until_closed(&mut idle).await;
-    assert!(
-        elapsed >= Duration::from_millis(2500) && elapsed < Duration::from_millis(5000),
-        "{elapsed:?}"
-    );
+    // The connection in the pool of the proxy lives as long as `timeouts.idle`, and not for the
+    // five minutes that are the default.
+    time_until_closed(&mut idle).await;
+    let elapsed = began.elapsed();
+    assert!(elapsed >= Duration::from_secs(5), "{elapsed:?}");
 }
 
 #[tokio::test]
@@ -857,8 +890,9 @@ async fn shutdown_closes_the_check_listener() {
     let head = read_head(&mut idle).await;
     assert!(head.starts_with("HTTP/1.1 400 "), "{head}");
     let server = gate.begin_shutdown();
+    // At once, and not after the 10 s that requests in flight get.
     let closed = time_until_closed(&mut idle).await;
-    assert!(closed < Duration::from_secs(1), "{closed:?}");
+    assert!(closed < Duration::from_secs(5), "{closed:?}");
     tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .unwrap()
@@ -978,12 +1012,10 @@ async fn a_visit_through_each_front_proxy() {
         assert_eq!(form.status, StatusCode::TOO_MANY_REQUESTS);
         assert!(form.text().contains(r#"data-reason="challenge_required""#));
         // Other routes as ever.
-        for (target, statuses) in [("/hooks/x", [200, 200]), ("/api/x", [200, 429])] {
-            for status in statuses {
-                let reply = front.send(api(target, &visitor)).await;
-                assert_eq!(reply.status, status, "{kind:?} {target}");
-            }
-        }
+        let hook = front.send(api("/hooks/x", &visitor)).await;
+        assert_eq!(hook.status, StatusCode::OK, "{kind:?}");
+        let (_, limited) = until_limited(async || front.send(api("/api/x", &visitor)).await).await;
+        limited.assert_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
 }
 
@@ -1187,13 +1219,7 @@ async fn load_from_many_groups_closes_the_gate_for_everyone() {
         distributed_load(&gate, "/", 60).await;
         tokio::time::sleep(Duration::from_millis(1100)).await;
         assert_eq!(gate.status().await["global"]["rps"], 0.0);
-        for i in 0..60 {
-            let client = crate::support::group(i);
-            let client = [("x-forwarded-for", client.as_str())];
-            gate.ask(check(proxy, "GET", "/", &client)).await;
-        }
-        gate.status_when("the level rises", |status| status["global"]["level"] == 1)
-            .await;
+        raise_the_level(&gate, proxy).await;
         let refused = gate.ask(check(proxy, "GET", "/", &CLIENT)).await;
         assert!(!refused.status.is_success(), "{refused:?}");
     }

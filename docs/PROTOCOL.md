@@ -1138,11 +1138,12 @@ counts nowhere. The answer to a forwarded request counts when its head arrives, 
 client that goes away in the middle of the body still counts as `forwarded`.
 
 With `forward_auth`, the checks are counted instead: each one once, as the request that it
-is about. What comes to the proxy listener for a non-reserved path, such as Nginx for the
-page of a refused request, is not counted again. As powgate does not forward anything,
-`forwarded` and every other outcome of forwarding, the metrics about the upstream and those
-about tunnels stay 0; so do the rates of upstream `404`s (`kind="not_found"`). Only
-submissions to the verify endpoint are in flight.
+is about. powgate cannot tell if a front proxy asks twice about one request: it then counts
+twice, in the limits of the client as well. What comes to the proxy listener for a
+non-reserved path, such as Nginx for the page of a refused request, is not counted again. As
+powgate does not forward anything, `forwarded` and every other outcome of forwarding, the
+metrics about the upstream and those about tunnels stay 0; so do the rates of upstream `404`s
+(`kind="not_found"`). Only submissions to the verify endpoint are in flight.
 
 ### 7.10 Connections and shutdown
 
@@ -1319,10 +1320,12 @@ such an answer. powgate closes an idle one after `timeouts.idle`.
   `trusted_proxies` can not only choose the client address, but also the request that powgate
   judges. powgate cannot notice when the front proxy describes another request than the one
   that it passes on. That happens if the front proxy keeps an `X-Forwarded-Uri` that a client
-  has sent, as Traefik does for clients that its entry point trusts;
-  [FORWARD-AUTH.md](FORWARD-AUTH.md) says how to prevent it. Requests that the front proxy
-  does not ask about are not protected. If powgate does not answer, the front proxies that the
-  guide describes pass nothing on.
+  has sent, as Traefik does for clients that its entry point trusts, or if it passes on what
+  powgate removes when it forwards a request itself (§7.8): `X-Original-URL`, `X-Rewrite-URL`
+  and an offer of `h2c`. Requests that the front proxy does not ask about are not protected.
+  If powgate does not answer, the front proxy must not take anything else for a `200`, such as
+  an error page of its own. [FORWARD-AUTH.md](FORWARD-AUTH.md) has setups that ensure all of
+  this.
 * **Concurrency.** The caps on requests in flight and tunnels (§7.4, §7.8) bound what one
   client group can hold open, at every level, on every route and at the verify endpoint.
   The cap on connections (§7.10) only bounds what all clients together can. A connection

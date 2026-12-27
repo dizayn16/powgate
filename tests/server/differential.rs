@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 
 use powgate::clientip::{ClientContext, IpBlock};
 use powgate::config::Secret;
@@ -141,6 +142,7 @@ impl Client {
                 stream
             }
         };
+        let asked_at = now();
         stream.write_all(request).await.unwrap();
         let mut received = Vec::new();
         let end = loop {
@@ -173,7 +175,7 @@ impl Client {
         }
         headers.remove("date");
         if body.contains("powgate-challenge") {
-            body = without_random_parts(&body);
+            body = without_random_parts(&body, asked_at);
         }
         Answer {
             status: status.parse().unwrap(),
@@ -183,11 +185,12 @@ impl Client {
     }
 }
 
-/// A challenge page with a fixed challenge in the place of its own.
-fn without_random_parts(page: &str) -> String {
+/// A challenge page, for which somebody has asked at `asked_at`, with a fixed challenge in the
+/// place of its own.
+fn without_random_parts(page: &str, asked_at: u64) -> String {
     let text = challenge_text(page);
     let challenge: Value = serde_json::from_str(&text).unwrap();
-    assert!(challenge["ts"].as_u64().unwrap().abs_diff(now()) <= 5);
+    assert!((asked_at..=now()).contains(&challenge["ts"].as_u64().unwrap()));
     let mut fixed = text.clone();
     for (key, value) in [("ts", "0"), ("rand", "\"R\""), ("seed", "\"S\"")] {
         fixed = fixed.replace(
@@ -207,10 +210,41 @@ enum Fate {
     Refused(Answer),
 }
 
+/// What the three instances of a [`Trio`] make of the same request.
+struct Answers {
+    proxy: Fate,
+    traefik: Answer,
+    /// With the page that Nginx has fetched, if there is one.
+    nginx: Answer,
+}
+
+impl Answers {
+    /// Asserts that they are the same for `asked`, and returns what all three say.
+    #[track_caller]
+    fn agreed(self, asked: &Asked) -> Fate {
+        let shown = || format!("{asked:?} {}", String::from_utf8_lossy(&asked.target));
+        assert_same(&self.proxy, self.traefik, &shown);
+        assert_same(&self.proxy, self.nginx, &shown);
+        self.proxy
+    }
+}
+
+/// How many requests an instance has counted, by action and outcome, and as `would_refuse` what
+/// a dry run would have refused.
+type Counts = BTreeMap<(String, String), u64>;
+
+/// How long after its start an instance first drops the keys of its limiters that are idle:
+/// `CLEANUP_INTERVAL` in `src/server/mod.rs`. Where the limits are out of reach, all of them are.
+const FIRST_CLEANUP: Duration = Duration::from_secs(10);
+
 /// Three instances with the same settings and the same secret: in front of an application,
 /// beside Traefik (which is like Caddy) and beside Nginx.
 struct Trio {
+    /// Before the first of them was started.
+    started: Instant,
     gates: [Gate; 3],
+    /// What [`Trio::assert_same_counts`] leaves out.
+    forgotten: [Counts; 3],
     proxy: Client,
     traefik: Client,
     nginx: Client,
@@ -220,6 +254,7 @@ struct Trio {
 
 impl Trio {
     async fn start(extra: &str) -> Trio {
+        let started = Instant::now();
         let secret = Secret::generate().unwrap();
         let upstream = Upstream::start().await;
         let config = yaml(upstream.addr, extra);
@@ -233,7 +268,9 @@ impl Trio {
             traefik: Client::new(traefik.check.unwrap()),
             nginx: Client::new(nginx.check.unwrap()),
             pages: Client::new(nginx.addr),
+            started,
             gates: [proxy, traefik, nginx],
+            forgotten: Default::default(),
             key: TokenKey {
                 kid: Kid::default(),
                 secret,
@@ -243,39 +280,39 @@ impl Trio {
 
     /// Asks all three about the same request and returns what they agree on.
     async fn ask(&mut self, asked: &Asked) -> Fate {
+        self.answers(asked).await.agreed(asked)
+    }
+
+    /// Asks all three about the same request.
+    async fn answers(&mut self, asked: &Asked) -> Answers {
         let head = asked.method == "HEAD";
-        let shown = || format!("{asked:?} {}", String::from_utf8_lossy(&asked.target));
-        let expected = self.proxy.send(&asked.itself(""), head).await;
-        let expected = match expected.header("x-upstream") {
+        let proxy = self.proxy.send(&asked.itself(""), head).await;
+        let proxy = match proxy.header("x-upstream") {
             Some(_) => Fate::Through,
-            None => Fate::Refused(expected),
+            None => Fate::Refused(proxy),
         };
 
         let names = ["X-Forwarded-Uri", "X-Forwarded-Method"];
-        let mut answer = self.traefik.send(&asked.check(names), false).await;
-        if head {
-            // The check is a GET, so its answer has a body, and Traefik drops it.
-            answer.body.clear();
-        }
-        assert_same(&expected, answer, &shown);
-
+        let mut traefik = self.traefik.send(&asked.check(names), false).await;
         let names = ["X-Original-URI", "X-Original-Method"];
-        let answer = self.nginx.send(&asked.check(names), false).await;
-        let Some(description) = answer.header("x-powgate-answer") else {
-            let mut answer = answer;
-            if head {
-                answer.body.clear();
-            }
-            assert_same(&expected, answer, &shown);
-            return expected;
-        };
-        assert_eq!(answer.status, 401, "{}", shown());
-        // Nginx fetches the page with the request itself.
-        let more = format!("X-Powgate-Answer: {description}\r\n");
-        let page = self.pages.send(&asked.itself(&more), head).await;
-        assert_ne!(page.status, 200, "{}", shown());
-        assert_same(&expected, page, &shown);
-        expected
+        let mut nginx = self.nginx.send(&asked.check(names), false).await;
+        if head {
+            // The check is a GET, so its answer has a body, and the proxy drops it.
+            traefik.body.clear();
+            nginx.body.clear();
+        }
+        if let Some(description) = nginx.header("x-powgate-answer") {
+            assert_eq!(nginx.status, 401, "{asked:?}");
+            // Nginx fetches the page with the request itself.
+            let more = format!("X-Powgate-Answer: {description}\r\n");
+            nginx = self.pages.send(&asked.itself(&more), head).await;
+            assert_ne!(nginx.status, 200, "{asked:?}");
+        }
+        Answers {
+            proxy,
+            traefik,
+            nginx,
+        }
     }
 
     async fn set_mode(&self, mode: &str) {
@@ -299,31 +336,60 @@ impl Trio {
         format!("powgate={}", token::issue(&self.key, exp, bits, &context))
     }
 
-    /// Asserts that all three have counted the same, whatever they call it.
-    async fn assert_same_counts(&self) {
-        let mut counts = Vec::new();
-        for gate in &self.gates {
-            let scrape = gate.scrape().await;
+    /// What each of the three has counted so far, whatever it calls it.
+    async fn counts(&self) -> [Counts; 3] {
+        let [proxy, traefik, nginx] = &self.gates;
+        let (proxy, traefik, nginx) =
+            tokio::join!(proxy.scrape(), traefik.scrape(), nginx.scrape());
+        [proxy, traefik, nginx].map(|scrape| {
+            let mut counts = Counts::new();
             let name = "powgate_requests_total";
-            let mut outcomes = BTreeMap::new();
             for labels in scrape.series(name) {
                 let (action, outcome) = (&labels["action"], &labels["outcome"]);
                 let count = scrape.get(name, &[("action", action), ("outcome", outcome)]);
                 let outcome = outcome.replace("allowed", "forwarded");
-                *outcomes.entry((action.clone(), outcome)).or_default() += count as u64;
+                *counts.entry((action.clone(), outcome)).or_default() += count as u64;
             }
-            outcomes.retain(|_, count: &mut u64| *count > 0);
-            let refused = scrape.counted("powgate_would_refuse_total", "kind");
-            let refused: Vec<(String, u64)> = refused
-                .into_iter()
-                .map(|(kind, count)| (kind.to_owned(), count))
-                .collect();
-            let limiters = gate.status().await["limiters"].clone();
-            counts.push((outcomes, refused, limiters));
+            for (kind, count) in scrape.counted("powgate_would_refuse_total", "kind") {
+                counts.insert(("would_refuse".to_owned(), kind.to_owned()), count);
+            }
+            counts
+        })
+    }
+
+    /// Leaves what has been counted so far out of [`Trio::assert_same_counts`].
+    async fn forget_counts(&mut self) {
+        self.forgotten = self.counts().await;
+    }
+
+    /// Asserts that all three have counted the same, and that their limiters know as many
+    /// tokens, networks and routes: most limits here are out of reach, so that nothing else
+    /// shows that a limiter was asked.
+    async fn assert_same_counts(&self) {
+        let mut limiters = Vec::new();
+        for gate in &self.gates {
+            limiters.push(gate.status().await["limiters"].clone());
+        }
+        // After that, one may have dropped its idle keys already, and another one not yet.
+        if self.started.elapsed() >= FIRST_CLEANUP {
+            for limiters in &mut limiters {
+                let hits = limiters["overflow_hits"].clone();
+                *limiters = serde_json::json!({ "overflow_hits": hits });
+            }
+        }
+        assert_eq!(limiters[0], limiters[1]);
+        assert_eq!(limiters[0], limiters[2]);
+
+        let mut counts = self.counts().await;
+        for (counts, forgotten) in counts.iter_mut().zip(&self.forgotten) {
+            for (what, count) in forgotten {
+                *counts.get_mut(what).unwrap() -= count;
+            }
+            counts.retain(|_, count| *count > 0);
         }
         assert_eq!(counts[0], counts[1]);
         assert_eq!(counts[0], counts[2]);
-        assert!(!counts[0].0.is_empty());
+        assert!(!counts[0].is_empty());
     }
 }
 
@@ -442,39 +508,53 @@ async fn every_row(trio: &mut Trio) -> BTreeMap<&'static str, usize> {
 
 #[tokio::test]
 async fn every_row_of_the_decision_table_in_every_mode() {
-    let mut trio = Trio::start(&format!("{OUT_OF_REACH}{SETTINGS}")).await;
     let all = TARGETS.len() * 4 * forms("/").len() * 7;
-    for mode in ["off", "observe", "auto"] {
-        trio.set_mode(mode).await;
-        // Level 0: everything gets through.
-        assert_eq!(every_row(&mut trio).await, [("through", all)].into());
+    for mode in ["off", "observe", "auto", "always"] {
+        // New instances for each mode, so that this takes much less than `FIRST_CLEANUP`, also
+        // on a slow machine.
+        let mut trio = Trio::start(&format!("mode: {mode}\n{OUT_OF_REACH}{SETTINGS}")).await;
+        let kinds = every_row(&mut trio).await;
+        trio.assert_same_counts().await;
+        if mode != "always" {
+            // Level 0: everything gets through.
+            assert_eq!(kinds, [("through", all)].into(), "{mode}");
+            continue;
+        }
+        let refusals = [
+            "challenge",
+            "challenge_required, JSON",
+            "challenge_required, HTML",
+            "429 to HEAD",
+        ];
+        for kind in refusals.iter().chain(&["through"]) {
+            assert!(
+                kinds.get(kind).is_some_and(|&n| n > 30),
+                "{kind}: {kinds:?}"
+            );
+        }
+        assert_eq!(kinds.len(), 5, "{kinds:?}");
     }
-    trio.set_mode("always").await;
-    let kinds = every_row(&mut trio).await;
-    let refusals = [
-        "challenge",
-        "challenge_required, JSON",
-        "challenge_required, HTML",
-        "429 to HEAD",
-    ];
-    for kind in refusals.iter().chain(&["through"]) {
-        assert!(
-            kinds.get(kind).is_some_and(|&n| n > 30),
-            "{kind}: {kinds:?}"
-        );
-    }
-    assert_eq!(kinds.len(), 5, "{kinds:?}");
-    trio.assert_same_counts().await;
 }
 
-/// Sends a request of `asked` to each of the three, without a comparison: levels change at
-/// ticks, which come at another moment in each.
-async fn load(trio: &mut Trio, asked: &Asked) {
-    trio.proxy.send(&asked.itself(""), false).await;
-    let names = ["X-Forwarded-Uri", "X-Forwarded-Method"];
-    trio.traefik.send(&asked.check(names), false).await;
-    let names = ["X-Original-URI", "X-Original-Method"];
-    trio.nginx.send(&asked.check(names), false).await;
+/// Sends `load` to all three until `arrived` is true of the status of each, for which a slow
+/// machine may need more than one attempt. The answers are not compared: levels change at ticks,
+/// which come at another moment in each, so one may refuse what another one lets through.
+async fn load_until(trio: &mut Trio, load: &[Asked], arrived: impl Fn(&Value) -> bool) {
+    for _ in 0..10 {
+        for asked in load {
+            trio.answers(asked).await;
+        }
+        // The next tick.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let mut all = true;
+        for gate in &trio.gates {
+            all &= arrived(&gate.status().await);
+        }
+        if all {
+            return;
+        }
+    }
+    panic!("the load has no effect");
 }
 
 /// The rows again with a level that traffic has raised, for everyone.
@@ -484,16 +564,15 @@ async fn every_row_with_a_level_that_traffic_has_raised() {
         "adaptive: {{ window: 1s, cooldown: 1h, levels: [{{ bits: 9, rps: 20 }}] }}\n{SETTINGS}"
     ))
     .await;
-    for i in 0..60 {
-        load(&mut trio, &Asked::new("GET", "/").from(&group(i))).await;
-    }
-    for gate in &trio.gates {
-        gate.status_when("the level rises", |status| status["global"]["level"] == 1)
-            .await;
-    }
+    let load: Vec<Asked> = (0..60)
+        .map(|i| Asked::new("GET", "/").from(&group(i)))
+        .collect();
+    load_until(&mut trio, &load, |status| status["global"]["level"] == 1).await;
+    trio.forget_counts().await;
     let refused = every_row(&mut trio).await;
     assert!(refused["challenge"] > 50, "{refused:?}");
-    // A dry run decides the same and lets everything through. The counts are compared below.
+    trio.assert_same_counts().await;
+    // A dry run decides the same and lets everything through, which only the counts show.
     trio.set_mode("observe").await;
     let observed = every_row(&mut trio).await;
     assert_eq!(observed.keys().collect::<Vec<_>>(), [&"through"]);
@@ -508,17 +587,11 @@ async fn a_group_that_floods_is_judged_alike() {
     ))
     .await;
     let flooder = Asked::new("GET", "/page").with("accept", "text/html");
-    for _ in 0..40 {
-        load(&mut trio, &flooder).await;
-    }
-    for gate in &trio.gates {
-        let status = gate
-            .status_when("one gated group", |status| {
-                status["global"]["sources"]["gated"] == 1
-            })
-            .await;
+    load_until(&mut trio, &vec![flooder.clone(); 40], |status| {
         assert_eq!(status["global"]["level"], 0, "{status}");
-    }
+        status["global"]["sources"]["gated"] == 1
+    })
+    .await;
     // Its /24, with any address; not its neighbour, and nobody else.
     for (client, expected) in [
         ("203.0.113.7", "challenge"),
@@ -532,55 +605,70 @@ async fn a_group_that_floods_is_judged_alike() {
     }
 }
 
-/// The limiters admit the same request and refuse the same one. They refill with time, so the
-/// three are asked right after each other, and only what no short delay can change is compared.
+/// The limiters admit the same request and refuse the same one. Each of them admits one more
+/// after a second, so the answers only say something if all of them came within one.
 #[tokio::test]
 async fn limiters_refuse_the_same_request() {
-    let mut trio = Trio::start(&format!(
-        "{OUT_OF_REACH}limits: {{ per_token_rps: 1, per_token_burst: 3, per_block_rps: 1, \
-         per_block_burst: 5 }}\nmode: always\nroutes:\n  \
-         - {{ prefix: /api/, action: ratelimit, per_ip_rps: 1, burst: 4 }}\n"
-    ))
-    .await;
-    let html = |target: &str| {
-        Asked::new("GET", target)
-            .with("accept", "text/html")
-            .with("user-agent", "ua-1")
-    };
-    let json = |target: &str, agent| Asked::new("GET", target).with("user-agent", agent);
-    let with_token = |trio: &Trio, asked: Asked| {
-        let cookie = trio.cookie(&asked, 9, 60);
-        asked.with("cookie", &cookie)
-    };
-    let page = with_token(&trio, html("/page"));
-    let first = with_token(&trio, json("/page", "ua-1"));
-    let second = with_token(&trio, json("/page", "ua-2"));
-    for (asked, expected) in [
-        // The limit of a route: four at once.
-        (json("/api/x", "ua-1"), "through"),
-        (json("/api/x", "ua-1"), "through"),
-        (json("/api/x", "ua-1"), "through"),
-        (json("/api/x", "ua-1"), "through"),
-        (json("/api/x", "ua-1"), "rate_limited, JSON"),
-        (html("/api/x"), "rate_limited, HTML"),
-        // That of a token: three.
-        (first.clone(), "through"),
-        (first.clone(), "through"),
-        (page.clone(), "through"),
-        (first.clone(), "rate_limited, JSON"),
-        (page, "rate_limited, HTML"),
-        // That of the network, over all of its tokens: five.
-        (second.clone(), "through"),
-        (second.clone(), "through"),
-        (second, "rate_limited, JSON"),
-    ] {
-        let fate = trio.ask(&asked).await;
-        assert_eq!(kind(&fate), expected, "{asked:?}");
-        if let Fate::Refused(answer) = fate {
-            assert_eq!(answer.header("retry-after"), Some("1"));
+    for _ in 0..10 {
+        let mut trio = Trio::start(&format!(
+            "{OUT_OF_REACH}limits: {{ per_token_rps: 1, per_token_burst: 3, per_block_rps: 1, \
+             per_block_burst: 5 }}\nmode: always\nroutes:\n  \
+             - {{ prefix: /api/, action: ratelimit, per_ip_rps: 1, burst: 4 }}\n"
+        ))
+        .await;
+        let html = |target: &str| {
+            Asked::new("GET", target)
+                .with("accept", "text/html")
+                .with("user-agent", "ua-1")
+        };
+        let json = |target: &str, agent| Asked::new("GET", target).with("user-agent", agent);
+        let with_token = |asked: Asked| {
+            let cookie = trio.cookie(&asked, 9, 60);
+            asked.with("cookie", &cookie)
+        };
+        let page = with_token(html("/page"));
+        let first = with_token(json("/page", "ua-1"));
+        let second = with_token(json("/page", "ua-2"));
+        let requests = [
+            // The limit of a route: four at once.
+            (json("/api/x", "ua-1"), "through"),
+            (json("/api/x", "ua-1"), "through"),
+            (json("/api/x", "ua-1"), "through"),
+            (json("/api/x", "ua-1"), "through"),
+            (json("/api/x", "ua-1"), "rate_limited, JSON"),
+            (html("/api/x"), "rate_limited, HTML"),
+            // That of a token: three.
+            (first.clone(), "through"),
+            (first.clone(), "through"),
+            (page.clone(), "through"),
+            (first.clone(), "rate_limited, JSON"),
+            (page, "rate_limited, HTML"),
+            // That of the network, over all of its tokens: five.
+            (second.clone(), "through"),
+            (second.clone(), "through"),
+            (second, "rate_limited, JSON"),
+        ];
+
+        let began = Instant::now();
+        let mut answers = Vec::new();
+        for (asked, _) in &requests {
+            answers.push(trio.answers(asked).await);
         }
+        if began.elapsed() >= Duration::from_secs(1) {
+            // Too slow this time. New instances have new limiters.
+            continue;
+        }
+        for ((asked, expected), answers) in requests.iter().zip(answers) {
+            let fate = answers.agreed(asked);
+            assert_eq!(kind(&fate), *expected, "{asked:?}");
+            if let Fate::Refused(answer) = fate {
+                assert_eq!(answer.header("retry-after"), Some("1"));
+            }
+        }
+        trio.assert_same_counts().await;
+        return;
     }
-    trio.assert_same_counts().await;
+    panic!("a few requests took longer than a second, ten times in a row");
 }
 
 /// The paths of the test vectors, among them every kind of suspicious one.

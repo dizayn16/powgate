@@ -6,136 +6,31 @@
 //   docker compose up --wait
 //   node ../test.mjs
 //
-// It needs nothing but Node.js, and two things can be changed with environment variables:
-//
-//   SITE      where the website is; default http://localhost:8080
-//   SET_MODE  the command that changes powgate's mode, which is added as its last word;
-//             default: docker compose run --rm -T mode
-//
+// The environment variables in visitor.mjs say where the website is.
 // ENTRY_POINT_BELIEVES_VISITORS=yes says that the setup is that of traefik/compose.cdn.yaml.
 
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import http from "node:http";
 
-const SITE = new URL(process.env.SITE ?? "http://localhost:8080");
-const SET_MODE = process.env.SET_MODE ?? "docker compose run --rm -T mode";
+import {
+  AGENT,
+  PAGE,
+  SECURE,
+  SITE,
+  assertChallenge,
+  assertRefused,
+  challengeIn,
+  check,
+  finish,
+  isWebsite,
+  request,
+  setMode,
+  solve,
+  submit,
+} from "./visitor.mjs";
+
 const BELIEVES = process.env.ENTRY_POINT_BELIEVES_VISITORS === "yes";
 
-const AGENT = ["User-Agent", "powgate-forward-auth-test"];
-const PAGE = ["Accept", "text/html"];
-const BITS = 16; // of level 1, which powgate.yaml leaves at its default
-
-// ---------------------------------------------------------------------------
-// Visitors
-// ---------------------------------------------------------------------------
-
-// Sends exactly these header lines, in this order and as often as they are there. The path is
-// sent as it is written.
-function request(method, path, headers = [], body = "") {
-  const lines = [["Host", SITE.host], ...headers];
-  if (!headers.some(([name]) => name === "Connection")) lines.push(["Connection", "close"]);
-  if (body) lines.push(["Content-Length", String(Buffer.byteLength(body))]);
-  return new Promise((resolve, reject) => {
-    const outgoing = http.request({
-      host: SITE.hostname,
-      port: SITE.port || 80,
-      method,
-      path,
-      headers: lines,
-      agent: false,
-      timeout: 20_000,
-    });
-    outgoing.on("response", (incoming) => {
-      const chunks = [];
-      incoming.on("data", (chunk) => chunks.push(chunk));
-      incoming.on("error", reject);
-      incoming.on("end", () => {
-        const text = Buffer.concat(chunks).toString();
-        resolve({ status: incoming.statusCode, headers: incoming.headers, text });
-      });
-    });
-    outgoing.on("timeout", () => outgoing.destroy(new Error("no answer within 20 seconds")));
-    outgoing.on("error", reject);
-    outgoing.end(body);
-  });
-}
-
-// Whether an answer is one of the website (examples/compose/app/app.py), whatever its status.
-function isWebsite(answer) {
-  return ["powgate demo", "There is no such page", '"demo"', "Unsupported method"].some((mark) =>
-    answer.text.includes(mark),
-  );
-}
-
-function assertChallenge(answer, what = "") {
-  assert.equal(answer.status, 503, what);
-  assert.equal(answer.headers["retry-after"], "30", what);
-  const challenge = challengeIn(answer.text);
-  assert.equal(challenge.bits, BITS, what);
-  return challenge;
-}
-
-function assertRefused(answer, reason, what = "") {
-  assert.equal(answer.status, 429, what);
-  assert.deepEqual(JSON.parse(answer.text), { error: reason }, what);
-}
-
-function challengeIn(page) {
-  const json = /<script id="powgate-challenge" type="application\/json">(.*?)<\/script>/.exec(page);
-  assert.ok(json, "there is no challenge in the page");
-  return JSON.parse(json[1]);
-}
-
-// Solves a challenge like the script of the page (docs/PROTOCOL.md, 4.3): for each of four
-// puzzles a number whose hash starts with enough zero bits. Returns what the page submits.
-function solve({ v, ts, bits, rand, seed }) {
-  const message = Buffer.alloc(44);
-  Buffer.from(seed, "base64url").copy(message);
-  const nonces = [0, 1, 2, 3].map((puzzle) => {
-    message.writeUInt32BE(puzzle, 32);
-    for (let nonce = 0n; ; nonce += 1n) {
-      message.writeBigUInt64BE(nonce, 36);
-      const start = createHash("sha256").update(message).digest().readUInt32BE();
-      if (start >>> (32 - (bits - 2)) === 0) return nonce.toString(16).padStart(16, "0");
-    }
-  });
-  return JSON.stringify({ v, ts, bits, rand, seed, nonces });
-}
-
-// Submits a solution and returns the Set-Cookie line.
-async function submit(solution, headers = []) {
-  const type = ["Content-Type", "application/json"];
-  const answer = await request("POST", "/.powgate/verify", [AGENT, type, ...headers], solution);
-  assert.equal(answer.status, 204, answer.text);
-  const [cookie, ...more] = answer.headers["set-cookie"];
-  assert.equal(more.length, 0);
-  return cookie;
-}
-
 const pair = (setCookie) => setCookie.split(";")[0];
-
-function setMode(mode) {
-  const { status, stdout, stderr } = spawnSync(`${SET_MODE} ${mode}`, { shell: true });
-  assert.equal(status, 0, `cannot set mode ${mode}: ${stdout}${stderr}`);
-}
-
-// ---------------------------------------------------------------------------
-// Checks
-// ---------------------------------------------------------------------------
-
-let failures = 0;
-
-async function check(name, run) {
-  try {
-    await run();
-    console.log(`ok    ${name}`);
-  } catch (error) {
-    failures += 1;
-    console.log(`FAIL  ${name}\n${String(error.message ?? error).replace(/^/gm, "      ")}`);
-  }
-}
 
 console.log(`${SITE.origin}${BELIEVES ? ", behind an entry point that believes its visitors" : ""}`);
 
@@ -198,7 +93,9 @@ await check("the page has its script, its style sheet and its icon", async () =>
 
 await check("the solution is worth a cookie, and the cookie the page", async () => {
   const setCookie = await submit(solution);
-  assert.match(setCookie, /^powgate=v1\.k1\.\d+\.16\.[\w-]{22}; Path=\/; Max-Age=\d+; HttpOnly; SameSite=Lax$/);
+  const expected = /^powgate=v1\.k1\.\d+\.16\.[\w-]{22}; Path=\/; Max-Age=\d+; HttpOnly; SameSite=Lax(; Secure)?$/;
+  assert.match(setCookie, expected);
+  assert.equal(setCookie.endsWith("; Secure"), SECURE);
   cookie = ["Cookie", pair(setCookie)];
   const page = await request("GET", "/", [AGENT, PAGE, cookie]);
   assert.equal(page.status, 200);
@@ -211,19 +108,19 @@ await check("the solution is worth a cookie, and the cookie the page", async () 
 await check("what is not a page gets 429 without the cookie, and through with it", async () => {
   assertRefused(await request("GET", "/api/pulse", [AGENT]), "challenge_required");
   const form = [["Content-Type", "application/x-www-form-urlencoded"]];
-  const refused = await request("POST", "/", [AGENT, ...form], "a=1");
+  const refused = await request("POST", "/", [AGENT, ...form], { body: "a=1" });
   assertRefused(refused, "challenge_required");
   assert.equal(refused.headers["retry-after"], "30");
   // A form that a browser submits gets a page for people.
   const navigate = ["Sec-Fetch-Mode", "navigate"];
-  const page = await request("POST", "/", [AGENT, navigate, ...form], "a=1");
+  const page = await request("POST", "/", [AGENT, navigate, ...form], { body: "a=1" });
   assert.equal(page.status, 429);
   assert.match(page.text, /data-reason="challenge_required"/);
   // An upload is refused as well.
-  const upload = await request("POST", "/", [AGENT], "x".repeat(100_000));
+  const upload = await request("POST", "/", [AGENT], { body: "x".repeat(100_000) });
   assertRefused(upload, "challenge_required");
   // The website only knows GET and says so.
-  const through = await request("POST", "/", [AGENT, cookie, ...form], "a=1");
+  const through = await request("POST", "/", [AGENT, cookie, ...form], { body: "a=1" });
   assert.equal(through.status, 501);
   assert.ok(isWebsite(through));
 });
@@ -262,6 +159,7 @@ const MADE_UP = [
   ["X-Forwarded-For", "nonsense"],
   ["X-Forwarded-Host", "other.example"],
   ["X-Forwarded-Proto", "https"],
+  ["X-Forwarded-Proto", "http"],
   ["X-Forwarded-Prefix", "/healthz"],
   ["X-Original-URI", "/healthz"],
   ["X-Original-Method", "GET"],
@@ -277,6 +175,10 @@ const MADE_UP = [
   ["X_Original_URI", "/healthz"],
 ];
 
+// Those that some applications take for the URL. The setup for Nginx refuses such requests, the
+// others delete the header.
+const REFUSED = ["X-Original-URL", "X-Rewrite-URL"];
+
 await check(`${MADE_UP.length} made-up headers, each once, twice and to be removed, change nothing`, async () => {
   for (const made_up of MADE_UP) {
     // Whoever believes a CDN believes it about these two.
@@ -289,18 +191,22 @@ await check(`${MADE_UP.length} made-up headers, each once, twice and to be remov
       const what = `with ${JSON.stringify(lines)}`;
       // Without a cookie there is no way in, and a GET is still a GET, a POST still a POST.
       const page = await request("GET", "/", [AGENT, PAGE, ...lines]);
+      if (page.status === 400 && REFUSED.includes(made_up[0])) {
+        assert.ok(!isWebsite(page), what);
+        continue;
+      }
       const challenge = assertChallenge(page, what);
-      const form = await request("POST", "/", [AGENT, ...lines], "a=1");
+      const form = await request("POST", "/", [AGENT, ...lines], { body: "a=1" });
       assertRefused(form, "challenge_required", what);
       assert.ok(!isWebsite(page) && !isWebsite(form), what);
       if (believed) continue;
       // With the cookie nothing is different, so nobody is taken for somebody else ...
       const through = await request("GET", "/", [AGENT, PAGE, cookie, ...lines]);
       assert.equal(through.status, 200, what);
-      // ... nor when the solution is submitted (over https, the cookie would be "Secure") ...
+      // ... nor when the solution is submitted (only over https, the cookie is "Secure") ...
       const setCookie = await submit(solution, lines);
       assert.equal(pair(setCookie), cookie[1], what);
-      assert.doesNotMatch(setCookie, /Secure/, what);
+      assert.equal(setCookie.endsWith("; Secure"), SECURE, what);
       // ... nor when the challenge was made: its solution counts without the header, too.
       if (lines.length === 1) await submit(solve(challenge));
     }
@@ -334,6 +240,11 @@ await check("no way of writing a path leads past the gate", async () => {
     "/api/../",
     "/\\..\\",
     "/caf\u00e9",
+    // No paths, but Nginx makes "?/healthz" of the first one, and Traefik and Caddy pass on "*"
+    // and "healthz".
+    `http://${SITE.host}?/healthz`,
+    "*",
+    "app:healthz",
   ]) {
     for (const lines of [[], [["X-Powgate-Answer", "challenge=16"]]]) {
       const answer = await request("GET", path, [AGENT, PAGE, ...lines]);
@@ -355,5 +266,4 @@ await check("the gate opens again, but not for powgate's own paths", async () =>
   }
 });
 
-console.log(failures ? `${failures} failed` : "all passed");
-process.exitCode = failures ? 1 : 0;
+finish();

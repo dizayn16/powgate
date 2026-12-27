@@ -139,12 +139,27 @@ What powgate answers to the checks of a front proxy ([docs/FORWARD-AUTH.md](docs
 is tested in `tests/server/`: `differential.rs` sends the same requests to a powgate in front
 of an application and to one beside a proxy, and `forward_auth.rs` uses stand-ins for Traefik,
 Caddy and Nginx (`front.rs`), which are written from the source code of the real ones. With
-Docker, you can run the test that CI runs with the real ones:
+Docker, you can run the tests that CI runs with the real ones:
 
 ```sh
 cd examples/forward-auth/nginx   # or caddy, or traefik
 docker compose up --build --wait
 node ../test.mjs
+docker compose --profile mode down
+```
+
+The guide itself is tested as well: `examples/forward-auth/site` takes its snippets, as they
+are, and puts them into a site with error pages, rewrites and other things that could lead
+around powgate. So a snippet keeps the comment in its first line, which says into which file
+it belongs. If you add a line to one that protects something, add a check that fails without
+it.
+
+```sh
+cd examples/forward-auth/site
+node prepare.mjs nginx           # or caddy, or traefik
+docker compose up --build --detach
+export SITE=https://example.com:8443 SERVER=127.0.0.1
+node ../test.mjs && node test.mjs
 docker compose --profile mode down
 ```
 

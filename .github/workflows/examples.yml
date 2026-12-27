@@ -1,7 +1,8 @@
 name: Examples
 
 # Runs the demo in examples/compose the way its README describes it, and checks what the
-# README promises; and the three setups in examples/forward-auth with the real front proxies.
+# README promises; and the setups for the real front proxies, those in examples/forward-auth
+# and those in docs/FORWARD-AUTH.md, which are taken from there.
 # Only changes that can break one of them start this workflow, so it must not be a required
 # check: pull requests without such a change would wait for it forever.
 
@@ -10,6 +11,7 @@ on:
     branches: [main]
     paths:
       - "examples/**"
+      - "docs/FORWARD-AUTH.md"
       - "src/**"
       - "assets/**"
       - "Dockerfile"
@@ -20,6 +22,7 @@ on:
   pull_request:
     paths:
       - "examples/**"
+      - "docs/FORWARD-AUTH.md"
       - "src/**"
       - "assets/**"
       - "Dockerfile"
@@ -422,6 +425,92 @@ jobs:
         if: always()
         run: docker compose logs --no-color
 
+      # While powgate is stopped, Traefik must not forget what its labels say. If there is no
+      # container any more, it does as soon as it looks again, which it does when another
+      # container starts. Then it says 404.
+      - name: Traefik with the labels of the guide
+        if: matrix.proxy == 'traefik'
+        env:
+          COMPOSE_FILE: compose.yaml:compose.labels.yaml:../site/generated/labels.yaml
+          SITE: https://example.com:8080
+          SERVER: 127.0.0.1
+        run: |
+          node ../site/prepare.mjs traefik
+          docker compose --profile mode config --quiet
+          docker compose up --detach
+          wait_for() {
+            for _ in $(seq 60); do
+              status="$(curl --silent --insecure --max-time 5 --output /dev/null --write-out '%{http_code}' \
+                --connect-to example.com:8080:127.0.0.1:8080 "$SITE/healthz" || true)"
+              if [ "$status" = "$1" ]; then return; fi
+              sleep 0.5
+            done
+            echo "::error::$SITE/healthz answers with $status, and not with $1"
+            docker compose logs --no-color
+            return 1
+          }
+          wait_for 200
+          node ../test.mjs
+          docker compose stop powgate
+          wait_for 500
+          node ../site/test.mjs stopped
+          docker compose rm --force powgate
+          docker compose restart --no-deps app
+          sleep 5
+          wait_for 404
+
       - name: Stop and clean up
         if: always()
+        run: docker compose --profile mode down --volumes --remove-orphans
+
+      # From here on, it is the setup of the guide itself, as a real site has it: over TLS, and
+      # with error pages, rewrites and other things around it that could lead around powgate.
+      - name: The setup of the guide
+        id: guide
+        working-directory: examples/forward-auth/site
+        env:
+          PROXY: ${{ matrix.proxy }}
+        run: |
+          node prepare.mjs "$PROXY"
+          docker compose --profile mode config --quiet
+          docker compose up --build --detach
+          curl --silent --show-error --fail --insecure --output /dev/null \
+            --retry 30 --retry-delay 1 --retry-all-errors \
+            --connect-to example.com:8443:127.0.0.1:8443 https://example.com:8443/healthz
+
+      - name: Visitors of the setup of the guide
+        working-directory: examples/forward-auth/site
+        env:
+          SITE: https://example.com:8443
+          SERVER: 127.0.0.1
+        run: |
+          node ../test.mjs
+          node test.mjs
+          docker compose logs --no-color --no-log-prefix powgate > "$RUNNER_TEMP/powgate.log"
+          if grep ' WARN ' "$RUNNER_TEMP/powgate.log" \
+            | grep --invert-match --extended-regexp 'no secret configured|protection mode changed'; then
+            echo "::error::powgate warns about the setup of the guide"
+            exit 1
+          fi
+
+      - name: The setup of the guide, with a powgate that hangs or is stopped
+        working-directory: examples/forward-auth/site
+        env:
+          SITE: https://example.com:8443
+          SERVER: 127.0.0.1
+        run: |
+          docker compose pause powgate
+          node test.mjs frozen
+          docker compose unpause powgate
+          docker compose stop powgate
+          node test.mjs stopped
+
+      - name: Logs of the setup of the guide
+        if: always() && steps.guide.outcome != 'skipped'
+        working-directory: examples/forward-auth/site
+        run: docker compose logs --no-color
+
+      - name: Stop and clean up the setup of the guide
+        if: always() && steps.guide.outcome != 'skipped'
+        working-directory: examples/forward-auth/site
         run: docker compose --profile mode down --volumes --remove-orphans

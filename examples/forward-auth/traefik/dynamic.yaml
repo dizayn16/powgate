@@ -4,12 +4,13 @@ http:
   routers:
     app:
       rule: "PathPrefix(`/`)"
-      # In this order, and before any middleware that changes the path.
+      # In this order, and before any middleware that changes the path or looks at answers.
       middlewares: [forget-made-up-headers, ask-powgate]
       service: app
 
     # powgate's own paths: the files of its page, and the place where browsers submit their
-    # solutions. They need no check, because a visitor needs them to get through one.
+    # solutions. They need no check, because a visitor needs them to get through one. (With
+    # TLS, the hosts of the site belong into this rule as well: see docs/FORWARD-AUTH.md.)
     powgate:
       rule: "Path(`/.powgate`) || PathPrefix(`/.powgate/`)"
       priority: 10000  # before every other router, however long its rule is
@@ -25,6 +26,9 @@ http:
         customRequestHeaders:
           X-Forwarded-Uri: ""
           X-Forwarded-Method: ""
+          # Some applications take these two for the URL, which powgate has not judged then.
+          X-Original-Url: ""
+          X-Rewrite-Url: ""
 
     ask-powgate:
       forwardAuth:
