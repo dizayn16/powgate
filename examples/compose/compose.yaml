@@ -23,7 +23,7 @@ x-locked-down: &locked-down
 
 x-python: &python
   <<: *locked-down
-  image: python:3.14.11-alpine3.25
+  image: python:3.15.3-alpine3.25
   user: "65532:65532"  # nobody in particular; the image would use root
 
 services:
