@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
-use powgate::config::{Config, SecretSource};
+use powgate::config::{Config, SecretSource, SuspectListConfig};
+use powgate::network_list;
 
 use self::log::Log;
 
@@ -73,8 +74,8 @@ fn run_to_end<F: Future>(future: F) -> std::io::Result<F::Output> {
     Ok(output)
 }
 
-/// `--check-config`: loads and validates the configuration, then resolves the secret
-/// the way the server would (without printing it).
+/// `--check-config`: loads and validates the configuration, reads the lists of suspects, and
+/// resolves the secret the way the server would (without printing it).
 fn check_config(path: &Path) -> ExitCode {
     let config = match Config::load(path) {
         Ok(config) => config,
@@ -89,6 +90,9 @@ fn check_config(path: &Path) -> ExitCode {
     }
     for warning in config.client_group_notes().warnings {
         eprintln!("{}: warning: {warning}", path.display());
+    }
+    for list in config.suspects.iter().flat_map(|suspects| &suspects.lists) {
+        check_list(path, list);
     }
     match config.load_secret() {
         Ok(loaded) => {
@@ -106,6 +110,26 @@ fn check_config(path: &Path) -> ExitCode {
             eprintln!("{}: {error}", path.display());
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Says how many networks a list of suspects has. If something is wrong with it, that is a
+/// warning, because powgate starts all the same.
+fn check_list(path: &Path, SuspectListConfig { name, file }: &SuspectListConfig) {
+    let read = network_list::load(file);
+    let (path, file) = (path.display(), file.display());
+    match read {
+        Ok(list) => {
+            let networks = network_list::networks(list.networks.len());
+            println!("{path}: list of suspects {name}: {networks}");
+            if let Some(warning) = list.warning() {
+                eprintln!("{path}: warning: list of suspects {name}: {warning}");
+            }
+        }
+        Err(error) => eprintln!(
+            "{path}: warning: list of suspects {name}: {file}: {error}; the list is empty until \
+             there is a good file"
+        ),
     }
 }
 

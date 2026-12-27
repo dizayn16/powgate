@@ -126,8 +126,8 @@ fn is_alias(name: &str) -> bool {
 pub(crate) struct Forwarding {
     /// The route the request matched (upstream statuses are recorded for it).
     pub(crate) route: RouteMatch,
-    /// Whether the adaptive engines hear of the request's upstream status: not for an
-    /// allowlisted client.
+    /// Whether the adaptive engines hear of the request's upstream status, see
+    /// [`Passage`](super::gate::Passage).
     pub(crate) recorded: bool,
     pub(crate) visitor: Visitor,
     pub(crate) scheme: Scheme,

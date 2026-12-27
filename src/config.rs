@@ -100,6 +100,8 @@ pub struct Config {
     /// Client networks that are never challenged; `ratelimit` routes still apply
     /// their per-IP limits to them. Same invariants as `trusted_proxies`.
     pub allowlist: Vec<IpNet>,
+    /// Lists of networks whose clients are challenged at any time, if there are any.
+    pub suspects: Option<SuspectsConfig>,
     /// Network timeouts.
     pub timeouts: TimeoutsConfig,
 }
@@ -130,7 +132,7 @@ impl Config {
     }
 
     /// Whether powgate can ask for a challenge of `bits`: whether that is the difficulty of
-    /// a level, of the global engine or of a route's.
+    /// a level, of the global engine or of a route's, or the one for suspects.
     pub fn asks_for(&self, bits: u8) -> bool {
         let routes = self.routes.iter().filter_map(|route| match &route.action {
             RouteAction::Challenge { adaptive } => adaptive.as_ref(),
@@ -139,7 +141,9 @@ impl Config {
         std::iter::once(&self.adaptive)
             .chain(routes)
             .flat_map(|engine| &engine.levels)
-            .any(|level| level.bits == bits)
+            .map(|level| level.bits)
+            .chain(self.suspects.iter().map(|suspects| suspects.bits))
+            .any(|asked| asked == bits)
     }
 
     /// From which rates on a client group gets a protection level of its own, and
@@ -353,7 +357,8 @@ pub struct LimitsConfig {
     /// Aggregate cap for verified traffic per IP block (YAML keys `per_block_rps`
     /// and `per_block_burst`); `None` when `per_block_rps` is `null`. Consulted only
     /// for requests that a valid token lets through on `challenge` routes while the
-    /// level is at least 1, after the per-token limiter. Default 300 / 600.
+    /// level is at least 1 (as it always is for suspects), after the per-token limiter.
+    /// Default 300 / 600.
     pub per_block: Option<BlockLimit>,
     /// `POST /.powgate/verify` attempts per IP block per minute (also the burst).
     /// Default 300.
@@ -681,6 +686,28 @@ impl RouteAction {
             RouteAction::Challenge { .. } => ActionKind::Challenge,
         }
     }
+}
+
+/// `suspects:` block: lists of networks that are known for bots. Their clients are challenged
+/// at any time, also while the gate is open for everybody else (PROTOCOL.md §7.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuspectsConfig {
+    /// The least difficulty for a client on one of the lists. Default: that of the first
+    /// global level. Range [`crate::pow::MIN_BITS`]..=`adaptive.max_bits`.
+    pub bits: u8,
+    /// 1 to 8 lists, each with a name of its own.
+    pub lists: Vec<SuspectListConfig>,
+}
+
+/// One entry of `suspects.lists`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuspectListConfig {
+    /// What the list is called in the log, in `/status` and in `/metrics`: 1 to 32
+    /// characters from `a-z`, `0-9`, `_` and `-`.
+    pub name: String,
+    /// The file with the networks (see [`crate::network_list`]), which somebody else renews.
+    /// It is not looked at here, and need not exist yet.
+    pub file: PathBuf,
 }
 
 /// `timeouts:` block.
@@ -1086,6 +1113,7 @@ struct RawConfig {
     path_normalization: Slot<RawPathNormalization>,
     routes: Slot<Vec<RawRoute>>,
     allowlist: Slot<Vec<String>>,
+    suspects: Slot<RawSuspects>,
     timeouts: Slot<RawTimeouts>,
 }
 
@@ -1177,6 +1205,20 @@ struct RawRoute {
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+struct RawSuspects {
+    bits: Slot<i64>,
+    lists: Slot<Vec<RawSuspectList>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawSuspectList {
+    name: Slot<String>,
+    file: Slot<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct RawTimeouts {
     header_read: Slot<String>,
     upstream: Slot<String>,
@@ -1201,6 +1243,10 @@ const MAX_ALLOWLIST: usize = 10_000;
 const MAX_ROUTES: usize = 256;
 /// Most entries of a `levels` list.
 const MAX_LEVELS: usize = 8;
+/// Most entries of `suspects.lists`.
+pub(crate) const MAX_SUSPECT_LISTS: usize = 8;
+/// Longest name of a list of suspects in characters.
+const MAX_SUSPECT_LIST_NAME_LEN: usize = 32;
 /// Longest route prefix in bytes.
 const MAX_ROUTE_PREFIX_LEN: usize = 1024;
 /// Most entries of `path_normalization.strip_prefixes`.
@@ -1264,6 +1310,22 @@ fn int_in<T: TryFrom<i64>>(key: &str, value: i64, min: i64, max: i64) -> Result<
         ));
     }
     T::try_from(value).map_err(|_| invalid(key, format!("{value} is out of range")))
+}
+
+/// A difficulty: `MIN_BITS..=max_bits`, where `max_bits` is `adaptive.max_bits`.
+fn difficulty(key: &str, value: i64, max_bits: u8) -> Result<u8, ConfigError> {
+    u8::try_from(value)
+        .ok()
+        .filter(|bits| (MIN_BITS..=max_bits).contains(bits))
+        .ok_or_else(|| {
+            invalid(
+                key,
+                format!(
+                    "{value} is out of range: expected {MIN_BITS} to adaptive.max_bits \
+                     ({max_bits})"
+                ),
+            )
+        })
 }
 
 /// A rate or burst setting: `1..=MAX_RATE`.
@@ -1717,6 +1779,11 @@ impl RawConfig {
             Some(list) => networks("allowlist", list, MAX_ALLOWLIST)?,
             None => Vec::new(),
         };
+        let suspects = self
+            .suspects
+            .value("suspects")?
+            .map(|raw| suspects(raw, &adaptive))
+            .transpose()?;
         let timeouts = timeouts(self.timeouts)?;
         Ok(Config {
             listen,
@@ -1734,6 +1801,7 @@ impl RawConfig {
             path_normalization,
             routes,
             allowlist,
+            suspects,
             timeouts,
         })
     }
@@ -2019,22 +2087,11 @@ fn levels(
     for (i, raw_level) in raw.into_iter().enumerate() {
         let level_key = item(key, i);
         let bits_key = child(&level_key, "bits");
-        let raw_bits = raw_level
+        let bits = raw_level
             .bits
             .value(&bits_key)?
             .ok_or_else(|| required(&bits_key))?;
-        let bits = u8::try_from(raw_bits)
-            .ok()
-            .filter(|bits| (MIN_BITS..=max_bits).contains(bits))
-            .ok_or_else(|| {
-                invalid(
-                    &bits_key,
-                    format!(
-                        "{raw_bits} is out of range: expected {MIN_BITS} to adaptive.max_bits \
-                         ({max_bits})"
-                    ),
-                )
-            })?;
+        let bits = difficulty(&bits_key, bits, max_bits)?;
         if let Some(previous) = levels.last()
             && bits <= previous.bits
         {
@@ -2303,6 +2360,71 @@ fn routes(
         routes.push(route);
     }
     Ok(routes)
+}
+
+/// The `suspects:` block. `adaptive` is the global engine, which has the default and the upper
+/// bound of `bits`.
+fn suspects(raw: RawSuspects, adaptive: &AdaptiveConfig) -> Result<SuspectsConfig, ConfigError> {
+    let key = "suspects.bits";
+    let bits = match raw.bits.value(key)? {
+        Some(bits) => difficulty(key, bits, adaptive.max_bits)?,
+        // There is always a first level.
+        None => adaptive.levels.first().map_or(MIN_BITS, |level| level.bits),
+    };
+    let key = "suspects.lists";
+    let raw_lists = raw.lists.value(key)?.ok_or_else(|| required(key))?;
+    if !(1..=MAX_SUSPECT_LISTS).contains(&raw_lists.len()) {
+        return Err(invalid(
+            key,
+            format!(
+                "has {} entries, 1 to {MAX_SUSPECT_LISTS} are allowed",
+                raw_lists.len()
+            ),
+        ));
+    }
+    let mut lists: Vec<SuspectListConfig> = Vec::with_capacity(raw_lists.len());
+    for (i, raw_list) in raw_lists.into_iter().enumerate() {
+        let list_key = item(key, i);
+        let name_key = child(&list_key, "name");
+        let name = raw_list
+            .name
+            .value(&name_key)?
+            .ok_or_else(|| required(&name_key))?;
+        if !is_suspect_list_name(&name) {
+            return Err(invalid(
+                &name_key,
+                format!(
+                    "{name:?} must be 1 to {MAX_SUSPECT_LIST_NAME_LEN} characters, each one of \
+                     a-z, 0-9, _ and -"
+                ),
+            ));
+        }
+        if let Some(j) = lists.iter().position(|earlier| earlier.name == name) {
+            return Err(invalid(
+                &name_key,
+                format!("{name:?} is already the name of {}", item(key, j)),
+            ));
+        }
+        let file_key = child(&list_key, "file");
+        let file = raw_list
+            .file
+            .value(&file_key)?
+            .ok_or_else(|| required(&file_key))?;
+        if file.is_empty() {
+            return Err(invalid(&file_key, "must not be empty"));
+        }
+        let file = PathBuf::from(file);
+        lists.push(SuspectListConfig { name, file });
+    }
+    Ok(SuspectsConfig { bits, lists })
+}
+
+/// The name goes into the log and into a label of `/metrics`, so it is a plain word.
+fn is_suspect_list_name(name: &str) -> bool {
+    (1..=MAX_SUSPECT_LIST_NAME_LEN).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 fn timeouts(slot: Slot<RawTimeouts>) -> Result<TimeoutsConfig, ConfigError> {
@@ -2584,6 +2706,7 @@ mod tests {
             PathNormalizationConfig::default()
         );
         assert!(config.allowlist.is_empty());
+        assert_eq!(config.suspects, None);
         let search_engine = AdaptiveConfig {
             levels: vec![Level {
                 bits: 16,
@@ -2632,6 +2755,7 @@ mod tests {
         );
         assert!(config.routes.is_empty());
         assert!(config.allowlist.is_empty());
+        assert_eq!(config.suspects, None);
         assert_eq!(config.timeouts, TimeoutsConfig::default());
         // Empty blocks are the same as absent ones.
         let empty_blocks =
@@ -2666,6 +2790,8 @@ mod tests {
             ),
             "routes: [{prefix: /a, action: challenge, adaptive: {levels: [{bits: 16, x: 1}]}}]"
                 .to_owned(),
+            "suspects: {list: []}".to_owned(),
+            "suspects: {lists: [{name: a, file: b, url: c}]}".to_owned(),
             "timeouts: {idl: 5m}".to_owned(),
         ] {
             rejects_yaml(&with(&extra), "unknown field");
@@ -2722,6 +2848,20 @@ mod tests {
             ("adaptive: ~", "adaptive"),
             ("routes:", "routes"),
             ("allowlist: ~", "allowlist"),
+            ("suspects:", "suspects"),
+            ("suspects: {lists: ~}", "suspects.lists"),
+            (
+                "suspects: {bits: ~, lists: [{name: a, file: b}]}",
+                "suspects.bits",
+            ),
+            (
+                "suspects: {lists: [{name: ~, file: b}]}",
+                "suspects.lists[0].name",
+            ),
+            (
+                "suspects: {lists: [{name: a, file: ~}]}",
+                "suspects.lists[0].file",
+            ),
             ("timeouts: ~", "timeouts"),
             ("cookie: {name: ~}", "cookie.name"),
             ("cookie: {ttl: ~}", "cookie.ttl"),
@@ -2912,6 +3052,18 @@ mod tests {
             ("adaptive: {source_share: .inf}", "adaptive.source_share"),
             ("adaptive: {max_bits: 7}", "adaptive.max_bits"),
             ("adaptive: {max_bits: 33}", "adaptive.max_bits"),
+            (
+                "suspects: {bits: 7, lists: [{name: a, file: b}]}",
+                "suspects.bits",
+            ),
+            (
+                "suspects: {bits: 23, lists: [{name: a, file: b}]}",
+                "suspects.bits",
+            ),
+            (
+                "suspects: {bits: 272, lists: [{name: a, file: b}]}",
+                "suspects.bits",
+            ),
             ("timeouts: {header_read: 999ms}", "timeouts.header_read"),
             ("timeouts: {header_read: 301s}", "timeouts.header_read"),
             ("timeouts: {upstream: 0s}", "timeouts.upstream"),
@@ -3499,10 +3651,123 @@ mod tests {
              - {prefix: /a, action: challenge, adaptive: {levels: [{bits: 9, rps: 1}]}}\n\
              - {prefix: /b, action: challenge, adaptive: {levels: [{bits: 21, rps: 1}]}}\n",
         ));
-        let asked: Vec<u8> = (0..=u8::MAX)
-            .filter(|&bits| config.asks_for(bits))
+        let asked = |config: &Config| -> Vec<u8> {
+            (0..=u8::MAX)
+                .filter(|&bits| config.asks_for(bits))
+                .collect()
+        };
+        assert_eq!(asked(&config), [9, 12, 14, 21]);
+        // Clients on a list are asked for bits that no level needs to have.
+        let config = parse(&with(
+            "adaptive: {levels: [{bits: 12, rps: 1}, {bits: 14, rps: 2}]}\n\
+             suspects: {bits: 13, lists: [{name: a, file: b}]}\n",
+        ));
+        assert_eq!(asked(&config), [12, 13, 14]);
+    }
+
+    #[test]
+    fn suspects_block() {
+        let suspects = |extra: &str| parse(&with(extra)).suspects.unwrap();
+        let list = |name: &str, file: &str| SuspectListConfig {
+            name: name.to_owned(),
+            file: PathBuf::from(file),
+        };
+        let two =
+            "lists: [{name: scanners, file: /etc/powgate/lists/a.txt}, {name: b_2-x, file: b}]";
+        assert_eq!(
+            suspects(&format!("suspects: {{{two}}}")),
+            SuspectsConfig {
+                bits: 16,
+                lists: vec![
+                    list("scanners", "/etc/powgate/lists/a.txt"),
+                    list("b_2-x", "b"),
+                ],
+            }
+        );
+        // The default is the first global level's, wherever that comes from, and may be set
+        // up to `max_bits`, which need not be the bits of any level.
+        for (extra, bits) in [
+            ("", 16),
+            (
+                "adaptive: {levels: [{bits: 9, rps: 1}, {bits: 18, rps: 2}]}",
+                9,
+            ),
+            (
+                "routes: [{prefix: /a, action: challenge, adaptive: {levels: [{bits: 8, rps: 1}]}}]",
+                16,
+            ),
+        ] {
+            let yaml = format!("{extra}\nsuspects: {{{two}}}");
+            assert_eq!(suspects(&yaml).bits, bits, "{extra}");
+        }
+        for (max_bits, bits) in [(22, 8), (22, 22), (32, 32)] {
+            let yaml =
+                format!("adaptive: {{max_bits: {max_bits}}}\nsuspects: {{bits: {bits}, {two}}}");
+            assert_eq!(suspects(&yaml).bits, bits);
+        }
+        assert_eq!(
+            error(&with(&format!("suspects: {{bits: 23, {two}}}"))),
+            "suspects.bits: 23 is out of range: expected 8 to adaptive.max_bits (22)"
+        );
+
+        // 1 to 8 lists, whose names are words of their own.
+        assert_eq!(error(&with("suspects: {}")), "suspects.lists: is required");
+        let lists = |count: usize| {
+            let lists: Vec<String> = (0..count)
+                .map(|i| format!("{{name: list-{i}, file: same.txt}}"))
+                .collect();
+            with(&format!("suspects: {{lists: [{}]}}", lists.join(", ")))
+        };
+        assert_eq!(parse(&lists(1)).suspects.unwrap().lists.len(), 1);
+        assert_eq!(parse(&lists(8)).suspects.unwrap().lists.len(), 8);
+        for count in [0, 9] {
+            assert_eq!(
+                error(&lists(count)),
+                format!("suspects.lists: has {count} entries, 1 to 8 are allowed")
+            );
+        }
+        let named = |name: &str| {
+            with(&format!(
+                "suspects: {{lists: [{{name: a, file: x}}, {{name: \"{name}\", file: y}}]}}"
+            ))
+        };
+        let longest = "abcdefghijklmnopqrstuvwxyz01234_";
+        for name in ["b", "-", "_", "0", longest] {
+            assert_eq!(parse(&named(name)).suspects.unwrap().lists[1].name, name);
+        }
+        let too_long = format!("{longest}5");
+        for name in [
+            "", &too_long, "A", "a b", "a.b", "a/b", "\u{e4}", "a\\n", "a\\\"b",
+        ] {
+            rejects(&named(name), "suspects.lists[1].name");
+        }
+        assert_eq!(
+            error(&named("a")),
+            "suspects.lists[1].name: \"a\" is already the name of suspects.lists[0]"
+        );
+        for (lists, key) in [
+            ("[{file: x}]", "suspects.lists[0].name"),
+            ("[{name: a}]", "suspects.lists[0].file"),
+            ("[{name: a, file: \"\"}]", "suspects.lists[0].file"),
+        ] {
+            rejects(&with(&format!("suspects: {{lists: {lists}}}")), key);
+        }
+    }
+
+    /// The part of the example that is commented out is right as well.
+    #[test]
+    fn the_suspects_of_the_example_file_parse() {
+        let example = include_str!("../config.example.yaml");
+        let start = example.find("# suspects:").unwrap();
+        let block: String = example[start..]
+            .lines()
+            .map_while(|line| line.strip_prefix("# "))
+            .map(|line| format!("{line}\n"))
             .collect();
-        assert_eq!(asked, [9, 12, 14, 21]);
+        let suspects = parse(&with(&block)).suspects.unwrap();
+        // It shows the default.
+        assert_eq!(suspects.bits, AdaptiveConfig::default().levels[0].bits);
+        assert!(!suspects.lists.is_empty());
     }
 
     #[test]
@@ -4720,7 +4985,7 @@ mod tests {
         fn yaml_with_arbitrary_values_never_panics(
             key in prop::sample::select(vec![
                 "listen", "upstream", "admin_listen", "metrics_listen", "mode", "cookie",
-                "routes", "trusted_proxies", "limits", "adaptive", "timeouts",
+                "routes", "trusted_proxies", "limits", "adaptive", "suspects", "timeouts",
             ]),
             value in "[ -~]{0,40}",
         ) {

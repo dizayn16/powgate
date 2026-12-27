@@ -124,6 +124,17 @@ labels! {
         Other = "other",
     }
 
+    /// `kind` of `powgate_suspect_requests_total`: what the gate has made of a request of a
+    /// client on a list of suspects, or would have made of it in mode `auto`.
+    SuspectRequest {
+        /// It came with a sufficient token.
+        Verified = "verified",
+        /// The challenge page.
+        Navigation = "navigation",
+        /// `429 challenge_required`.
+        Other = "other",
+    }
+
     /// `result` of `powgate_verifications_total`: `ok`, or the error code of the answer
     /// (PROTOCOL.md §5.4) where nothing else is said.
     Verification {
@@ -216,7 +227,7 @@ pub(crate) struct Counters<L> {
 }
 
 impl<L: Label> Counters<L> {
-    fn new() -> Counters<L> {
+    pub(crate) fn new() -> Counters<L> {
         Counters {
             counts: L::ALL.iter().map(|_| AtomicU64::new(0)).collect(),
             label: PhantomData,
@@ -336,7 +347,8 @@ impl<L: Label> Answer<L> {
     }
 }
 
-/// Every counter that no other part of powgate keeps for itself.
+/// Every counter that no other part of powgate keeps for itself. (The lists of suspects do:
+/// there is a set of them for each list.)
 #[derive(Debug)]
 pub(crate) struct Metrics {
     /// `powgate_requests_total`: one set of outcomes for each [`Action`], in the order of
@@ -412,6 +424,7 @@ mod tests {
         assert_label::<Action>();
         assert_label::<Outcome>();
         assert_label::<WouldRefuse>();
+        assert_label::<SuspectRequest>();
         assert_label::<Verification>();
         assert_label::<StatusClass>();
         assert_label::<UpstreamError>();

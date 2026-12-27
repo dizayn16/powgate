@@ -1,0 +1,5 @@
+; A list of examples
+; Expires: never
+192.0.2.0/24 ; EXAMPLE1
+198.51.100.0/22 ; EXAMPLE2
+; EOF

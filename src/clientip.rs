@@ -65,6 +65,21 @@ pub fn normalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// The network with its host bits cleared; an IPv4-mapped IPv6 network with a prefix of
+/// at least 96 becomes the equivalent IPv4 network (`::ffff:10.0.0.0/104` is
+/// `10.0.0.0/8`), as [`normalize_ip`] does it with addresses.
+pub(crate) fn normalize_net(net: IpNet) -> IpNet {
+    let net = net.trunc();
+    if let IpNet::V6(v6) = net
+        && let Some(v4) = v6.network().to_ipv4_mapped()
+        && v6.prefix_len() >= 96
+        && let Ok(v4net) = Ipv4Net::new(v4, v6.prefix_len() - 96)
+    {
+        return IpNet::V4(v4net.trunc());
+    }
+    net
+}
+
 /// A set of networks (trusted proxies, allowlist) that matches addresses after
 /// [`normalize_ip`].
 ///
@@ -80,20 +95,7 @@ pub struct IpSet {
 impl IpSet {
     /// Builds a set from networks.
     pub fn new(nets: impl IntoIterator<Item = IpNet>) -> IpSet {
-        let nets = nets
-            .into_iter()
-            .map(|net| {
-                let net = net.trunc();
-                if let IpNet::V6(v6) = net
-                    && let Some(v4) = v6.network().to_ipv4_mapped()
-                    && v6.prefix_len() >= 96
-                    && let Ok(v4net) = Ipv4Net::new(v4, v6.prefix_len() - 96)
-                {
-                    return IpNet::V4(v4net.trunc());
-                }
-                net
-            })
-            .collect();
+        let nets = nets.into_iter().map(normalize_net).collect();
         IpSet { nets }
     }
 

@@ -31,6 +31,11 @@ adaptive:
 path_normalization: { strip_prefixes: ["/index.php"] }
 routes: []
 allowlist: ["198.51.100.0/24", "2001:db8::/32"]
+suspects:
+  bits: 18
+  lists:
+    - { name: scanners, file: "/etc/powgate/lists/scanners.txt" }
+    - { name: login_bots-2, file: lists/login.txt }
 timeouts:
   header_read: 10s
   upstream: 60s

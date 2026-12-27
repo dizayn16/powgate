@@ -83,7 +83,8 @@ warning, which is fine for local testing.
 [`fuzz/`](fuzz/) is a crate of its own with one target for each part that reads
 untrusted input: `path` (normal forms and route matching), `token` (cookies and
 tokens), `verify` (the verify body and the solution), `client_ip`
-(`X-Forwarded-For`, host and scheme), `answer_header` (`X-Powgate-Answer`) and `config`.
+(`X-Forwarded-For`, host and scheme), `answer_header` (`X-Powgate-Answer`), `network_list`
+(the files with lists of suspects) and `config`.
 The targets do not only look for
 panics: each compares the code with a second, plain implementation of what
 `docs/PROTOCOL.md` or `docs/CONFIG.md` promises, so a change of those rules also

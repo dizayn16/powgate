@@ -106,7 +106,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [path, token, verify, client_ip, config, answer_header]
+        target: [path, token, verify, client_ip, config, answer_header, network_list]
     env:
       TARGET: ${{ matrix.target }}
     steps:

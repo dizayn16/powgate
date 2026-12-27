@@ -9,9 +9,10 @@ use serde_json::{Value, json};
 use super::body::ResBody;
 use super::exposition;
 use super::headers::first;
-use super::metrics::Label as _;
+use super::metrics::{Counters, Label};
 use super::respond;
 use super::state::State;
+use super::suspects::List;
 use super::verify::read_body;
 use crate::adaptive::{Engine, EngineSnapshot, Mode, Requirement};
 use crate::config::ActionKind;
@@ -49,8 +50,8 @@ pub(crate) fn healthz() -> Response<ResBody> {
     response
 }
 
-/// `200` with the mode, the would-be refusals of mode `observe`, every engine and the
-/// limiter statistics (informational; the shape may change before 1.0).
+/// `200` with the mode, the would-be refusals of mode `observe`, every engine, the limiter
+/// statistics and the lists of suspects (informational; the shape may change before 1.0).
 fn status(state: &State) -> Response<ResBody> {
     let adaptive = &state.adaptive;
     let snapshot = adaptive.snapshot();
@@ -75,14 +76,6 @@ fn status(state: &State) -> Response<ResBody> {
             Some(value)
         })
         .collect();
-    // Since the start: what the gate would have refused in mode `auto`, but did not in mode
-    // `observe`.
-    let would_refuse: Value = state
-        .metrics
-        .would_refuse
-        .iter()
-        .map(|(kind, count)| (kind.as_str().to_owned(), json!(count)))
-        .collect();
     let limits = state.limits.stats();
     let capacity = &state.capacity;
     let (requests_in_flight, blocks_in_flight) = capacity.in_flight_stats();
@@ -90,7 +83,9 @@ fn status(state: &State) -> Response<ResBody> {
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_secs": state.started.elapsed().as_secs(),
         "mode": snapshot.mode.as_str(),
-        "would_refuse": would_refuse,
+        // Since the start: what the gate would have refused in mode `auto`, but did not in
+        // mode `observe`.
+        "would_refuse": counts_json(&state.metrics.would_refuse),
         "global": engine_json(
             adaptive.global(),
             &snapshot.global,
@@ -118,6 +113,12 @@ fn status(state: &State) -> Response<ResBody> {
     {
         connections.insert("check_open".to_owned(), json!(capacity.checks.open()));
         connections.insert("check_max".to_owned(), json!(capacity.checks.max()));
+    }
+    if let Some(suspects) = &state.suspects
+        && let Value::Object(object) = &mut body
+    {
+        let lists: Vec<Value> = suspects.lists().map(suspect_list_json).collect();
+        object.insert("suspects".to_owned(), json!(lists));
     }
     let mut response = Response::new(ResBody::full(body.to_string()));
     let headers = response.headers_mut();
@@ -152,6 +153,27 @@ fn engine_json(engine: &Engine, snapshot: &EngineSnapshot, required: Requirement
         "calm_for_secs": snapshot.calm_for_secs,
         "required": { "level": required.level, "bits": required.bits },
     })
+}
+
+/// One list of suspects: how many networks are in use, since when their file is as it is, how
+/// many requests of its clients there were since the start, and what is wrong with the file.
+fn suspect_list_json(list: &List) -> Value {
+    let status = list.status();
+    json!({
+        "name": list.name,
+        "networks": status.networks,
+        "updated": status.updated,
+        "requests": counts_json(&list.requests),
+        "problem": status.problem,
+    })
+}
+
+/// An object with the count of every value of a label.
+fn counts_json<L: Label>(counters: &Counters<L>) -> Value {
+    counters
+        .iter()
+        .map(|(label, count)| (label.as_str().to_owned(), json!(count)))
+        .collect()
 }
 
 /// `PUT /mode`: `off`, `observe`, `auto` or `always`, surrounding ASCII whitespace ignored.

@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -384,6 +385,60 @@ pub async fn distributed_load(gate: &Gate, path: &str, count: usize) {
     }
     while let Some(reply) = tasks.join_next().await {
         reply.unwrap();
+    }
+}
+
+/// Files for lists of suspects, in a directory of its own that is removed on drop.
+pub struct Lists(PathBuf);
+
+impl Lists {
+    pub fn new() -> Lists {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("powgate-lists-{}-{number}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        Lists(dir)
+    }
+
+    /// One list with this content.
+    pub fn with(name: &str, text: &str) -> Lists {
+        let lists = Lists::new();
+        lists.put(name, text);
+        lists
+    }
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    /// Writes a list and then puts it in the place of the one before, as
+    /// docs/SUSPECT-LISTS.md says.
+    pub fn put(&self, name: &str, text: &str) {
+        let new = self.path(&format!("{name}.new"));
+        std::fs::write(&new, text).unwrap();
+        std::fs::rename(new, self.path(name)).unwrap();
+    }
+
+    pub fn remove(&self, name: &str) {
+        std::fs::remove_file(self.path(name)).unwrap();
+    }
+
+    /// The key `suspects` for these lists, which are called like their files.
+    pub fn yaml(&self, bits: u8, names: &[&str]) -> String {
+        let list = |name: &&str| {
+            let file = self.path(name);
+            format!("{{ name: {name}, file: \"{}\" }}", file.display())
+        };
+        let lists: Vec<String> = names.iter().map(list).collect();
+        let lists = lists.join(", ");
+        format!("suspects: {{ bits: {bits}, lists: [{lists}] }}\n")
+    }
+}
+
+impl Drop for Lists {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

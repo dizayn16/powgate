@@ -16,6 +16,7 @@ use super::exposition::Exposition;
 use super::metrics::Metrics;
 use super::netset::PrefixSet;
 use super::respond::Pages;
+use super::suspects::Suspects;
 use super::upload::UploadBody;
 use crate::adaptive::Adaptive;
 use crate::clientip::IpSet;
@@ -78,6 +79,8 @@ pub(crate) struct State {
     pub(crate) trusted: IpSet,
     /// `allowlist`, indexed for constant-time lookups.
     pub(crate) allowlist: PrefixSet,
+    /// The lists of suspects, if there are any.
+    pub(crate) suspects: Option<Suspects>,
     pub(crate) adaptive: Adaptive,
     pub(crate) limits: RateLimits,
     /// Connection, in-flight and tunnel caps.
@@ -137,6 +140,7 @@ impl State {
             },
             trusted: IpSet::new(config.trusted_proxies.iter().copied()),
             allowlist: PrefixSet::new(&IpSet::new(config.allowlist.iter().copied())),
+            suspects: config.suspects.as_ref().map(Suspects::new),
             adaptive,
             limits,
             capacity: Capacity::new(&config.limits),

@@ -1,0 +1,5 @@
+#
+# Addresses that somebody has reported
+#
+192.0.2.7        # TH  AS64496   Example Public Company Limited
+198.51.100.200   # CN  AS64511   Example Cloud

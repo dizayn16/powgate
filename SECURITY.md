@@ -54,7 +54,8 @@ In scope, for example:
 - with `forward_auth`, a request that gets past the gate or past powgate's rate limits,
   although the front proxy is set up as in `docs/FORWARD-AUTH.md`;
 - crashes, panics, unbounded memory growth or excessive CPU use caused by request
-  data (cookies, verify bodies, headers, paths);
+  data (cookies, verify bodies, headers, paths) or by the file of a list of suspects,
+  which somebody else has written;
 - request smuggling or header handling mistakes in the proxy, including WebSocket
   upgrades;
 - the admin API being reachable or controllable from outside the host, for example

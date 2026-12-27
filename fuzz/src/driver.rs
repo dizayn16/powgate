@@ -128,6 +128,7 @@ fn config() {
             "document: accepted",
             "document: an invalid value",
             "document: beside a front proxy",
+            "document: lists of suspects",
             "document: every value at its highest",
             "document: every value at its lowest",
             "document: not YAML or not the schema",
@@ -149,6 +150,25 @@ fn answer_header() {
             "value: rate_limited",
             "value: rejected",
             "value: the longest wait",
+        ],
+    );
+}
+
+#[test]
+fn network_list() {
+    run(
+        "network_list",
+        crate::network_list::check,
+        &[
+            "entry: IPv4-mapped IPv6",
+            "entry: as wide as allowed",
+            "entry: host bits are set",
+            "entry: repeated",
+            "list: a bad line",
+            "list: accepted",
+            "list: nothing in it",
+            "list: only networks that are too wide",
+            "list: some networks are too wide",
         ],
     );
 }

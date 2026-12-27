@@ -14,6 +14,7 @@
 //! * the words of the input, read as durations and networks, follow the grammar of
 //!   "Value types".
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
@@ -32,7 +33,7 @@ const DAY: u64 = 24 * HOUR;
 const MILLION: u32 = 1_000_000;
 
 /// The keys of the top level.
-const KEYS: [&str; 16] = [
+const KEYS: [&str; 17] = [
     "listen",
     "upstream",
     "forward_auth",
@@ -48,6 +49,7 @@ const KEYS: [&str; 16] = [
     "path_normalization",
     "routes",
     "allowlist",
+    "suspects",
     "timeouts",
 ];
 
@@ -66,6 +68,9 @@ pub fn check(data: &[u8], reached: Reached) {
             reached("document: accepted");
             if config.forward_auth.is_some() {
                 reached("document: beside a front proxy");
+            }
+            if config.suspects.is_some() {
+                reached("document: lists of suspects");
             }
             ranges(&config);
             // Two seeds have every value at its limit, and are known by their cookie
@@ -280,6 +285,28 @@ fn ranges(config: &Config) {
     assert!((32..=64).contains(&limits.ipv6_concurrency_prefix));
 
     adaptive("adaptive", &config.adaptive, config.adaptive.max_bits);
+
+    if let Some(suspects) = &config.suspects {
+        let bits = suspects.bits;
+        assert!(
+            (8..=config.adaptive.max_bits).contains(&bits),
+            "{bits} bits"
+        );
+        // What powgate asks for beside Nginx, it also shows the page for.
+        assert!(config.asks_for(bits));
+        assert!((1..=8).contains(&suspects.lists.len()));
+        let mut names = BTreeSet::new();
+        for list in &suspects.lists {
+            let characters = list
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b));
+            let length = (1..=32).contains(&list.name.len());
+            assert!(characters && length, "{:?}", list.name);
+            assert!(names.insert(&list.name), "{:?} twice", list.name);
+            assert!(!list.file.as_os_str().is_empty());
+        }
+    }
 
     let timeouts = &config.timeouts;
     for (key, value, max) in [

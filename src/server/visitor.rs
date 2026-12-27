@@ -106,7 +106,7 @@ pub(crate) fn client_group(config: &Config, concurrency_key: u128) -> IpBlock {
 /// Whether `ip` may be the address of a client on the internet: everything but
 /// loopback, private (RFC 1918), shared (100.64.0.0/10, RFC 6598), link-local and unique
 /// local addresses.
-fn is_public(ip: IpAddr) -> bool {
+pub(crate) fn is_public(ip: IpAddr) -> bool {
     match normalize_ip(ip) {
         IpAddr::V4(ip) => {
             let [a, b, ..] = ip.octets();

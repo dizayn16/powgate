@@ -6,7 +6,7 @@
 //! a request: so no client can add a time series or write into the text. All series
 //! exist from the start, with the value 0, so that the first event is an increase that a
 //! query sees. The few that are about the checks of a front proxy exist with `forward_auth`
-//! only.
+//! only, and those about lists of suspects with `suspects`.
 
 use std::fmt::{self, Display, Write as _};
 use std::time::{Duration, Instant};
@@ -22,6 +22,7 @@ use super::body::ResBody;
 use super::metrics::{Action, Counters, Label};
 use super::respond;
 use super::state::State;
+use super::suspects::{List, Suspects};
 use crate::adaptive::{EngineSnapshot, Mode};
 
 /// The media type of the text format.
@@ -150,6 +151,9 @@ fn render(state: &State) -> String {
     let adaptive = state.adaptive.snapshot();
     render_process(&mut text, state, adaptive.mode);
     render_requests(&mut text, state);
+    if let Some(suspects) = &state.suspects {
+        render_suspects(&mut text, suspects);
+    }
     let engines: Vec<(String, &EngineSnapshot)> =
         std::iter::once((r#"engine="global""#.to_owned(), &adaptive.global))
             .chain(adaptive.routes.iter().map(|(index, engine)| {
@@ -237,6 +241,42 @@ fn render_requests(text: &mut String, state: &State) {
         "Requests that got no usable answer from the upstream, by the reason.",
     )
     .counts("reason", &metrics.upstream_errors);
+}
+
+/// The lists of suspects. Their names are plain words, so there is nothing to escape.
+fn render_suspects(text: &mut String, suspects: &Suspects) {
+    let lists: Vec<(&List, _)> = suspects.lists().map(|list| (list, list.status())).collect();
+    let mut networks = Family::gauge(
+        text,
+        "powgate_suspect_list_networks",
+        "Networks on the list of suspects.",
+    );
+    for (list, status) in &lists {
+        networks.sample(format_args!("list=\"{}\"", list.name), status.networks);
+    }
+    let mut modified = Family::gauge(
+        text,
+        "powgate_suspect_list_modified_time_seconds",
+        "When the file that is in use for the list of suspects was last modified, in seconds \
+         since the Unix epoch; 0 as long as there has been none.",
+    );
+    for (list, status) in &lists {
+        let updated = status.updated.unwrap_or(0);
+        modified.sample(format_args!("list=\"{}\"", list.name), updated);
+    }
+    let mut requests = Family::counter(
+        text,
+        "powgate_suspect_requests_total",
+        "Requests of clients on the list of suspects: with a sufficient token (verified), and \
+         refused with the challenge page (navigation) or with 429 (other); in mode observe, \
+         what mode auto would have done.",
+    );
+    for (list, _) in &lists {
+        for (kind, count) in list.requests.iter() {
+            let (list, kind) = (&list.name, kind.as_str());
+            requests.sample(format_args!("list=\"{list}\",kind=\"{kind}\""), count);
+        }
+    }
 }
 
 /// The adaptive engines, each with its labels.
@@ -508,7 +548,8 @@ mod tests {
             let state = state(&extra);
             // The groups in the global engine, and as many keys over the route limiters.
             for group in 0..GROUPS {
-                state.adaptive.record_request(RouteMatch::Default, group);
+                let adaptive = &state.adaptive;
+                adaptive.record_request(Mode::Auto, RouteMatch::Default, group);
                 let route = usize::try_from(group % 256).unwrap();
                 state.limits.check_route(route, group);
             }

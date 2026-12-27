@@ -23,8 +23,9 @@ from then on, the attackers get nothing but puzzles, while the visitor's browser
 one and goes on. [Try it yourself](#try-it).
 
 - **Transparent until attacked.** At protection level 0, powgate is a plain proxy,
-  apart from the rate limits you configure for `ratelimit` routes and its caps on
-  connections, requests in flight and tunnels.
+  apart from the rate limits you configure for `ratelimit` routes, its caps on
+  connections, requests in flight and tunnels, and your
+  [lists of known bots](#challenge-known-bots-at-any-time), if you have any.
 - **Automatic.** Protection levels rise as soon as the request rate or the rate of
   upstream `404` responses crosses a threshold, and fall back slowly (hysteresis),
   without anyone on call. You can also force the gate on or off at runtime.
@@ -104,6 +105,9 @@ visitor --HTTPS--> Caddy / Nginx --HTTP--> powgate --HTTP--> application
     no valid token, page navigation ..... 503 challenge page (proof-of-work)
     no valid token, any other request ... 429 challenge_required
 ```
+
+For a client on one of your [lists of known bots](#challenge-known-bots-at-any-time), the
+level is always at least 1.
 
 Whatever the line, a request that is forwarded also needs room under the caps on
 connections, requests in flight and tunnels, which apply to allowlisted clients and
@@ -374,12 +378,15 @@ and the crawlers are all in it. Then look at three things:
 
 1. **How much would have been refused** since the start: `would_refuse` in
    [`/status`](#admin-api), or `powgate_would_refuse_total` in [`/metrics`](#metrics). A
-   week without an attack should end with 0. The number is an upper bound: with the gate
-   on, a visitor is asked once and then holds a token for 30 minutes, while a dry run
-   counts everything they request. (Only a level that has nothing but `not_found_per_sec`
-   can refuse more with the gate on.)
+   week without an attack should end with 0, unless you already have
+   [lists of known bots](#challenge-known-bots-at-any-time): requests of clients on them
+   count as well. The number is an upper bound: with the gate on, a visitor is asked once
+   and then holds a token for 30 minutes, while a dry run counts everything they request.
+   (Only a level that has nothing but `not_found_per_sec` can refuse more with the gate
+   on.)
 2. **Who it was**, if it is not 0. The log names client networks that would have been
-   challenged alone (up to three per second) and every change of the level for everyone:
+   challenged alone (up to three per second) and every change of the level for everyone, but
+   not the clients on a list:
 
    ```text
    mode observe, nothing is challenged: global: 1 client group would get a protection level of its own: 203.0.113.0/24 (level 1, 61.2 requests/s, 0.0 upstream 404s/s)
@@ -402,6 +409,26 @@ curl -X PUT --data auto http://127.0.0.1:9090/mode
 
 [docs/CONFIG.md](docs/CONFIG.md#mode-observe) says exactly what a dry run does and what it
 cannot show.
+
+### Challenge known bots at any time
+
+While it is calm, powgate challenges nobody. So a bot that sends little gets through, such as a
+scanner or one that guesses passwords. There are public lists of addresses that are known for
+that. powgate reads such lists from files, and challenges their clients at any time, also while
+the gate is open for everybody else:
+
+```yaml
+suspects:
+  lists:
+    - { name: known-bots, file: /etc/powgate/lists/known-bots.txt }
+```
+
+Nobody is blocked, because addresses change hands, and people share them: a visitor whose
+address is on a list solves one puzzle and goes on. API clients, webhooks and feed readers
+cannot do that, and may need a route or an entry in the `allowlist`. powgate does not download
+lists; a small cron job does. [docs/SUSPECT-LISTS.md](docs/SUSPECT-LISTS.md) has one, and says
+what lists are good for, whom they hit besides bots, and how to try one without challenging
+anybody.
 
 ### What the application receives
 
@@ -531,6 +558,7 @@ keys are errors, so a typo never falls back to a default silently.
 | `limits`                             | rate limits per token, per IP block and for verification; caps on connections, requests in flight and tunnels |
 | `cookie`, `challenge`                | cookie name, token lifetime, IP block sizes, challenge lifetime |
 | `allowlist`                          | client networks that are never challenged                     |
+| `suspects`                           | files with [lists of networks](docs/SUSPECT-LISTS.md) whose clients are challenged at any time |
 | `timeouts`                           | request head, upstream progress, idle connections, stalled writes, idle tunnels |
 
 Requests that match no route are protected by the gate. Routes, matched by path
@@ -672,15 +700,18 @@ level for everyone (`counted`), and how many client groups are measured and how 
 them have a level of their own (`sources`). Its `connections` object shows open
 connections and tunnels next to their caps, and the requests in flight with the
 number of IP blocks they come from. `would_refuse` counts the requests that the mode
-`auto` would have refused while the mode was `observe`.
+`auto` would have refused while the mode was `observe`. If you have
+[lists of known bots](#challenge-known-bots-at-any-time), `suspects` shows for each of them how
+many networks it has, how old it is and how many requests came from its clients.
 
 ### Metrics
 
 `/metrics` shows what powgate counts in the Prometheus text format: requests by what
 became of them, solution submissions, answers and errors of your application, the
-protection levels and request rates, and connections, tunnels and requests in flight next
-to their limits. [docs/PROTOCOL.md](docs/PROTOCOL.md#79-admin-api-and-metrics) describes
-every metric. There are no client addresses or networks among them.
+protection levels and request rates, connections, tunnels and requests in flight next
+to their limits, and your lists of known bots.
+[docs/PROTOCOL.md](docs/PROTOCOL.md#79-admin-api-and-metrics) describes every metric.
+There are no client addresses or networks among them.
 
 A Prometheus on the same machine can read it from the admin API. For one that runs in
 another container or on another machine, and for the probes of a container platform, there
@@ -690,8 +721,9 @@ is a listener that serves only `/metrics` and `/healthz`:
 metrics_listen: "0.0.0.0:9091"   # any address; off unless set
 ```
 
-It has no authentication: whoever can connect sees your request rates, your route prefixes
-and the mode. Keep it in a private network, and **never publish it to the internet**.
+It has no authentication: whoever can connect sees your request rates, your route prefixes,
+the names of your lists of known bots and the mode. Keep it in a private network, and
+**never publish it to the internet**.
 
 ```yaml
 # prometheus.yml
@@ -912,17 +944,18 @@ from your application. What it does not do matters just as much:
   land in a new IP block and solve a new challenge.
 - **Clients without JavaScript** (curl, many feed readers, text browsers, browsers
   with JavaScript turned off) are blocked only while the gate is active; at level 0
-  everything passes. Give such clients `pass` or `ratelimit` routes, or allowlist
-  their networks.
+  everything passes, unless their address is on a
+  [list of known bots](#challenge-known-bots-at-any-time). Give such clients `pass` or
+  `ratelimit` routes, or allowlist their networks.
 - **Search engines.** In `auto` mode, crawlers see your normal site except during an
-  attack, unless a crawler itself sends a quarter of a threshold and is gated alone.
-  While the gate is active, requests for HTML pages get `503` with the
-  challenge page, and other requests, such as those for `robots.txt`, images or
-  feeds, usually get `429 challenge_required`; both carry `Retry-After`. Search
-  engines treat these as temporary errors and come back later; a gate that stays on
-  for days can still reduce crawling. In `always` mode crawlers are challenged all
-  the time: put their published address ranges into `allowlist`. powgate never
-  trusts a User-Agent, which anyone can fake.
+  attack, unless a crawler itself sends a quarter of a threshold and is gated alone, or
+  its address is on a list of known bots. While the gate is active, requests for HTML
+  pages get `503` with the challenge page, and other requests, such as those for
+  `robots.txt`, images or feeds, usually get `429 challenge_required`; both carry
+  `Retry-After`. Search engines treat these as temporary errors and come back later; a
+  gate that stays on for days can still reduce crawling. In `always` mode crawlers are
+  challenged all the time: put their published address ranges into `allowlist`. powgate
+  never trusts a User-Agent, which anyone can fake.
 - **Restarts and multiple instances.** Levels and rate-limit counters live in memory
   and start from zero after a restart; tokens survive as long as the secret stays
   the same. Instances behind a load balancer measure and limit only their own
@@ -939,12 +972,14 @@ powgate is designed to process as little data as possible:
 
 - **One cookie, only when needed.** The token cookie (`powgate` by default) is set
   only after a browser has solved a challenge, which only happens while the gate is
-  active. It is a strictly necessary security cookie: `HttpOnly`, `SameSite=Lax`,
-  limited to your host, `Secure` over HTTPS, valid for `cookie.ttl` (30 minutes by
-  default). It holds a version, a key id, an expiry, a difficulty and a MAC, and no
-  identifier: the IP block and User-Agent it is bound to are covered by the MAC but
-  stored neither in the cookie nor on the server. powgate removes the cookie before
-  forwarding requests, so your application never sees it.
+  active, or if the visitor's address is on a
+  [list of known bots](#challenge-known-bots-at-any-time). It is a strictly necessary
+  security cookie: `HttpOnly`, `SameSite=Lax`, limited to your host, `Secure` over
+  HTTPS, valid for `cookie.ttl` (30 minutes by default). It holds a version, a key id,
+  an expiry, a difficulty and a MAC, and no identifier: the IP block and User-Agent it
+  is bound to are covered by the MAC but stored neither in the cookie nor on the server.
+  powgate removes the cookie before forwarding requests, so your application never sees
+  it.
 - **A reload counter in the tab.** The challenge page counts its own automatic
   reloads in `sessionStorage` (a number and a timestamp per page) so that it cannot
   end up in a reload loop. This value never leaves the browser and disappears with
@@ -953,6 +988,8 @@ powgate is designed to process as little data as possible:
   files from `/.powgate/`: no CDN, no web fonts, no analytics, no external CAPTCHA
   service. powgate keeps no database; its rate-limit counters, keyed by token or IP
   block, and its request rates per client network live briefly in memory.
+  Lists of known bots are files on your server: powgate compares addresses with them
+  itself and asks nobody.
 - **Networks in the log, not addresses.** When a client network gets a protection level
   of its own, because it floods or because it is large and busy, powgate logs that
   network (such as `203.0.113.0/24` or `2001:db8:1::/48`, not the full address) with its
@@ -985,7 +1022,7 @@ problem, and the defaults differ:
 |                       | powgate                                                       | Anubis                                                        |
 |-----------------------|---------------------------------------------------------------|---------------------------------------------------------------|
 | Default behaviour     | transparent; challenges only while the traffic looks like an attack (`auto`), or always (`always`) | challenges according to a bot policy; the default policy challenges every client that looks like a browser |
-| What decides          | built in: request and upstream `404` rates of the proxied traffic, per client network, per route and for the whole site, with levels and hysteresis | policy rules on User-Agent, path, headers and expressions, with weights and thresholds; expressions can also use the system load average (the default policy ships such rules commented out) |
+| What decides          | built in: request and upstream `404` rates of the proxied traffic, per client network, per route and for the whole site, with levels and hysteresis; optionally also lists of networks from files | policy rules on User-Agent, path, headers, address ranges and expressions, with weights and thresholds; expressions can also use the system load average (the default policy ships such rules commented out) |
 | Challenge             | SHA-256 proof-of-work in 4 puzzles                            | several methods, including SHA-256 proof-of-work and a meta-refresh challenge |
 | State                 | HMAC-signed challenges and tokens, counters in memory; nothing to set up | a storage backend for temporary data: in memory by default, or bbolt, S3-compatible storage or Valkey |
 | Integration           | reverse proxy; or [beside your proxy](docs/FORWARD-AUTH.md) (Traefik, Caddy, Nginx), with fewer protections: no levels by `404`s, no caps on requests in flight and WebSockets, no upload timeouts | reverse proxy, or subrequest authentication next to your proxy |

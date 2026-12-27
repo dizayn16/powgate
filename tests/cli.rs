@@ -1,7 +1,7 @@
 //! The `powgate` binary: what `--check-config` prints and returns, what the log says about
 //! thresholds that a single client group reaches, about the modes that challenge nobody, about
-//! a front proxy that is missing in `trusted_proxies` and about one whose checks are not set up
-//! right; and that nothing that happens to the log can stop powgate.
+//! a front proxy that is missing in `trusted_proxies`, about one whose checks are not set up
+//! right and about lists of suspects; and that nothing that happens to the log can stop powgate.
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
@@ -564,6 +564,189 @@ fn mode_off_logs_that_nothing_is_challenged() {
     }
 }
 
+/// Files for lists of suspects, in a directory of its own that is removed on drop.
+struct Lists(PathBuf);
+
+impl Lists {
+    fn new(name: &str) -> Lists {
+        let name = format!("powgate-cli-{}-{name}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        Lists(dir)
+    }
+
+    fn put(&self, name: &str, text: &str) {
+        let new = self.0.join("new");
+        std::fs::write(&new, text).unwrap();
+        std::fs::rename(new, self.0.join(name)).unwrap();
+    }
+
+    fn shown(&self, name: &str) -> String {
+        self.0.join(name).display().to_string()
+    }
+
+    /// The key `suspects` for these files.
+    fn yaml(&self, names: &[&str]) -> String {
+        let list = |name: &&str| format!("{{ name: {name}, file: \"{}\" }}", self.shown(name));
+        let lists: Vec<String> = names.iter().map(list).collect();
+        format!("suspects: {{ lists: [{}] }}\n", lists.join(", "))
+    }
+}
+
+impl Drop for Lists {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const NOT_A_LIST: &str = "<!DOCTYPE html>\n<title>Not found</title>\n";
+const LEFT_OUT: &str = "networks left out because they are wider than /8 (IPv4) or /16 (IPv6): 1";
+
+#[test]
+fn check_config_reads_the_lists_of_suspects() {
+    let lists = Lists::new("check-lists");
+    lists.put("good", "192.0.2.1\n192.0.2.1\n2001:db8::/32 ; EXAMPLE\n");
+    lists.put("one", "0.0.0.0/0\n192.0.2.0/24\n");
+    lists.put("page", NOT_A_LIST);
+    let yaml = lists.yaml(&["good", "one", "page", "missing"]);
+    let config = ConfigFile::with("check-lists.yaml", &yaml);
+    let output = config.command().arg("--check-config").output().unwrap();
+    // Nothing of this is an error: powgate starts without a list, too.
+    assert_eq!(output.status.code(), Some(0));
+    let path = config.0.display();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "{path}: list of suspects good: 2 networks\n\
+             {path}: list of suspects one: 1 network\n\
+             {path}: configuration OK (secret from POWGATE_SECRET)\n"
+        )
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let warnings: Vec<&str> = stderr.lines().collect();
+    let [one, page, missing] = warnings[..] else {
+        panic!("{stderr}");
+    };
+    assert_eq!(
+        one,
+        format!("{path}: warning: list of suspects one: {LEFT_OUT}")
+    );
+    let empty = "; the list is empty until there is a good file";
+    assert_eq!(
+        page,
+        format!(
+            "{path}: warning: list of suspects page: {}: line 1 is neither an IP address nor a \
+             network in CIDR notation{empty}",
+            lists.shown("page")
+        )
+    );
+    let start = format!(
+        "{path}: warning: list of suspects missing: {}: cannot be read: ",
+        lists.shown("missing")
+    );
+    assert!(
+        missing.starts_with(&start) && missing.ends_with(empty),
+        "{missing}"
+    );
+}
+
+/// Every list has a line when it is read, and every problem has one: not one with every look at
+/// the file, and none has the address of a visitor.
+#[test]
+fn lists_of_suspects_are_logged_when_something_changes() {
+    let lists = Lists::new("log-lists");
+    lists.put("good", "203.0.113.7\n192.0.2.0/24\n0.0.0.0/0\n");
+    let powgate = Powgate::start("log-lists.yaml", &lists.yaml(&["good", "late"]));
+    let line = |level: &str, text: &str| {
+        let line = powgate.wait_for(text);
+        let start = format!(" {level} powgate::server::suspects: list of suspects ");
+        assert!(line.contains(&start) && line.ends_with(text), "{line}");
+    };
+    // The lists are there before powgate serves anybody.
+    powgate.wait_for(" listening on ");
+    let log = powgate.lines("");
+    let position = |text: &str| log.iter().position(|line| line.contains(text)).unwrap();
+    let read = position("list of suspects good: 2 networks");
+    assert!(read < position(" listening on "), "{log:#?}");
+    line("INFO", "good: 2 networks");
+    line("WARN", LEFT_OUT);
+    let empty = "; the list is empty until there is a good file";
+    line("WARN", empty);
+    let late = format!("late: {}: cannot be read: ", lists.shown("late"));
+    assert_eq!(powgate.lines(&late).len(), 1);
+    let suspect = powgate.send("X-Forwarded-For: 203.0.113.7\r\n");
+    assert!(suspect.starts_with("HTTP/1.1 429 "), "{suspect}");
+
+    lists.put("good", NOT_A_LIST);
+    let kept = "; the list from before stays in use, 2 networks";
+    line("WARN", kept);
+    let broken = format!(
+        "good: {}: line 1 is neither an IP address nor a network in CIDR notation{kept}",
+        lists.shown("good")
+    );
+    // Meanwhile the other file appears, and is renewed: that takes four looks.
+    lists.put("late", "192.0.2.1\n");
+    line("INFO", "late: now there is a good file, 1 network");
+    lists.put("late", "192.0.2.1\n192.0.2.2\n");
+    line("INFO", "late: renewed, 2 networks");
+    assert_eq!(powgate.lines(&broken).len(), 1);
+    lists.put("good", "192.0.2.0/24\n");
+    line("INFO", "good: the file is good again, 1 network");
+    let about_lists = powgate.lines("list of suspects");
+    assert_eq!(about_lists.len(), 7, "{about_lists:#?}");
+    assert_eq!(powgate.lines("203.0.113.7"), [""; 0]);
+}
+
+/// Has a process end as a service manager does.
+#[cfg(unix)]
+fn terminate(process: &Child) {
+    let kill = format!("kill -TERM {}", process.id());
+    let status = Command::new("/bin/sh").arg("-c").arg(kill).status();
+    assert!(status.unwrap().success());
+}
+
+/// The exit status of `process`, for which it has a few seconds.
+#[cfg(unix)]
+fn exit_code(process: &mut Child) -> Option<i32> {
+    let started = Instant::now();
+    loop {
+        if let Some(status) = process.try_wait().unwrap() {
+            return status.code();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "the process does not end"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A pipe that nobody writes to stands in for a file system that does not answer: whoever opens
+/// it waits for ever.
+#[cfg(unix)]
+#[test]
+fn a_list_that_cannot_be_read_holds_up_neither_the_start_nor_the_end() {
+    let lists = Lists::new("hanging-list");
+    lists.put("good", "203.0.113.7\n");
+    let made = Command::new("mkfifo").arg(lists.shown("hangs")).status();
+    assert!(made.unwrap().success());
+    let mut powgate = Powgate::start("hanging-list.yaml", &lists.yaml(&["hangs", "good"]));
+    let line = powgate.wait_for("list of suspects hangs: ");
+    let expected = format!(
+        "WARN powgate::server::suspects: list of suspects hangs: it takes long to read {}; the \
+         list is empty until that is done",
+        lists.shown("hangs")
+    );
+    assert!(line.ends_with(&expected), "{line}");
+    // The application does not run; the gate is not what refuses.
+    let visitor = powgate.send("X-Forwarded-For: 203.0.113.8\r\n");
+    assert!(visitor.starts_with("HTTP/1.1 502 "), "{visitor}");
+    let suspect = powgate.send("X-Forwarded-For: 203.0.113.7\r\n");
+    assert!(suspect.starts_with("HTTP/1.1 429 "), "{suspect}");
+    terminate(&powgate.process);
+    assert_eq!(exit_code(&mut powgate.process), Some(0));
+}
+
 /// Nothing that happens to the log can stop powgate, and its last lines are written before
 /// the process ends.
 #[cfg(unix)]
@@ -681,9 +864,7 @@ mod log {
         }
 
         fn terminate(&self) {
-            let kill = format!("kill -TERM {}", self.process.id());
-            let status = Command::new("/bin/sh").arg("-c").arg(kill).status();
-            assert!(status.unwrap().success());
+            terminate(&self.process);
         }
 
         /// The exit status, for which the process has a few seconds.
@@ -696,21 +877,6 @@ mod log {
         fn drop(&mut self) {
             let _ = self.process.kill();
             let _ = self.process.wait();
-        }
-    }
-
-    /// The exit status of `process`, for which it has a few seconds.
-    fn exit_code(process: &mut Child) -> Option<i32> {
-        let started = Instant::now();
-        loop {
-            if let Some(status) = process.try_wait().unwrap() {
-                return status.code();
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(8),
-                "the process does not end"
-            );
-            std::thread::sleep(Duration::from_millis(20));
         }
     }
 

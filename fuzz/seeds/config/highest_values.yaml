@@ -58,6 +58,17 @@ path_normalization:
     - "/o"
 routes:
   - { prefix: "/!~ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp", action: ratelimit, per_ip_rps: 1000000, burst: 1000000 }
+suspects:
+  bits: 32
+  lists:
+    - { name: list_1-xxxxxxxxxxxxxxxxxxxxxxxxx, file: "/lists/1" }
+    - { name: list_2-xxxxxxxxxxxxxxxxxxxxxxxxx, file: "/lists/2" }
+    - { name: list_3-xxxxxxxxxxxxxxxxxxxxxxxxx, file: "/lists/3" }
+    - { name: list_4-xxxxxxxxxxxxxxxxxxxxxxxxx, file: "/lists/4" }
+    - { name: list_5-xxxxxxxxxxxxxxxxxxxxxxxxx, file: "/lists/5" }
+    - { name: list_6-xxxxxxxxxxxxxxxxxxxxxxxxx, file: "/lists/6" }
+    - { name: list_7-xxxxxxxxxxxxxxxxxxxxxxxxx, file: "/lists/7" }
+    - { name: list_8-xxxxxxxxxxxxxxxxxxxxxxxxx, file: "/lists/8" }
 timeouts:
   header_read: 300s
   upstream: 3600s
