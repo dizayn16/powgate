@@ -16,6 +16,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
+use powgate::pow::VerifyError;
+
 use crate::Reached;
 use crate::input::{self, Rng};
 
@@ -132,6 +134,28 @@ fn config() {
             "word: a network",
         ],
     );
+}
+
+/// libFuzzer replaces a wrong token by the right one that it was compared with. In the
+/// input that results from it, that one is wrong again.
+#[test]
+fn token_learned_from_a_comparison() {
+    let mut token = "v1.k1.1767227400.12.AAAAAAAAAAAAAAAAAAAAAA".to_owned();
+    for _ in 0..100 {
+        let input = format!("now 1767226000\ncookie powgate={token}\n");
+        crate::token::check(input.as_bytes(), &mut |_| {});
+        token = crate::token::right_token(input.as_bytes(), 1_767_227_400, 12);
+    }
+}
+
+/// The reference cannot tell the right seed of a challenge that was never issued, so there
+/// is no comparison that libFuzzer could learn it from. (If an input ever contains one, the
+/// two disagree, which is a finding.)
+#[test]
+fn verify_learns_no_seed_from_the_reference() {
+    let [powgate, reference] = crate::verify::never_issued();
+    assert!(powgate.is_ok(), "{powgate:?}");
+    assert_eq!(reference, Err(VerifyError::ContextMismatch));
 }
 
 /// Runs `check` over the seeds of `target` and over changes of them, and requires that
