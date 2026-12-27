@@ -142,10 +142,36 @@ jobs:
           done
           test "$(visit)" = 200
 
-      # ==== The check for `flood` goes here ================================================
-      # One noisy client must not bother anybody else. That needs a powgate that closes the
-      # gate for single networks; without it, a flood still closes the gate for everybody.
-      # =====================================================================================
+      - name: A flood from one client does not bother a visitor
+        run: |
+          log="$RUNNER_TEMP/flood.log"
+          docker compose run --rm -T flood > "$log" 2>&1 &
+          flood=$!
+          trap 'cat "$log"' EXIT
+
+          # The flood lasts 30 seconds. The visitor keeps no cookies, so any closed gate
+          # would show.
+          visits=0
+          while kill -0 "$flood" 2> /dev/null; do
+            status="$(curl --silent --show-error --max-time 10 --header 'Accept: text/html' \
+              --output /dev/null --write-out '%{http_code}' "$SITE/")"
+            if [ "$status" != 200 ]; then
+              echo "::error::the visitor got $status during the flood, after $visits good answers"
+              exit 1
+            fi
+            visits=$((visits + 1))
+            sleep 1
+          done
+          wait "$flood"
+          echo "The visitor came $visits times and always got the page"
+          test "$visits" -ge 20
+          grep --quiet --extended-regexp 'powgate answered [1-9][0-9]{3,} with a puzzle' "$log"
+
+          # The gate was closed for the network of the flood only, and still is: that takes
+          # at least 10 calm seconds to change (cooldown in powgate.yaml).
+          status="$(docker compose run --rm -T watch --json)"
+          jq --compact-output '.global | {level, counted, sources}' <<< "$status"
+          jq --exit-status '.global.level == 0 and .global.sources.gated == 1' <<< "$status"
 
       - name: Logs
         if: always()
