@@ -15,6 +15,7 @@ use http_body_util::channel::Channel;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
+use hyper::client::conn::http1::SendRequest;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use powgate::clientip::{ClientContext, IpBlock};
@@ -324,6 +325,13 @@ pub fn yaml(upstream: SocketAddr, extra: &str) -> String {
     )
 }
 
+/// An address (for `X-Forwarded-For`) in the `i`-th of 512 client groups (/24s).
+pub fn group(i: usize) -> String {
+    assert!(i < 512);
+    // The block for benchmarks, 198.18.0.0/15.
+    format!("198.{}.{}.1", 18 + i / 256, i % 256)
+}
+
 /// `mode: always` with one cheap level (8 bits), for gate tests.
 pub const ALWAYS: &str = "mode: always\nadaptive:\n  levels:\n    - { bits: 8, rps: 1000000 }\n";
 
@@ -379,6 +387,23 @@ impl Gate {
             .await;
         assert_eq!(reply.status, StatusCode::OK);
         reply.json()
+    }
+
+    /// Polls `/status` until `condition` holds and returns that document; panics after
+    /// 10 s. Rates and levels change at the engines' one-second ticks.
+    pub async fn status_when(&self, what: &str, condition: impl Fn(&Value) -> bool) -> Value {
+        let started = std::time::Instant::now();
+        loop {
+            let status = self.status().await;
+            if condition(&status) {
+                return status;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{what}: {status}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// Fetches a challenge page as a navigation with `headers`, solves it and
@@ -449,18 +474,33 @@ impl Reply {
 
 /// Sends `request` on a new connection and reads the whole response.
 pub async fn send(addr: SocketAddr, request: Request<Full<Bytes>>) -> Reply {
-    let stream = TcpStream::connect(addr).await.unwrap();
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .unwrap();
-    tokio::spawn(connection);
-    let response = sender.send_request(request).await.unwrap();
-    let (parts, body) = response.into_parts();
-    let body = body.collect().await.unwrap().to_bytes();
-    Reply {
-        status: parts.status,
-        headers: parts.headers,
-        body,
+    Connection::open(addr).await.send(request).await
+}
+
+/// A client connection that is kept alive between requests.
+pub struct Connection(SendRequest<Full<Bytes>>);
+
+impl Connection {
+    pub async fn open(addr: SocketAddr) -> Connection {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        Connection(sender)
+    }
+
+    /// Sends `request` and reads the whole response.
+    pub async fn send(&mut self, request: Request<Full<Bytes>>) -> Reply {
+        self.0.ready().await.unwrap();
+        let response = self.0.send_request(request).await.unwrap();
+        let (parts, body) = response.into_parts();
+        let body = body.collect().await.unwrap().to_bytes();
+        Reply {
+            status: parts.status,
+            headers: parts.headers,
+            body,
+        }
     }
 }
 

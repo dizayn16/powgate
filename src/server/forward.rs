@@ -85,6 +85,9 @@ fn trusted_only(name: &HeaderName) -> bool {
 pub(crate) struct Forwarding {
     /// The route the request matched (upstream statuses are recorded for it).
     pub(crate) route: RouteMatch,
+    /// Whether the adaptive engines hear of the request's upstream status: not for an
+    /// allowlisted client.
+    pub(crate) recorded: bool,
     pub(crate) visitor: Visitor,
     pub(crate) scheme: Scheme,
     /// The effective host as received; `None` when empty.
@@ -92,10 +95,16 @@ pub(crate) struct Forwarding {
 }
 
 impl Forwarding {
-    pub(crate) fn new(visitor: Visitor, route: RouteMatch, parts: &Parts) -> Forwarding {
+    pub(crate) fn new(
+        visitor: Visitor,
+        route: RouteMatch,
+        recorded: bool,
+        parts: &Parts,
+    ) -> Forwarding {
         let host = visitor.host(&parts.headers, &parts.uri);
         Forwarding {
             route,
+            recorded,
             visitor,
             scheme: visitor.scheme(&parts.headers),
             // A received header value or URI authority is always a valid value.
@@ -206,10 +215,13 @@ pub(crate) async fn forward(
             return respond::request_timeout();
         }
     };
-    state.adaptive.record(
-        forwarding.route,
-        Event::UpstreamStatus(response.status().as_u16()),
-    );
+    if forwarding.recorded {
+        state.adaptive.record(
+            forwarding.route,
+            Event::UpstreamStatus(response.status().as_u16()),
+            forwarding.visitor.concurrency_key,
+        );
+    }
 
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         let Some(PendingTunnel {

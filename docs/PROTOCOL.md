@@ -26,8 +26,9 @@ Contents:
 powgate sits between a TLS-terminating front proxy (Caddy, Nginx) and one
 application. While the protection level is 0 it forwards everything, within the
 limits of `ratelimit` routes and the concurrency caps (§7.4). When the
-adaptive engine raises the level, requests to protected routes need a cookie
-**token** that proves the browser solved a proof-of-work **challenge**.
+adaptive engine raises the level, for everyone or only for a client group that floods
+by itself, requests to protected routes need a cookie **token** that proves the
+browser solved a proof-of-work **challenge**.
 
 ```text
 browser                         powgate                                  upstream
@@ -622,7 +623,8 @@ return-URL parameter.
 For every request on a non-reserved path the server evaluates these rules in order;
 the first matching row decides. `L` and `B` are the effective level and required
 difficulty for the request (`Requirement` in the `adaptive` module): in mode `off`
-`L = 0`; in mode `always` `L ≥ 1`; otherwise the adaptive engines decide.
+`L = 0`; in mode `always` `L ≥ 1`; otherwise the adaptive engines decide, from the
+levels that hold for everyone and those of the request's own client group (both below).
 "Challenge route" includes unmatched requests (§7.6). A suspicious path is only
 excluded from `pass` routes; it gets whichever other route matches it, or none.
 
@@ -660,9 +662,18 @@ needs a tunnel place (§7.8). Requests on reserved paths (§7.1) take no place. 
 (default 48) for IPv6: wider than the /64 of tokens, which one allocation holds by
 the thousands.
 
-Only requests with the `challenge` action (rows 3–7, including allowlisted ones) are
-reported to the adaptive engines; traffic on `pass` and `ratelimit` routes (rows
-1–2) never influences the level.
+**What the adaptive engines measure.** Only requests with the `challenge` action from
+clients that are not allowlisted (rows 4–7) are reported to the adaptive engines.
+Traffic on `pass` and `ratelimit` routes (rows 1–2) and that of allowlisted clients
+(row 3), which the gate cannot stop, never influences a level. Every engine has a
+**shared level** for everyone. Unless `adaptive.source_share` is `null`, it also
+measures each client group (as defined above) by itself: a group that reaches
+`source_share` times a threshold gets a level **of its own**, starting with the very
+request that crosses the line, and from then on its requests do not count towards the
+shared level of that engine. `L` and `B` are the largest level and the largest
+difficulty among the shared levels and the group's own levels, in the global engine and
+in that of the route, if it has one. The full rules are in CONFIG.md (`adaptive`) and
+`src/adaptive.rs`; they are not part of the wire contract.
 Vectors: `decision_cases` (the complete table, 192 rows).
 
 ### 7.5 Navigation
@@ -1017,8 +1028,24 @@ switching protection off. Vectors: `admin_host_cases`.
 | Request                         | Response                                                                           |
 |---------------------------------|------------------------------------------------------------------------------------|
 | `GET /healthz`, `HEAD /healthz` | `200`, `text/plain; charset=utf-8`, `Cache-Control: no-store`, body `ok\n`         |
-| `GET /status`, `HEAD /status`   | `200`, `application/json`, `Cache-Control: no-store`: `version`, `uptime_secs`, `mode`; level, difficulty and metrics of the global engine (`global`) and of every route engine (`routes`); limiter statistics (`limiters`); and `connections`: `open` and `max` (connections of the proxy listener, `limits.max_connections`), `tunnels` and `max_tunnels`, `requests_in_flight` and `blocks_in_flight` (forwarded requests in flight and the IP blocks they come from). Informational; the shape may change before 1.0 |
+| `GET /status`, `HEAD /status`   | `200`, `application/json`, `Cache-Control: no-store`: `version`, `uptime_secs`, `mode`; the global engine (`global`) and every route engine (`routes`), see below; limiter statistics (`limiters`); and `connections`: `open` and `max` (connections of the proxy listener, `limits.max_connections`), `tunnels` and `max_tunnels`, `requests_in_flight` and `blocks_in_flight` (forwarded requests in flight and the IP blocks they come from). Informational; the shape may change before 1.0 |
 | `PUT /mode`                     | a body of at most 64 bytes, received within `timeouts.header_read`: `off`, `auto` or `always`, case-sensitive, surrounding ASCII whitespace ignored, whatever the `Content-Type`. `204`, effective immediately but not saved (a restart uses `mode` from the configuration); a change of mode is logged at `warn`. Any other body: `400 {"error":"bad_request"}` |
+
+An engine in `/status` has these fields. Rates are per second, averaged over the
+engine's window, as of its last one-second tick.
+
+| Field | Meaning |
+|-------|---------|
+| `level`, `bits` | the shared level (whatever the mode) and its difficulty |
+| `rps`, `not_found_per_sec`, `gated_per_sec` | everything the engine has measured: requests, upstream `404`s and requests refused for lack of a token |
+| `counted` | an object with the same three rates for the part that the shared level is computed from: without what client groups with a level of their own have sent (§7.4) |
+| `sources` | an object about client groups: `tracked`, how many are measured by themselves at the moment (at most `limits.max_keys`); `gated`, how many had a level of their own at the last tick; `untracked_hits`, how many events since the start came from a group that found the table full and therefore only counted together with everyone else's. All 0 if `adaptive.source_share` is `null` |
+| `calm_for_secs` | since when the shared level has been calm, or `null` |
+| `required` | `level` and `bits` that a request must meet with the mode applied, unless its group's own level asks for more |
+| `index`, `prefix` | only in `routes`: the route's position and prefix |
+
+`/status` names no client networks; those of groups that get a level of their own are
+only logged.
 
 A `HEAD` request gets the status and headers without a body. Other paths: `404`;
 other methods on these paths: `405` with `Allow`.
@@ -1090,18 +1117,28 @@ other methods on these paths: `405` with `Allow`.
   can connect from it do the same; with an allowlist, that is a complete bypass of
   the gate, and an application that believes `X-Forwarded-User` from an
   authenticating proxy would believe it from them too. List single addresses. A
-  list that misses the front proxy makes all visitors one IP block.
+  list that misses the front proxy makes all visitors one IP block, and one client
+  group whose own level (§7.4) then concerns everyone.
 * **Concurrency.** The caps on connections, requests in flight and tunnels (§7.4,
   §7.8, §7.10) bound what one client group, and all clients together, can hold
   open, at every level and on every route. A client that stops reading is cut off
   by `timeouts.write_stall`, one that uploads too slowly by
   `timeouts.upload_min_rate` (after a 10-second grace), and an idle tunnel by
   `timeouts.tunnel_idle`.
-* **Escalation timing.** Levels change only at the one-second ticks: a burst before
-  the first tick reaches the application, and a pulsing attack gets through briefly
-  whenever it resumes after the level dropped. The engines count traffic, not
-  sources, so one client can hold the level up for every visitor. Tunnels opened
-  before the level rose stay open while they carry traffic.
+* **Escalation timing.** The shared level changes only at the one-second ticks: a
+  burst from many client groups before the first tick reaches the application, and a
+  pulsing attack gets through briefly whenever it resumes after the level dropped. A
+  group's own level rises within its burst, so one group gets no more than about
+  `source_share × threshold × window` requests through (500 with the defaults), plus
+  those that hold a token. Tunnels opened before the level rose stay open while they
+  carry traffic.
+* **Who can close the gate for others.** With `adaptive.source_share`, one client group
+  cannot raise the shared level by itself, but it shares its own level with everyone in
+  the same network. Several groups together can raise the shared level (from three up
+  with the defaults) or keep it up (from two up), because many small sources are what
+  it is meant to recognize. An attacker who fills an engine's table (`limits.max_keys`
+  groups) turns off the distinction for all further groups. CONFIG.md lists the known
+  effects.
 * **Admin API.** Unauthenticated (§7.9): open to every local process and to
   server-side request forgery in other services on the machine. The `Host` check
   only stops DNS rebinding from web pages.

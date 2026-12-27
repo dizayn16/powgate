@@ -21,6 +21,9 @@ kendiliğinden kapanır.
   yanıtlarının hızı bir eşiği aşınca koruma seviyesi hemen yükselir, sonra yavaşça
   (histerezisle) iner; kimsenin nöbet tutması gerekmez. İsterseniz korumayı çalışma
   sırasında elle açıp kapatabilirsiniz.
+- **Hedefe yönelik.** İstek selini tek bir istemci ağı gönderiyorsa yalnızca o ağ
+  challenge görür; başka kimse bir şey fark etmez. Koruma ancak yük birkaç ağa
+  yayılmışsa herkesin önüne gelir.
 - **Durumsuz.** Challenge'lar ve çerezler HMAC ile imzalanır; veritabanı ya da
   Redis yoktur. Birden çok instance için aynı gizli anahtar (ve senkronize saatler)
   yeterlidir.
@@ -86,19 +89,26 @@ eşikleri ve bir zorluğu vardır. Varsayılanlar:
 | 1      | 16 bit (yaklaşık 65 bin hash)   | saniyede 200 istek ya da 30 upstream `404` |
 | 2      | 20 bit (yaklaşık 1 milyon hash) | saniyede 800 istek                         |
 
-- **Hızlı yükselir:** Bir eşiğe ulaşılınca seviye, bir sonraki saniyelik adımda
-  (tick) doğrudan tetiklenen en yüksek seviyeye çıkar.
-- **Yavaş iner:** Seviye, `cooldown` süresi (varsayılan 5 dakika) boyunca kesintisiz
+- **Sel gönderen ağ tek başına durdurulur.** powgate her istemci grubunu (IPv4
+  istemcilerde `/24`, IPv6 istemcilerde `/48`) ayrıca kendi başına da ölçer. Bir eşiğin
+  dörtte birine ulaşan grup (`adaptive.source_share`; varsayılanlarla saniyede 50 istek
+  ya da bir anda 500) tam da sınırı aşan istekten başlayarak kendine ait bir seviye
+  alır. Yalnızca o grup challenge görür ve o andan sonra gönderdikleri herkesin
+  seviyesine sayılmaz.
+- **Hızlı yükselir:** Geri kalan trafik bir eşiğe ulaşınca herkesin seviyesi, bir
+  sonraki saniyelik adımda (tick) doğrudan tetiklenen en yüksek seviyeye çıkar.
+- **Yavaş iner:** Bir seviye, `cooldown` süresi (varsayılan 5 dakika) boyunca kesintisiz
   sakin kalınca bir kademe iner. Sakin olmak şu demek: tüm hızlar mevcut seviyenin
   eşiklerinin %70'inin (`hysteresis`) altında ve korumanın geri çevirdiği isteklerin
   hızı da o seviyenin en büyük eşiğinin %70'inin altında. Böylece koruma bir
   saldırıyı karşılarken seviye düşmez. Bir sonraki kademe için yeniden bir cooldown
   süresi beklenir.
 - Çözülmüş challenge'lar sayılmaz; çözümleri tekrar göndermek seviyeyi düşürmez.
-  `pass` ve `ratelimit` rotalarındaki trafik hiç sayılmaz; webhook ya da API
-  trafiğindeki ani artışlar sayfalarınızın önüne korumayı getirmez.
-- Rotaların kendi, daha hassas seviyeleri olabilir; istek o zaman iki zorluktan
-  büyük olanını karşılamalıdır.
+  `pass` ve `ratelimit` rotalarındaki trafik ile izin listesindeki istemcilerin trafiği
+  hiç sayılmaz; webhook ya da API trafiğindeki ani artışlar sayfalarınızın önüne
+  korumayı getirmez.
+- Rotaların kendi, daha hassas seviyeleri olabilir. Bir istek, kendisini ilgilendiren
+  zorlukların en büyüğünü karşılamalıdır.
 - `off` modu hiç challenge göstermez, `auto` (varsayılan) seviyelere uyar, `always`
   her yerde en az seviye 1'i uygular. Mod çalışma sırasında değiştirilebilir.
 
@@ -188,8 +198,10 @@ POWGATE_SECRET="$(cat powgate.secret)" powgate --config config.yaml
 İlk komut yalnızca kontrol eder: yapılandırmayı doğrular ve gizli anahtarı sunucunun
 yükleyeceği şekilde yükler. Sorun yoksa `config.yaml: configuration OK (secret from
 POWGATE_SECRET)` yazar ve 0 çıkış koduyla biter; sorun varsa ilk hatayı yazar ve 1
-çıkış koduyla biter. Yapılandırmayı her değiştirdiğinizde çalıştırın. İkinci komut
-powgate'i başlatır.
+çıkış koduyla biter. Uyarılar, örneğin tek bir ziyaretçinin bile ulaşacağı kadar düşük
+seviyeler, stderr'e yazılır ve çıkış kodunu değiştirmez. Yapılandırmayı her
+değiştirdiğinizde ve her sürüm yükseltmesinden önce çalıştırın. İkinci komut powgate'i
+başlatır.
 
 Ortam değişkeni yerine yapılandırmadaki `secret_file` anahtarıyla bu dosyayı
 gösterebilirsiniz; systemd gibi bir servis yöneticisiyle bu daha kullanışlıdır
@@ -220,7 +232,10 @@ olun:
   `X-Forwarded-*` başlıklarına yalnızca bu adreslerden gelirse inanır. Proxy'nin
   adresi listede yoksa her ziyaretçi proxy'nin kendisi gibi görünür ve hepsi tek bir
   IP bloğunu paylaşır: onun hız sınırlarını, işlenmekte olan istek ve tünel
-  sınırlarını ve token bağını. Liste gereğinden genişse istemciler adreslerini
+  sınırlarını ve token bağını. Koruma seviyeleri için de tek bir istemci grubu
+  sayılırlar: sitenin tamamı bir eşiğin dörtte birine (varsayılanlarla saniyede 50
+  istek) ulaşır ulaşmaz herkes challenge görür; log da kendine ait bir seviye alan grup
+  olarak proxy'nin ağını yazar. Liste gereğinden genişse istemciler adreslerini
   taklit edebilir; bir izin listesi (`allowlist`) varsa bu, korumayı tamamen aşmak
   demektir. Tek adresleri (`/32`, `/128`) tercih edin; bir ağın tamamına ancak oradan
   proxy'lerinizden başka hiçbir şey bağlanamıyorsa güvenin.
@@ -411,7 +426,7 @@ dönüşmez.
 | `trusted_proxies`                    | `X-Forwarded-*` başlıklarına kimden gelirse inanılacağını      |
 | `secret_file`                        | HMAC anahtarını (`POWGATE_SECRET` önceliklidir)                |
 | `mode`                               | `off`, `auto` ya da `always`                                   |
-| `adaptive`                           | pencere, cooldown, histerezis, seviyeler (zorluk, eşikler)     |
+| `adaptive`                           | pencere, cooldown, histerezis, seviyeler (zorluk, eşikler) ve tek bir istemci grubunun bir eşiğin ne kadarına ulaşınca yalnız kendisinin challenge göreceği |
 | `routes`                             | hangi yollarda ne yapılacağını                                 |
 | `path_normalization`                 | uygulamanın yönlendirmeden önce yoldan attığı önekleri (front controller'lar) |
 | `limits`                             | token başına, IP bloğu başına ve doğrulama için hız sınırlarını; bağlantı, işlenmekte olan istek ve tünel sınırlarını |
@@ -461,8 +476,9 @@ routes:
   `ratelimit` öneklerini `/` ile bitirin: bu rotalar hiçbir zaman challenge
   göstermez; `/api` öneki `/api-admin` yolunu da korumanın dışına alırdı.
 - `allowlist`, hiç challenge görmeyecek istemci ağlarını alır; örneğin izleme
-  sisteminiz ya da bir arama motorunun yayımladığı adres aralıkları. `ratelimit`
-  rotaları ve kaynak sınırları bunlara da uygulanır.
+  sisteminiz, ofisiniz ya da bir arama motorunun yayımladığı adres aralıkları. Bu
+  ağların istekleri hiçbir koruma seviyesine sayılmaz. `ratelimit` rotaları ve kaynak
+  sınırları bunlara da uygulanır.
 
 **Bir yol nasıl eşleşir.** Uygulamalar, hangi yazımların aynı yolu gösterdiği
 konusunda farklı davranır; bu yüzden iki tür rota farklı eşleşir:
@@ -556,18 +572,29 @@ boşluklar yok sayılır, `Content-Type` ne olursa olsun kabul edilir (`curl --d
 yüzden çalışır). `204` döner ve hemen etkili olur, ama kaydedilmez: yeniden
 başlatıldığında powgate yapılandırma dosyasındaki `mode` ile açılır. `/status`
 insanların okuması içindir ve 1.0'dan önce değişebilir; içindeki hızlar son
-saniyelik adımın (tick) değerleridir. `connections` nesnesi açık bağlantıları ve
-tünelleri üst sınırlarıyla birlikte, işlenmekte olan istekleri de geldikleri IP
-bloklarının sayısıyla birlikte gösterir.
+saniyelik adımın (tick) değerleridir. Sitenin tamamı ve kendi seviyeleri olan her rota
+için toplam hızları, bunların herkesin seviyesine sayılan kısmını (`counted`) ve kaç
+istemci grubunun ayrı ölçüldüğünü, kaçının kendine ait bir seviyesi olduğunu
+(`sources`) gösterir. `connections` nesnesi açık bağlantıları ve tünelleri üst
+sınırlarıyla birlikte, işlenmekte olan istekleri de geldikleri IP bloklarının
+sayısıyla birlikte gösterir.
 
 ### Loglar
 
 powgate varsayılan olarak `info` seviyesinde stderr'e log yazar. Değiştirmek için
-`RUST_LOG` kullanın; örneğin `RUST_LOG=powgate=debug` ya da `RUST_LOG=warn`. Koruma
+`RUST_LOG` kullanın; örneğin `RUST_LOG=powgate=debug` ya da `RUST_LOG=warn`. Açılışta
+tek bir istemci grubunun hangi hızlardan itibaren yalnız kendisinin challenge göreceğini
+yazar ve bunun için tek bir sayfa görüntülemesi yetiyorsa uyarır. Koruma
 seviyesindeki değişiklikler ve yönetim API'siyle yapılan mod değişiklikleri uyarı
 (warn) olarak loglanır; üretilmiş bir anahtar, dolan bağlantı sınırı
 (`limits.max_connections`) ve `limits.max_keys` sınırına ulaşan hız sınırlayıcıları
-da uyarı üretir.
+da uyarı üretir. Kendine ait bir koruma seviyesi alan istemci grupları da uyarı olarak
+loglanır; sitenin tamamı için ve kendi seviyeleri olan her rota için saniyede en fazla
+bir satır yazılır. Satırda kaç grup olduğu ve en fazla üçünün ağı ile hızları bulunur:
+
+```text
+global: 1 client group got a protection level of its own: 203.0.113.0/24 (level 2, 812.3 requests/s, 0.0 upstream 404s/s)
+```
 
 ### Kaynak sınırları
 
@@ -595,9 +622,13 @@ uygulanır: izin listesindeki istemciler ve `pass` rotaları da muaf değildir.
   IPv6 istemcilerde `/64`'ü değil `/48`'i (`limits.ipv6_concurrency_prefix`) bir
   grup sayar; çünkü tek bir IPv6 tahsisi binlerce `/64` içerir. Bir operatör
   kullanıcılarınızın çoğuna aynı `/48`'den `/64`'ler veriyorsa bu kullanıcılar o
-  grubun yerlerini paylaşır: sınırları yükseltin ya da öneki 56 veya 64 yapın.
+  grubun yerlerini paylaşır: sınırları yükseltin ya da öneki 56 veya 64 yapın. Koruma
+  seviyeleri de aynı grupları birbirinden ayırır.
 - **Herkes tek bir grupta:** `trusted_proxies` ön proxy'nizle eşleşmiyorsa bütün
-  ziyaretçiler tek bir istemci grubu sayılır ve blok başına sınırları paylaşır.
+  ziyaretçiler tek bir istemci grubu sayılır. Blok başına sınırları paylaşırlar ve
+  eşiklerin dörtte birinde, varsayılanlarla sitenin tamamı saniyede 50 isteğe
+  ulaşınca, hepsi birden challenge görür. `trusted_proxies` listesini düzeltin; geçici
+  çözüm olarak `adaptive.source_share: null` eşikleri eski değerlerine döndürür.
 - **Yavaş yüklemeler:** `timeouts.upstream` (60 saniye) bir ilerleme zaman aşımıdır:
   istek gövdesi en fazla bu kadar duraklayabilir (daha uzun bir duraklama
   `408 {"error":"request_timeout"}` alır); uygulama bu süre içinde yanıt vermezse
@@ -636,15 +667,30 @@ uygulamanızdan uzak tutar. Neyi yapmadığını da açıkça söylemek gerekir:
   İsteyebileceğiniz zorluğu, hizmet vermek istediğiniz en yavaş cihazlar belirler:
   eski bir telefon, bir masaüstü bilgisayardan kat kat yavaştır (bkz.
   [Zorluk seçimi](#zorluk-seçimi)).
-- **Tek bir istemci seviyeyi yüksek tutabilir.** Koruma seviyeleri, challenge
-  eylemli tüm trafiği birlikte sayar; powgate trafiği henüz kaynaklarına göre ayırmaz
-  (bu yol haritasında). Yeterince istek gönderen tek bir istemci seviyeyi
-  yükseltebilir ya da yüksek tutabilir; o zaman her ziyaretçi challenge çözmek
-  zorunda kalır.
-- **Yükselme bir tick bekler.** Seviyeler saniyelik adımlarla (tick) değişir. Bir
-  sonraki adımdan önce gelen kısa bir ani yük uygulamaya ulaşır; dalgalar halinde
-  gelen (pulsing) bir saldırı da seviye düştükten sonraki her dalganın başında kısa
-  bir süre geçer.
+- **Birkaç ağ birlikte korumayı yine de herkesin önüne getirebilir.** Tek bir istemci
+  grubu bunu yapamaz: önce kendine ait bir seviye alır ve o ana kadar bir eşiğin
+  yarısından azını doldurur. Ama her biri kendi eşiğinin hemen altında kalan birkaç
+  grup, çok sayıda sıradan ziyaretçi gibi görünür: varsayılanlarla herkesin seviyesini
+  yükseltmek için üç ila beş, yüksek tutmak için iki ya da üç grup yeter. Olağan
+  trafiğiniz zaten bir eşiğin yarısına ulaşıyorsa tek bir grup dengeyi bozabilir; bu
+  yüzden eşikleri olağan en yoğun trafiğinizin en az iki katına ayarlayın.
+  `limits.max_keys` (100 000) sayısından daha çok grupta adresi olan bir saldırgan da
+  grupları ayıran tabloyu doldurur; sonraki gruplar v0.1'deki gibi yalnızca birlikte
+  sayılır.
+- **Düşük eşikler sıradan ziyaretçilere challenge gösterir.** Siteniz ne kadar küçük
+  olursa olsun bir eşik, tek bir tarayıcının bir sayfa için gönderdiği isteklere de yer
+  bırakmalıdır; bu 100 dosyayı bulabilir, hatta aşabilir. Varsayılan `source_share` ve
+  `window` ile sitenin tamamı için pratik kural: `rps` değerini 40'ın altına indirmeyin.
+  `rps: 20` ile 80 dosyalı tek bir sayfayı açan bir ziyaretçinin bu isteklerinden 32'si
+  geri çevrilir. powgate böyle seviyeler için açılışta ve `--check-config` ile uyarır.
+- **Sel gönderenin komşuları da onunla birlikte challenge görür.** Grup bir kişi değil,
+  bir ağdır: aynı `/24` ya da IPv6 `/48` içindeki herkes onun seviyesini paylaşır.
+- **Herkesin seviyesinin yükselmesi bir tick bekler.** Bu seviye saniyelik adımlarla
+  (tick) değişir. Çok sayıda gruptan bir sonraki adımdan önce gelen kısa bir ani yük
+  uygulamaya ulaşır; dalgalar halinde gelen (pulsing) bir saldırı da seviye düştükten
+  sonraki her dalganın başında kısa bir süre geçer. Tek bir grubun ani yükü ise daha
+  sürerken kesilir: varsayılanlarla yaklaşık 500 istekten ya da 75 upstream `404`
+  yanıtından sonra.
 - **Açık tüneller açık kalır.** Seviye yükselmeden önce açılmış WebSocket
   bağlantıları, trafik taşıdıkları sürece açık kalır.
 - **Alışılmadık yol yazımları.** Yol normalleştirme ASCII ve yüzde kodlaması
@@ -677,9 +723,9 @@ uygulamanızdan uzak tutar. Neyi yapmadığını da açıkça söylemek gerekir:
   bütçeyi katlar ve her bloğu yeni bir bağlam yapar. `cookie.ipv6_prefix: 56` ya da
   `48` ile daha kaba bağlayabilirsiniz; bedeli, daha fazla gerçek kullanıcının aynı
   gruba düşmesidir. Bellek her iki durumda da sınırlı kalır (`limits.max_keys`).
-  İşlenmekte olan istek ve tünel sınırları IPv6 istemcileri zaten `/48` düzeyinde
-  gruplar (bkz. [Kaynak sınırları](#kaynak-sınırları)); `/64` değiştirmek bu
-  sınırları katlamaz.
+  İşlenmekte olan istek ve tünel sınırları ile koruma seviyeleri IPv6 istemcileri
+  zaten `/48` düzeyinde gruplar (bkz. [Kaynak sınırları](#kaynak-sınırları)); `/64`
+  değiştirmek bunları katlamaz.
 - **Kimliği güvenilen proxy'ler belirler.** powgate `X-Forwarded-*`, istemci IP ve
   benzeri başlıkları uygulamaya yalnızca `trusted_proxies` listesindeki
   bağlantılardan iletir. Uygulamanız kimlik doğrulayan bir proxy'nin
@@ -692,14 +738,21 @@ uygulamanızdan uzak tutar. Neyi yapmadığını da açıkça söylemek gerekir:
   sınırlarını, doğrulanmış trafik için blok başına üst sınırı ve işlenmekte olan
   istekler ile tüneller için blok başına sınırları paylaşırlar. Varsayılanlar bu
   yüzden cömerttir; kullanıcılarınızın önünde büyük NAT'lar varsa
-  değerleri yükseltin. Ağ değiştiren kullanıcılar (Wi-Fi'dan mobil veriye) yeni bir
+  değerleri yükseltin. Koruma seviyeleri için de tek bir istemci grubudurlar: bir
+  eşiğin dörtte birine (varsayılanlarla saniyede 50 istek ya da bir anda 500) ulaşan
+  bir operatör NAT'ı, kampüs ya da ofis, içindeki hiç kimse olağan dışı bir şey
+  yapmasa da bütün olarak challenge görür. v0.1'de bunun için dört kat trafik
+  gerekiyordu. Log böyle bir ağın adını verir: tanıdığınız bir ağsa `allowlist` içine
+  ekleyin ya da eşikleri veya `adaptive.source_share` değerini yükseltin (en fazla 0.5;
+  `null` bu ayrımı kapatır). Ağ değiştiren kullanıcılar (Wi-Fi'dan mobil veriye) yeni bir
   IP bloğuna düşer ve yeni bir challenge çözer.
 - **JavaScript çalıştırmayan istemciler** (curl, birçok RSS okuyucu, metin tabanlı
   tarayıcılar, JavaScript'i kapalı tarayıcılar) yalnızca koruma etkinken engellenir;
   seviye 0'da her şey geçer. Bu tür istemciler için `pass` ya da `ratelimit`
   rotaları tanımlayın ya da ağlarını izin listesine ekleyin.
 - **Arama motorları.** `auto` modunda arama motoru botları sitenizi saldırı anları
-  dışında normal görür. Koruma etkinken HTML sayfa istekleri challenge sayfasıyla
+  dışında normal görür; bir bot tek başına bir eşiğin dörtte birine ulaşırsa yalnız
+  kendisi challenge görür. Koruma etkinken HTML sayfa istekleri challenge sayfasıyla
   birlikte `503`, `robots.txt`, görseller ya da feed'ler gibi diğer istekler ise
   genellikle `429 challenge_required` alır; ikisinde de `Retry-After` vardır. Arama
   motorları bunları geçici hata sayar ve daha sonra yeniden gelir; ancak günlerce
@@ -737,12 +790,22 @@ powgate olabildiğince az veri işleyecek şekilde tasarlandı:
 - **Takip yok, üçüncü taraf yok.** Challenge sayfası yalnızca powgate'in
   `/.powgate/` altındaki kendi dosyalarını yükler: CDN yok, web fontu yok, analitik
   yok, harici bir CAPTCHA hizmeti yok. powgate veritabanı tutmaz; token ya da IP
-  bloğu başına tutulan hız sınırı sayaçları kısa süre bellekte kalır.
+  bloğu başına tutulan hız sınırı sayaçları ve istemci ağı başına tutulan istek hızları
+  kısa süre bellekte kalır.
+- **Logda adres değil, ağ.** Bir istemci ağı, istek seli gönderdiği için ya da büyük ve
+  yoğun olduğu için kendine ait bir koruma seviyesi alınca powgate bu ağı (tam adresi
+  değil, örneğin `203.0.113.0/24` ya da `2001:db8:1::/48`) hızlarıyla birlikte loglar;
+  sitenin tamamı için ve kendi seviyeleri olan her rota için saniyede en fazla üç ağ.
+  `cookie.ipv4_prefix` değerini 32 yaparsanız bu "ağ" tek bir adrestir. Varsayılan log
+  seviyesinde powgate'in logunda istemciye işaret eden başka bir şey yoktur; `debug`
+  seviyesinde powgate'e bağlanan adresler de yazılır, bunlar normalde ön proxy'nizin
+  adresleridir.
 
 Hukuki tavsiye değil, yalnızca bağlam olarak: takip ve üçüncü taraf isteği içermeyen
 tek bir zorunlu güvenlik çerezini KVKK ya da AB'nin GDPR'ı gibi veri koruma
 kuralları karşısında açıklamak genellikle kolaydır. Kendi yükümlülüklerinizi kontrol
-edin; özellikle ön proxy'nizin ve uygulamanızın IP adresi içeren erişim loglarını.
+edin; özellikle ön proxy'nizin ve uygulamanızın IP adresi içeren erişim loglarını ve
+powgate'in logunu ne kadar sakladığınızı.
 
 ## Anubis ile karşılaştırma
 
@@ -755,7 +818,7 @@ farklıdır:
 |                       | powgate                                                       | Anubis                                                        |
 |-----------------------|---------------------------------------------------------------|---------------------------------------------------------------|
 | Varsayılan davranış   | şeffaf; yalnızca trafik saldırıya benzerken (`auto`) ya da her zaman (`always`) challenge gösterir | bir bot politikasına göre challenge gösterir; varsayılan politika tarayıcıya benzeyen her istemciye challenge gösterir |
-| Neye göre karar verir | yerleşik: proxy'lenen trafiğin istek ve upstream `404` hızları, site ve rota başına, seviyeler ve histerezisle | User-Agent, yol, başlıklar ve ifadeler (expression) üzerine politika kuralları, ağırlıklar ve eşiklerle; ifadeler sistemin yük ortalamasını (load average) da kullanabilir (varsayılan politikada bu kurallar yorum satırı olarak gelir) |
+| Neye göre karar verir | yerleşik: proxy'lenen trafiğin istek ve upstream `404` hızları, istemci ağı başına, rota başına ve sitenin tamamı için, seviyeler ve histerezisle | User-Agent, yol, başlıklar ve ifadeler (expression) üzerine politika kuralları, ağırlıklar ve eşiklerle; ifadeler sistemin yük ortalamasını (load average) da kullanabilir (varsayılan politikada bu kurallar yorum satırı olarak gelir) |
 | Challenge             | 4 bulmacaya bölünmüş SHA-256 proof-of-work                    | SHA-256 proof-of-work ve meta-refresh challenge dahil birkaç yöntem |
 | Durum                 | HMAC ile imzalı challenge ve tokenlar, bellekte sayaçlar; kurulacak bir şey yok | geçici veriler için bir depolama altyapısı: varsayılan olarak bellek; ya da bbolt, S3 uyumlu depolama veya Valkey |
 | Entegrasyon           | reverse proxy                                                 | reverse proxy ya da proxy'nizin yanında subrequest kimlik doğrulaması |
@@ -784,8 +847,6 @@ v0.1 sonrası için fikirler; belirli bir sırası yok ve söz değildir:
 - upstream için eşzamanlılık sınırı (yük atma / load shedding)
 - anahtar rotasyonu
 - yönetim API'si için bir yönetim tokenı ya da Unix soketi
-- trafiği kaynaklarına göre ayırma; böylece tek bir istemci koruma seviyesini herkes
-  için yüksek tutamaz
 
 ## Katkı, güvenlik ve lisans
 

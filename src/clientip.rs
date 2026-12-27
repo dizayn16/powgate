@@ -12,6 +12,7 @@
 //! Header values are passed as `&[&[u8]]`: one slice per header field line, in the
 //! order the lines appeared in the request.
 
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::{IpNet, Ipv4Net};
@@ -256,6 +257,15 @@ impl IpBlock {
         }
     }
 
+    /// The block that has the given [`IpBlock::key`] among those built with the same
+    /// prefix lengths: `IpBlock::from_key(block.key(), ipv4_prefix, ipv6_prefix)` is
+    /// `block` again if `block` came from [`IpBlock::new`] with these lengths.
+    pub fn from_key(key: u128, ipv4_prefix: u8, ipv6_prefix: u8) -> IpBlock {
+        // An IPv4 block's key is an IPv4-mapped address, which `new` turns back into
+        // the IPv4 one; an IPv6 block's never is.
+        IpBlock::new(IpAddr::V6(Ipv6Addr::from(key)), ipv4_prefix, ipv6_prefix)
+    }
+
     /// The masked network address.
     pub fn network(&self) -> IpAddr {
         self.network
@@ -309,6 +319,13 @@ impl IpBlock {
             IpAddr::V4(v4) => u128::from(v4.to_ipv6_mapped()),
             IpAddr::V6(v6) => u128::from(v6),
         }
+    }
+}
+
+/// The block as a network, for example `203.0.113.0/24` or `2001:db8:1::/48`.
+impl fmt::Display for IpBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.network, self.prefix)
     }
 }
 
@@ -410,6 +427,33 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn blocks_are_found_again_by_their_key_and_print_as_networks() {
+        for (address, v4, v6, network) in [
+            ("203.0.113.7", 24, 48, "203.0.113.0/24"),
+            ("203.0.113.7", 32, 48, "203.0.113.7/32"),
+            ("10.200.3.4", 8, 48, "10.0.0.0/8"),
+            ("::ffff:203.0.113.7", 24, 48, "203.0.113.0/24"),
+            ("2001:db8:1:2::3", 24, 48, "2001:db8:1::/48"),
+            ("2001:db8:1:2::3", 24, 64, "2001:db8:1:2::/64"),
+            ("::1", 24, 48, "::/48"),
+        ] {
+            let block = IpBlock::new(ip(address), v4, v6);
+            assert_eq!(IpBlock::from_key(block.key(), v4, v6), block);
+            assert_eq!(block.to_string(), network);
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn from_key_inverts_key(v4: u32, v6: u128, p4 in 0u8..=32, p6 in 0u8..=128) {
+            for ip in [IpAddr::V4(Ipv4Addr::from(v4)), IpAddr::V6(Ipv6Addr::from(v6))] {
+                let block = IpBlock::new(ip, p4, p6);
+                prop_assert_eq!(IpBlock::from_key(block.key(), p4, p6), block);
+            }
+        }
     }
 
     #[test]

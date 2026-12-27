@@ -13,7 +13,7 @@ use super::headers::{SEC_FETCH_MODE, first, lines};
 use super::respond::{self, CHALLENGE_RETRY_AFTER_SECS, IN_FLIGHT_RETRY_AFTER_SECS, Reason};
 use super::state::{State, unix_now};
 use super::visitor::Visitor;
-use crate::adaptive::Event;
+use crate::adaptive::{Event, Requirement};
 use crate::clientip::ClientContext;
 use crate::config::ActionKind;
 use crate::policy::{self, Decision, Facts};
@@ -40,18 +40,25 @@ pub(crate) async fn handle(
 
     let visitor = Visitor::identify(state, conn.peer, &parts.headers);
     let route = policy::match_route(parts.uri.path().as_bytes(), &state.config.routes);
-    state.adaptive.record(route, Event::Request);
-    let requirement = state.adaptive.requirement(route);
+    // The allowlist only matters on a challenge route (row 3 of §7.4).
+    let allowlisted =
+        route.action() == ActionKind::Challenge && state.allowlist.contains(visitor.ip);
+    // The gate cannot stop an allowlisted client, so the engines do not hear of it: it
+    // must not raise the level for others.
+    let requirement = if allowlisted {
+        Requirement::NONE
+    } else {
+        state
+            .adaptive
+            .record_request(route, visitor.concurrency_key)
+    };
 
-    // The allowlist, the context and the token only matter on a challenge route
-    // while the gate is closed (rows 3 to 7 of §7.4); elsewhere `decide` ignores
-    // them, so they are not computed.
-    let gated = route.action() == ActionKind::Challenge && requirement.is_active();
-    let allowlisted = gated && state.allowlist.contains(visitor.ip);
+    // The context and the token only matter while the gate is closed for this request
+    // (rows 5 to 7); elsewhere `decide` ignores them, so they are not computed.
     let mut context: Option<ClientContext> = None;
     let mut token = TokenStatus::Missing;
     let mut navigation = false;
-    if gated && !allowlisted {
+    if requirement.is_active() {
         let Ok(ctx) = visitor.context(&parts.headers, &parts.uri) else {
             return respond::bad_request();
         };
@@ -84,7 +91,9 @@ pub(crate) async fn handle(
             state.limits.check_verified(token_id, visitor.block.key())
         }
         Decision::Challenge { bits } => {
-            state.adaptive.record(route, Event::Challenged);
+            state
+                .adaptive
+                .record(route, Event::Challenged, visitor.concurrency_key);
             // `decide` only challenges on a gated route for a client that is not
             // allowlisted, which is exactly when the context was formed above.
             let Some(ctx) = context else {
@@ -93,7 +102,9 @@ pub(crate) async fn handle(
             return challenge(state, &parts.headers, &ctx, bits);
         }
         Decision::TooManyRequests => {
-            state.adaptive.record(route, Event::Challenged);
+            state
+                .adaptive
+                .record(route, Event::Challenged, visitor.concurrency_key);
             return too_many_requests(
                 state,
                 &parts.headers,
@@ -115,7 +126,7 @@ pub(crate) async fn handle(
                     IN_FLIGHT_RETRY_AFTER_SECS,
                 );
             };
-            let forwarding = Forwarding::new(visitor, route, &parts);
+            let forwarding = Forwarding::new(visitor, route, !allowlisted, &parts);
             let mut response = forward::forward(state, conn, parts, body, target, forwarding).await;
             response.body_mut().hold(slot);
             response

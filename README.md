@@ -20,6 +20,9 @@ gate off again.
 - **Automatic.** Protection levels rise as soon as the request rate or the rate of
   upstream `404` responses crosses a threshold, and fall back slowly (hysteresis),
   without anyone on call. You can also force the gate on or off at runtime.
+- **Aimed.** A client network that floods all by itself is challenged alone, and
+  nobody else notices. Only load that is spread over several networks puts the gate in
+  front of everyone.
 - **Stateless.** Challenges and cookies are signed with HMAC; there is no database
   and no Redis. Several instances only need the same secret (and synchronised
   clocks).
@@ -82,18 +85,24 @@ Each level has thresholds and a difficulty. The defaults:
 | 1     | 16 bits (about 65 000 hashes)    | 200 requests/s or 30 upstream `404`s/s    |
 | 2     | 20 bits (about 1 million hashes) | 800 requests/s                            |
 
-- **Up fast:** when a threshold is reached, the level jumps straight to the highest
-  triggered level at the next one-second tick.
-- **Down slowly:** the level drops by one after `cooldown` (5 minutes by default)
+- **One flooding network is gated alone.** powgate also measures every client group (an
+  IPv4 client's `/24`, an IPv6 client's `/48`) by itself. A group that reaches a quarter
+  of a threshold (`adaptive.source_share`; with the defaults 50 requests/s, or 500 at
+  once) gets a level of its own, starting with the very request that crosses the line.
+  Only that group is challenged, and what it sends from then on does not count towards
+  the level for everyone.
+- **Up fast:** when the rest of the traffic reaches a threshold, the level for everyone
+  jumps straight to the highest triggered level at the next one-second tick.
+- **Down slowly:** a level drops by one after `cooldown` (5 minutes by default)
   of uninterrupted calm. Calm means that every rate is below 70 % (`hysteresis`) of
   the current level's thresholds and that requests refused by the gate stay below
   70 % of its largest threshold, so an attack that the gate is absorbing keeps the
   level up. Each further step down takes another cooldown.
 - Solved challenges are not counted, so replaying solutions cannot talk the level
-  down. Traffic on `pass` and `ratelimit` routes is never counted, so webhook or API
-  bursts do not put the gate in front of your pages.
-- Routes can have their own, more sensitive levels; a request then needs the higher
-  of the two difficulties.
+  down. Traffic on `pass` and `ratelimit` routes and that of allowlisted clients is
+  never counted, so webhook or API bursts do not put the gate in front of your pages.
+- Routes can have their own, more sensitive levels. A request needs the highest of the
+  difficulties that apply to it.
 - The mode `off` never challenges, `auto` (the default) follows the levels, and
   `always` keeps at least level 1 everywhere. The mode can be changed at runtime.
 
@@ -181,8 +190,9 @@ POWGATE_SECRET="$(cat powgate.secret)" powgate --config config.yaml
 The first command only checks: it validates the configuration and loads the secret
 the way the server would, prints `config.yaml: configuration OK (secret from
 POWGATE_SECRET)` and exits with status 0, or prints the first error and exits with
-status 1. Run it after every change to the configuration. The second command starts
-powgate.
+status 1. Warnings, for example about levels so low that a single visitor reaches them,
+go to stderr and do not change the status. Run it after every change to the
+configuration and before every upgrade. The second command starts powgate.
 
 Instead of the environment variable you can point `secret_file` in the configuration
 at the file, which suits a service manager such as systemd (keep the file readable
@@ -211,10 +221,13 @@ powgate does not terminate TLS. Put it behind Caddy or Nginx and make sure that:
   believes `X-Forwarded-*` headers from these peers. If the proxy's address is
   missing, every visitor looks like the proxy itself, and all of them share one IP
   block: its rate limits, its caps on requests in flight and tunnels, and its
-  tokens' binding. If the list is too broad, clients can fake their address, and
-  with an `allowlist` that is a complete bypass of the gate. Prefer single addresses
-  (`/32`, `/128`); trust a network only if nothing but your proxies can connect
-  from it.
+  tokens' binding. They are also one client group for the protection levels, so
+  everyone is challenged as soon as the whole site reaches a quarter of a threshold
+  (50 requests/s with the defaults); the log then names the proxy's network as a
+  group that got a level of its own. If the list is too broad, clients can fake
+  their address, and with an `allowlist` that is a complete bypass of the gate.
+  Prefer single addresses (`/32`, `/128`); trust a network only if nothing but your
+  proxies can connect from it.
 
 **Caddy**
 
@@ -394,7 +407,7 @@ keys are errors, so a typo never falls back to a default silently.
 | `trusted_proxies`                    | whose `X-Forwarded-*` headers are believed                    |
 | `secret_file`                        | the HMAC secret (`POWGATE_SECRET` takes precedence)           |
 | `mode`                               | `off`, `auto` or `always`                                     |
-| `adaptive`                           | window, cooldown, hysteresis, levels (difficulty, thresholds) |
+| `adaptive`                           | window, cooldown, hysteresis, levels (difficulty, thresholds), and the share of a threshold at which one client group is challenged alone |
 | `routes`                             | what to do with which paths                                   |
 | `path_normalization`                 | path prefixes that the application strips before routing (front controllers) |
 | `limits`                             | rate limits per token, per IP block and for verification; caps on connections, requests in flight and tunnels |
@@ -441,8 +454,9 @@ routes:
   End `ratelimit` prefixes with `/`: these routes never challenge, so `/api` would
   also take `/api-admin` away from the gate.
 - `allowlist` takes client networks that are never challenged, such as your
-  monitoring or a search engine's published address ranges. `ratelimit` routes
-  and the resource limits still apply to them.
+  monitoring, your office or a search engine's published address ranges. Their
+  requests do not count towards any protection level. `ratelimit` routes and the
+  resource limits still apply to them.
 
 **How a path is matched.** Applications disagree about which spellings name the
 same path, so the two kinds of route match differently:
@@ -531,17 +545,29 @@ most 64 bytes: `off`, `auto` or `always`, surrounding whitespace ignored, whatev
 the `Content-Type` (so `curl --data` works). It answers `204` and takes effect
 immediately, but it is not saved: after a restart, powgate starts in the `mode` of
 the configuration file. `/status` is meant for people and may change before 1.0;
-its rates are those of the last one-second tick. Its `connections` object shows open
+its rates are those of the last one-second tick. For the whole site and for every route
+with its own levels it shows the total rates, the part of them that counts towards the
+level for everyone (`counted`), and how many client groups are measured and how many of
+them have a level of their own (`sources`). Its `connections` object shows open
 connections and tunnels next to their caps, and the requests in flight with the
 number of IP blocks they come from.
 
 ### Logging
 
 powgate logs to stderr at level `info` by default. Set `RUST_LOG` to change it, for
-example `RUST_LOG=powgate=debug` or `RUST_LOG=warn`. Changes of the protection level
+example `RUST_LOG=powgate=debug` or `RUST_LOG=warn`. At startup it says from which rates
+on a single client group is challenged by itself, and warns if one page view can be
+enough for that. Changes of the protection level
 and mode changes through the admin API are logged as warnings, as are a generated
 secret, a full connection limit (`limits.max_connections`) and rate limiters that
-have reached `limits.max_keys`.
+have reached `limits.max_keys`. Client groups that get a protection level of their own
+are logged as a warning too, in at most one line per second for the whole site and one
+for each route with its own levels: how many there are, and up to three of them with
+their rates:
+
+```text
+global: 1 client group got a protection level of its own: 203.0.113.0/24 (level 2, 812.3 requests/s, 0.0 upstream 404s/s)
+```
 
 ### Resource limits
 
@@ -568,9 +594,12 @@ clients and `pass` routes are not exempt.
   an IPv6 client's `/48` (`limits.ipv6_concurrency_prefix`), not its `/64`, as one
   allocation holds thousands of `/64`s. If a carrier gives many of your users `/64`s
   from one `/48`, they share its places: raise the caps, or set the prefix to 56 or
-  64.
+  64. The protection levels tell the same groups apart.
 - **One group for everyone:** if `trusted_proxies` does not match your front proxy,
-  all visitors count as one client group and share the per-block caps.
+  all visitors count as one client group. They share the per-block caps, and they are
+  all challenged together at a quarter of the thresholds, by default from 50 requests/s
+  for the whole site on. Correct `trusted_proxies`; as a stopgap,
+  `adaptive.source_share: null` brings the full thresholds back.
 - **Slow uploads:** `timeouts.upstream` (60 seconds) is a progress timeout: a
   request body may pause for up to that long (a longer pause gets
   `408 {"error":"request_timeout"}`), and if the application takes that long to
@@ -607,13 +636,28 @@ from your application. What it does not do matters just as much:
   per IP block). The difficulty you can ask for is limited by the slowest devices
   you want to serve: an old phone is many times slower than a desktop (see
   [Choosing difficulty](#choosing-difficulty)).
-- **One client can keep the level up.** The protection levels count all
-  challenge-action traffic together; powgate does not yet attribute it to sources
-  (this is on the roadmap). A single client that sends enough requests can raise
-  the level, or keep it raised, and every visitor then has to solve challenges.
-- **Escalation takes a tick.** Levels change on one-second ticks. A short burst that
-  arrives before the next tick reaches the application, and a pulsing attack gets
-  through briefly at the start of every pulse that follows a drop of the level.
+- **A few networks together can still close the gate for everyone.** One client group
+  alone cannot: it gets a level of its own first, and contributes less than half of a
+  threshold until then. But several groups that each stay just below their own threshold
+  look like many ordinary visitors: with the defaults, three to five are enough to raise
+  the level for everyone, and two or three to keep it up. If your ordinary traffic
+  already reaches half of a threshold, a single group can tip the balance, so set the
+  thresholds to at least twice your normal peak. And an attacker with addresses in more
+  groups than `limits.max_keys` (100 000) fills the table that tells them apart; further
+  groups are then only counted together, as in v0.1.
+- **Low thresholds challenge ordinary visitors.** However small your site is, a threshold
+  also has to leave room for what one browser requests for a page, which can be 100 files
+  and more. Rule of thumb for the whole site, with the default `source_share` and
+  `window`: no `rps` below 40. With `rps: 20`, a visitor who opens one page with 80 files
+  has 32 of these requests refused. powgate warns about such levels at startup and with
+  `--check-config`.
+- **Neighbours of a flooder are challenged with it.** A group is a network, not a
+  person: everyone in the same `/24` or IPv6 `/48` shares its level.
+- **Escalation of the level for everyone takes a tick.** It changes on one-second ticks.
+  A short burst from many groups that arrives before the next tick reaches the
+  application, and a pulsing attack gets through briefly at the start of every pulse
+  that follows a drop of the level. A single group is cut off within its burst, with
+  the defaults after about 500 requests or 75 upstream `404`s.
 - **Open tunnels stay open.** WebSocket connections opened before the level rose
   stay open as long as they carry traffic.
 - **Unusual path spellings.** Path normalization works on ASCII and
@@ -642,8 +686,8 @@ from your application. What it does not do matters just as much:
   block a fresh context. You can bind more coarsely with `cookie.ipv6_prefix: 56` or
   `48`, at the price of grouping more legitimate users together. Memory stays
   bounded either way (`limits.max_keys`). The caps on requests in flight and tunnels
-  already group IPv6 clients by `/48` (see [Resource limits](#resource-limits)), so
-  rotating `/64`s does not multiply those.
+  and the protection levels already group IPv6 clients by `/48` (see
+  [Resource limits](#resource-limits)), so rotating `/64`s does not multiply those.
 - **Trusted proxies decide identity.** powgate passes `X-Forwarded-*`, client-IP and
   similar headers to the application only from peers in `trusted_proxies`. If your
   application believes identity headers such as `X-Forwarded-User` from an
@@ -654,14 +698,20 @@ from your application. What it does not do matters just as much:
   they share the verify limit, the limits of `ratelimit` routes, the per-block cap
   for verified traffic and the per-block caps on requests in flight and tunnels. The
   defaults are generous for this reason; raise them if large NATs sit in front of
-  your users. Users who switch networks (Wi-Fi to mobile) land in a new IP block and
-  solve a new challenge.
+  your users. They also share one protection level: a carrier's NAT, a campus or an
+  office that sends a quarter of a threshold (with the defaults 50 requests/s, or 500 at
+  once) is challenged as a whole, although nobody in it does anything unusual. In v0.1
+  that took four times as much traffic. The log names such a network: put it into
+  `allowlist` if you know it, or raise the thresholds or `adaptive.source_share` (at most
+  0.5; `null` turns the distinction off). Users who switch networks (Wi-Fi to mobile)
+  land in a new IP block and solve a new challenge.
 - **Clients without JavaScript** (curl, many feed readers, text browsers, browsers
   with JavaScript turned off) are blocked only while the gate is active; at level 0
   everything passes. Give such clients `pass` or `ratelimit` routes, or allowlist
   their networks.
 - **Search engines.** In `auto` mode, crawlers see your normal site except during an
-  attack. While the gate is active, requests for HTML pages get `503` with the
+  attack, unless a crawler itself sends a quarter of a threshold and is gated alone.
+  While the gate is active, requests for HTML pages get `503` with the
   challenge page, and other requests, such as those for `robots.txt`, images or
   feeds, usually get `429 challenge_required`; both carry `Retry-After`. Search
   engines treat these as temporary errors and come back later; a gate that stays on
@@ -697,13 +747,21 @@ powgate is designed to process as little data as possible:
 - **No tracking, no third parties.** The challenge page loads only powgate's own
   files from `/.powgate/`: no CDN, no web fonts, no analytics, no external CAPTCHA
   service. powgate keeps no database; its rate-limit counters, keyed by token or IP
-  block, live briefly in memory.
+  block, and its request rates per client network live briefly in memory.
+- **Networks in the log, not addresses.** When a client network gets a protection level
+  of its own, because it floods or because it is large and busy, powgate logs that
+  network (such as `203.0.113.0/24` or `2001:db8:1::/48`, not the full address) with its
+  rates; at most three networks per second for the whole site and for each route with
+  its own levels. If you set `cookie.ipv4_prefix` to 32, the "network" is a single
+  address. At the default log level nothing else in powgate's log points to a client; at
+  `debug` it also contains the addresses that connect to powgate, normally those of your
+  front proxy.
 
 As context, not legal advice: a single strictly necessary security cookie without
 tracking or third-party requests is usually easy to account for under data
 protection rules such as the EU's GDPR or Turkey's KVKK. Check your own
 obligations, in particular for the access logs of your front proxy and application,
-which do contain IP addresses.
+which do contain IP addresses, and for how long you keep powgate's log.
 
 ## Comparison with Anubis
 
@@ -715,7 +773,7 @@ problem, and the defaults differ:
 |                       | powgate                                                       | Anubis                                                        |
 |-----------------------|---------------------------------------------------------------|---------------------------------------------------------------|
 | Default behaviour     | transparent; challenges only while the traffic looks like an attack (`auto`), or always (`always`) | challenges according to a bot policy; the default policy challenges every client that looks like a browser |
-| What decides          | built in: request and upstream `404` rates of the proxied traffic, per site and per route, with levels and hysteresis | policy rules on User-Agent, path, headers and expressions, with weights and thresholds; expressions can also use the system load average (the default policy ships such rules commented out) |
+| What decides          | built in: request and upstream `404` rates of the proxied traffic, per client network, per route and for the whole site, with levels and hysteresis | policy rules on User-Agent, path, headers and expressions, with weights and thresholds; expressions can also use the system load average (the default policy ships such rules commented out) |
 | Challenge             | SHA-256 proof-of-work in 4 puzzles                            | several methods, including SHA-256 proof-of-work and a meta-refresh challenge |
 | State                 | HMAC-signed challenges and tokens, counters in memory; nothing to set up | a storage backend for temporary data: in memory by default, or bbolt, S3-compatible storage or Valkey |
 | Integration           | reverse proxy                                                 | reverse proxy, or subrequest authentication next to your proxy |
@@ -741,8 +799,6 @@ Ideas for releases after v0.1, in no particular order and without promises:
 - a concurrency limit for the upstream (load shedding)
 - key rotation
 - an admin token or a Unix socket for the admin API
-- attribution of traffic to sources, so that one client cannot hold the protection
-  level up for everyone
 
 ## Contributing, security and license
 

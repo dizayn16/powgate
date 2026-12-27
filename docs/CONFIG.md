@@ -14,13 +14,16 @@ listed here.
 * Every key is optional except `upstream`. To use a default, leave the key out.
 * `null` (written `null`, `~` or as an empty value) is accepted only for
   `admin_listen`, `secret_file`, `limits.per_block_rps`, `limits.per_block_burst`,
+  `source_share` (in `adaptive` and in a route's `adaptive` block),
   `timeouts.upload_min_rate` and `timeouts.upload`; for any other key it is an
   error. `admin_listen: null`, `secret_file: null` and `timeouts.upload: null` mean
   the same as leaving the key out. `limits.per_block_rps: null` disables the
   per-IP-block cap, whereas leaving it out keeps the default of 300;
   `limits.per_block_burst` may only be `null` when the cap is disabled (see
   [`limits`](#limits)). Likewise `timeouts.upload_min_rate: null` turns the minimum
-  upload rate off, whereas leaving it out keeps the default of 1024.
+  upload rate off, whereas leaving it out keeps the default of 1024, and
+  `adaptive.source_share: null` turns off the measuring of single client groups,
+  whereas leaving it out keeps the default of 0.25.
 * Errors name the key path, for example `adaptive.levels[1].bits` or
   `routes[2].prefix`.
 
@@ -43,7 +46,7 @@ listed here.
 | `listen`          | socket address           | `"127.0.0.1:8080"`               | port 0 allowed (ephemeral port, for tests) | Address of the proxy listener. The front proxy (Caddy, Nginx) connects here. |
 | `upstream`        | string (URL)             | **required**                     | `http://host[:port]` with an optional trailing `/`; scheme case-insensitive; `host` is a DNS name or IPv4 address (`[A-Za-z0-9.-]`, 1 to 253 characters) or a bracketed IPv6 literal; port 1–65535, default 80; no user info, no path other than `/`, no query, no fragment. `https://` is rejected in v0.1. | The application. powgate forwards to it over plain HTTP/1.1. |
 | `admin_listen`    | socket address or null   | null (disabled)                  | must be a loopback address (`127.0.0.0/8` or `::1`); must differ from `listen` unless both use port 0 | Admin API (PROTOCOL.md §7.9): `GET`/`HEAD` `/healthz` and `/status`, `PUT /mode`. It has no authentication, hence loopback only, and its `Host` check stops only DNS rebinding from web pages: every local process can use it, and so can a server-side request forgery (SSRF) bug in another service on the machine. Leave it unset where that is not acceptable. Its connections do not count against `limits.max_connections`. |
-| `trusted_proxies` | list of networks         | `["127.0.0.1/32", "::1/128"]`    | at most 1024 entries; may be empty | Peers whose `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` are believed (see PROTOCOL.md §3), and the only peers whose forwarding, client-IP and identity headers reach the application: every other `X-Forwarded-*` header (such as `X-Forwarded-Port`, or `X-Forwarded-User` from an authenticating proxy), every `X-Original-*` header, `X-Host`, and client-IP headers such as `True-Client-IP` are removed from requests of other peers (PROTOCOL.md §7.8). With an empty list these headers are ignored or removed, and every client is identified by its TCP address. List the front proxy's own addresses (`/32`, `/128`), never a network that other hosts or containers can connect from: they could fake any client address and, with an `allowlist`, bypass the gate. If the front proxy's address is missing, every visitor counts as the proxy: one IP block that shares every per-block limit and cap. |
+| `trusted_proxies` | list of networks         | `["127.0.0.1/32", "::1/128"]`    | at most 1024 entries; may be empty | Peers whose `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` are believed (see PROTOCOL.md §3), and the only peers whose forwarding, client-IP and identity headers reach the application: every other `X-Forwarded-*` header (such as `X-Forwarded-Port`, or `X-Forwarded-User` from an authenticating proxy), every `X-Original-*` header, `X-Host`, and client-IP headers such as `True-Client-IP` are removed from requests of other peers (PROTOCOL.md §7.8). With an empty list these headers are ignored or removed, and every client is identified by its TCP address. List the front proxy's own addresses (`/32`, `/128`), never a network that other hosts or containers can connect from: they could fake any client address and, with an `allowlist`, bypass the gate. If the front proxy's address is missing, every visitor counts as the proxy: one IP block that shares every per-block limit and cap, and one client group that is challenged as a whole at a fraction of the thresholds (see [`adaptive`](#adaptive), `source_share`). |
 | `secret_file`     | string (path) or null    | null                             | checked when the secret is loaded (see [Secret](#secret)) | File holding the HMAC secret. Ignored when `POWGATE_SECRET` is set. |
 | `mode`            | `off` \| `auto` \| `always` | `auto`                        | exactly one of these lowercase words (unquoted `off` works) | Initial protection mode; the admin API can change it at runtime. `off`: never challenge (`ratelimit` routes and the concurrency caps still apply). `auto`: the adaptive levels decide. `always`: the effective level is at least 1 everywhere. |
 | `cookie`          | mapping                  | see below                        |            |         |
@@ -52,7 +55,7 @@ listed here.
 | `adaptive`        | mapping                  | see below                        |            |         |
 | `path_normalization` | mapping               | see below                        |            | How the application rewrites paths before routing them; see [`path_normalization`](#path_normalization). |
 | `routes`          | list of mappings         | `[]`                             | at most 256 entries; see [Routes](#routes) | Route table, first match wins. |
-| `allowlist`       | list of networks         | `[]`                             | at most 10 000 entries | Client networks that are never challenged (for example a search engine's published ranges). `ratelimit` routes still apply their per-IP limits to them, and the concurrency caps of [`limits`](#limits) apply as to everyone. Matched against the resolved client IP. |
+| `allowlist`       | list of networks         | `[]`                             | at most 10 000 entries | Client networks that are never challenged (for example a search engine's published ranges). The adaptive engines do not measure their requests, so they never raise a protection level either. `ratelimit` routes still apply their per-IP limits to them, and the concurrency caps of [`limits`](#limits) apply as to everyone. Matched against the resolved client IP. |
 | `timeouts`        | mapping                  | see below                        |            |         |
 
 ### `cookie`
@@ -61,7 +64,7 @@ listed here.
 |---------------|----------|-------------|------------|---------|
 | `name`        | string   | `"powgate"` | 1–64 characters, each a letter, a digit or one of ``!#$%&'*+-.^_`\|~`` (an RFC 6265 token) | Cookie name. On a site served only over HTTPS, use a `__Host-` name such as `__Host-powgate`: browsers then refuse cookies of that name that are not `Secure`, host-only and set for `Path=/`, so another subdomain cannot plant copies (cookie tossing). Without it, a sibling subdomain can set cookies of the same name for the parent domain, and as powgate checks at most 8 token cookies per request (PROTOCOL.md §6.4), 8 planted ones sent before the real one hide it and the visitor is challenged again and again. A `__Host-` or `__Secure-` prefix only works if every request arrives over HTTPS (`X-Forwarded-Proto: https` from a trusted proxy): otherwise powgate sets the cookie without `Secure`, the browser rejects it, and the challenge repeats. |
 | `ttl`         | duration | `30m`       | whole seconds, 1m–7d, greater than `challenge.ttl` | Token lifetime, counted from the challenge's timestamp. |
-| `ipv4_prefix` | integer  | `24`        | 8–32       | IPv4 prefix length of the network a token is bound to. |
+| `ipv4_prefix` | integer  | `24`        | 8–32       | IPv4 prefix length of the network a token is bound to. Also the size of an IPv4 client group: see `ipv6_concurrency_prefix` in [`limits`](#limits). |
 | `ipv6_prefix` | integer  | `64`        | 16–128     | IPv6 prefix length of the network a token is bound to. |
 
 ### `challenge`
@@ -79,12 +82,12 @@ listed here.
 | `per_block_rps`         | integer or null | `300` | 1–1 000 000, or `null` to disable the cap | Aggregate cap for verified traffic per IP block: requests per second that all tokens of one IP block together may make on `challenge` routes while the level is at least 1. Checked after the per-token limit; both must admit. |
 | `per_block_burst`       | integer or null | `600` | 1–1 000 000; must be absent or `null` when `per_block_rps` is `null`, and must not be `null` otherwise | Burst of the per-IP-block cap. |
 | `verify_per_ip_per_min` | integer | `300`   | 1–1 000 000 | Solution submissions per IP block per minute (also the burst). Verifying is cheap; a low value can lock out a carrier's CGNAT range during an attack. |
-| `max_keys`              | integer | `100000` | 1–10 000 000 | Most keys (tokens or IP blocks) one limiter holds; see below. |
+| `max_keys`              | integer | `100000` | 1–10 000 000 | Most keys (tokens or IP blocks) one limiter holds, and most client groups one adaptive engine measures separately; see below. |
 | `max_connections`       | integer | `4096`  | 1–1 000 000 | Most client connections the proxy listener holds at once, upgraded (WebSocket) connections included. At the cap powgate stops accepting: new connections wait in the kernel's accept queue until one closes, and powgate logs a warning (at most once a minute). The admin listener is not counted. |
 | `per_block_in_flight`   | integer | `256`   | 1–1 000 000 | Most forwarded requests of one client group at once (see `ipv6_concurrency_prefix`), from forwarding until the response is complete. Beyond it a request gets `429 rate_limited` with `Retry-After: 1` (PROTOCOL.md §7.4). |
 | `max_tunnels`           | integer | `1024`  | 1–1 000 000 | Most upgraded (WebSocket) connections at once. Beyond it an upgrade request gets `503` with `{"error":"too_many_tunnels"}` and `Retry-After: 30` (PROTOCOL.md §7.8). |
 | `per_block_tunnels`     | integer | `256`   | 1–1 000 000 | Most upgraded connections of one client group at once; beyond it, the same `503`. |
-| `ipv6_concurrency_prefix` | integer | `48`  | 32–64       | Prefix length at which IPv6 clients form one group for `per_block_in_flight` and `per_block_tunnels`; an IPv4 client's group is its `cookie.ipv4_prefix` block. Tokens, client contexts and the rate limiters keep `cookie.ipv6_prefix`. A /48 holds 65 536 /64s, so caps per /64 would let one allocation take every place. In exchange, a carrier that gives many customers /64s from one /48 makes them share that /48's places: raise the two caps, or set 56 or 64. |
+| `ipv6_concurrency_prefix` | integer | `48`  | 32–64       | Prefix length at which IPv6 clients form one **client group** for `per_block_in_flight`, `per_block_tunnels` and `adaptive.source_share`; an IPv4 client's group is its `cookie.ipv4_prefix` block. Tokens, client contexts and the rate limiters keep `cookie.ipv6_prefix`. A /48 holds 65 536 /64s, so caps per /64 would let one allocation take every place, and pose as thousands of small clients to the adaptive engines. In exchange, a carrier that gives many customers /64s from one /48 makes them share that /48's places and its protection level: raise the two caps, or set 56 or 64. |
 
 Where per-IP-block rate limits apply: `ratelimit` routes (`per_ip_rps`), the verify
 endpoint (`verify_per_ip_per_min`) and the per-block cap above. Many users can share
@@ -117,17 +120,30 @@ quota of a single key, and powgate logs a warning (at most once a minute per
 limiter). An attacker rotating IPv6 /64 blocks therefore cannot grow memory without
 bound, at the cost of sharing one bucket while the table is full.
 
+Every adaptive engine with a `source_share` (the global one and one for each route with
+an `adaptive` block) likewise measures at most `max_keys` client groups, at 100 to 200
+bytes each: up to about 13 MB per engine at the default. Once a second it goes through
+all of them, on a background thread; for 100 000 groups that takes about a millisecond
+on a current processor. A group is forgotten after about two windows of silence (later
+if it has sent much), and memory goes back once most groups are gone. Groups that find
+the table full are not measured separately; what they send counts towards the level for
+everyone, and `/status` reports how many of their events there were (`untracked_hits`).
+
 ### `adaptive`
 
 The global adaptive engine. It measures challenge-action traffic over a sliding
 window and picks a protection level; level 0 means that nothing is challenged
-(`ratelimit` routes and the concurrency caps of [`limits`](#limits) still apply).
+(`ratelimit` routes and the concurrency caps of [`limits`](#limits) still apply). There
+is one **shared level**, which holds for everyone, and next to it every client group
+that floods by itself gets a level **of its own**, so that nobody else is challenged
+because of it.
 
 | Key          | Type     | Default | Validation | Meaning |
 |--------------|----------|---------|------------|---------|
 | `window`     | duration | `10s`   | whole seconds, 1s–300s | Length of the sliding window (1-second buckets) the rates are averaged over. |
 | `cooldown`   | duration | `5m`    | whole seconds, 1s–24h | How long the current level must stay calm before it drops by one. Each further step down needs another full cooldown plus one tick (see below). |
 | `hysteresis` | number   | `0.7`   | `0 < hysteresis ≤ 1` | Factor of the calm rule below: a rate counts as calm when it is below `hysteresis ×` its threshold. |
+| `source_share` | number or null | `0.25` | `0 < source_share ≤ 0.5`, or `null` to turn it off | The share of a threshold at which one client group gets a level of its own. With the default levels that is 50 requests/s or 7.5 upstream `404`s/s for level 1 and 200 requests/s for level 2, on average over the window (so 500 requests or 75 `404`s at once). `null`: only all traffic together is measured, as in v0.1, and one client can raise the level for everyone. See [Client groups](#client-groups). |
 | `max_bits`   | integer  | `22`    | 8–32 | Upper limit for every `bits` value, global and per route. |
 | `levels`     | list     | two levels, below | 1–8 entries; `bits` strictly increasing | Level 1 is the first entry, level 2 the second, and so on. |
 
@@ -153,7 +169,11 @@ Behaviour (full definition in `src/adaptive.rs`):
   (including suspicious paths under a `pass` prefix that no other route matches)
   and requests on `challenge` routes. Requests on `pass` and `ratelimit` routes,
   and their upstream responses, are not counted at all, so bulk webhook or API
-  traffic never triggers page challenges.
+  traffic never triggers page challenges. Neither are the requests of allowlisted
+  clients, which the gate never stops.
+* The **shared level** is computed from the events of client groups that have no level
+  of their own (see [Client groups](#client-groups)); with `source_share: null`, from
+  all of them.
 * A level is **triggered** when any of its thresholds is reached. The engine jumps
   straight to the highest triggered level at the next one-second tick.
 * A level is **calm** when both hold:
@@ -176,25 +196,105 @@ Behaviour (full definition in `src/adaptive.rs`):
   starts again at the next tick, so each step down takes one `cooldown` plus one
   tick: with the defaults, level 2 is back at 0 about 10 minutes after traffic
   becomes calm.
-* The engine works in one-second ticks: rates, levels and the calm timer only change
-  at a tick. The metrics that the admin endpoint `/status` reports are those of the
-  last tick, so they can be up to one second old.
+* The engine works in one-second ticks: rates, the shared level and the calm timers
+  only change at a tick (a group's own level also rises in between, see below). The
+  metrics that the admin endpoint `/status` reports are those of the last tick, so
+  they can be up to one second old.
+
+#### Client groups
+
+A **client group** is an IPv4 client's `cookie.ipv4_prefix` block (a /24 by default) or
+an IPv6 client's network of `limits.ipv6_concurrency_prefix` bits (a /48 by default).
+With a `source_share`, every engine also measures each group by itself, against its own
+levels with every threshold multiplied by `source_share`:
+
+* A group that reaches such a threshold gets a **level of its own, at once**: the
+  request that crosses the line is the first one that needs a token, without waiting
+  for the next tick. Only this group is challenged, with the difficulty of its level.
+* What a group sends while it has a level of its own does not count towards the shared
+  level of that engine; what it sent before does, in full. So the shared level sees
+  everything that got past the gates of single groups, and nothing that they already
+  deal with.
+* A group's rates are moving averages: they rise with a burst as those of the window do
+  (500 requests at once are 50 per second with a window of 10 seconds), settle at the
+  same value, and fade out gradually instead of leaving the window all at once.
+* A group's level falls by the same rules as the shared one, with the scaled
+  thresholds: with the defaults, level 1 ends 5 minutes after the group has fallen
+  below 35 requests and 5.25 upstream `404`s per second.
+* A request has to meet the highest of the levels that concern it: the shared level and
+  its group's own, in the global engine and in the engine of its route.
+* At startup powgate logs from which rates on a group gets a level of its own. Later it
+  logs the groups that do as a warning, at most one line per engine and second: how many
+  there are, and up to three of them as networks (`203.0.113.0/24`) with their rates.
+  `/status` only shows numbers: `counted` holds the rates that the shared level is
+  computed from, next to the totals, and `sources` how many groups are `tracked` and
+  `gated` (PROTOCOL.md §7.9).
+
+One group alone, whatever it sends, can therefore neither raise the shared level nor,
+as long as `source_share` is at most half of `hysteresis`, keep it up. It contributes less
+than `2 × source_share` of a threshold: with the defaults fewer than 95 of the 200
+requests per second and 15 of the 30 upstream `404`s per second.
 
 Known effects:
 
+* **Leave room above normal traffic.** What one group can contribute comes on top of
+  what everyone else sends. On a site whose ordinary traffic already reaches half of a
+  threshold, one group can still tip the balance. Set the thresholds to at least twice
+  your normal peak, and on a small site no lower than a single page view needs (see
+  "Low thresholds challenge ordinary visitors" below).
+* **Several groups together can still raise the shared level.** Groups that each stay
+  just below their own threshold look like many ordinary visitors, and so does the
+  first burst of groups that start to flood at the same moment: with the defaults, three
+  to five groups are enough to raise the shared level, and two or three to keep it up.
+  Groups that flood on are soon gated by themselves, and the shared level then falls
+  after `cooldown`. A smaller `source_share` takes more groups, but gates ordinary ones
+  sooner.
+* **Everyone in a group shares its level.** Visitors in the same network as a flooder are
+  challenged with it.
+* **A large group is not a flood, but looks like one.** An office, a campus, a carrier's
+  NAT, or every visitor if `trusted_proxies` misses the front proxy, is now challenged
+  at a quarter of the traffic that used to raise the level: from 50 requests per second
+  or a burst of 500 on. Five people who open a page with 100 files at the same moment
+  get there. If that happens (the log names the network), put a network you know into
+  `allowlist`, raise the thresholds or `source_share` (up to 0.5), or set
+  `source_share: null`. Fix `trusted_proxies` if the network is that of your proxy.
+* **A full table brings the old behaviour back.** While an engine measures
+  `limits.max_keys` groups, further ones are only counted together, so one of them can
+  raise the shared level.
+* **Low thresholds challenge ordinary visitors.** Most groups are a single visitor, and
+  a browser can need 100 requests or more to open one page. A group that was silent
+  before reaches its line with `source_share × rps × window` requests at once. With
+  `rps: 20` and the default `source_share` and `window` that is 50: one visitor who
+  opens one page with 80 files gets 32 of these 81 requests refused, in the middle of
+  the page (in v0.1: none). Rule of thumb for the whole site with these defaults: no
+  `rps` below 40, which puts the line at 100 requests. powgate logs the numbers of every
+  engine at startup, and it warns there and with `--check-config` if the line of the
+  global levels is below 100. Then raise `rps`, `window` or `source_share`, or set
+  `source_share: null`.
+* **Very low thresholds gate at the first request.** If the same product,
+  `source_share × threshold × window`, is 1 or less (a threshold of 0.4 per second with
+  the defaults), the very first event crosses the line: every group is challenged from
+  its first request on, or after its first `404`. As such a `404` does not count towards
+  the shared level, a scan from ever new networks does not raise it either. powgate warns
+  about this too, also for the levels of routes.
+* **A scan from ever new networks counts for less than it is.** Whether a request ends
+  in a `404` is only known afterwards. When a group's `404`s close its gate, those of
+  its requests that are already on their way still reach the application, but no longer
+  count towards the shared level. A scanner that keeps switching to fresh networks and
+  sends many requests in parallel (`limits.per_block_in_flight`, 256, at most) can
+  therefore cause about 100 upstream `404`s per second with the defaults before the
+  shared level rises at 30 counted ones.
 * A 404 scanner that the gate is absorbing on a level that also has an `rps`
   threshold causes no 404s while it is gated, so the level can drop after
   `cooldown`. It re-triggers within about one `window`, so the scanner gets roughly
   one window of passthrough per cooldown.
-* On a busy route, a level with only `not_found_per_sec` can be held up by the
-  gating of new visitors (each is refused once before solving). Give such a level
-  an `rps` threshold as well.
-* Escalation happens at the one-second ticks, so a burst that arrives before the
-  next tick reaches the application, and a pulsing attack gets through briefly at
-  the start of every pulse that follows a drop of the level.
-* The engines count all challenge-action traffic together, not per source: one
-  client that sends enough requests can raise the level, or keep it raised, for
-  every visitor. Attributing traffic to sources is on the roadmap.
+* A level with only `not_found_per_sec` can be held up by the gating of new visitors on
+  a busy route (each is refused once before solving), and by a single group that keeps
+  sending requests while it is refused: these cause no `404`s, so the group gets no
+  level of its own. Give such a level an `rps` threshold as well.
+* The shared level rises at the one-second ticks, so a burst from many groups that
+  arrives before the next tick reaches the application, and a pulsing attack gets
+  through briefly at the start of every pulse that follows a drop of the level.
 * Upgraded (WebSocket) connections opened before the level rose stay open while
   they carry traffic; `timeouts.tunnel_idle` closes idle ones.
 
@@ -225,10 +325,14 @@ matches it, or the `challenge` action. Paths with non-ASCII characters therefore
 never match a `pass` route.
 
 A route `adaptive` block accepts `levels` (required, same rules as above, `bits` at
-most the global `max_bits`) and optionally `window`, `cooldown` and `hysteresis`,
-which default to the global values. `max_bits` cannot be set per route. The route's
-engine only counts requests matched to that route. For such a request the required
-difficulty is the larger of the global engine's and the route engine's.
+most the global `max_bits`) and optionally `window`, `cooldown`, `hysteresis` and
+`source_share`, which default to the global values (`source_share: null` turns it off for
+this route). `max_bits` cannot be set per route. The route's engine only counts
+requests matched to that route, and measures client groups by itself: one that floods
+only this route is challenged only there. For a request on the route the required
+difficulty is the larger of the global engine's and the route engine's. Route levels
+usually have low thresholds, and a single group reaches `source_share` of them soon: with
+`rps: 30`, at 7.5 requests per second or 75 at once.
 
 Callbacks that arrive without a browser (OAuth redirects handled by servers, payment
 webhooks, health checks) should be `pass` routes.

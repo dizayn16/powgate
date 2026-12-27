@@ -11,6 +11,7 @@ use super::state::State;
 use crate::clientip::{
     self, ClientContext, ContextError, IpBlock, Scheme, client_ip, normalize_ip,
 };
+use crate::config::Config;
 
 /// The client of one request.
 #[derive(Clone, Copy, Debug)]
@@ -23,10 +24,11 @@ pub(crate) struct Visitor {
     pub(crate) ip: IpAddr,
     /// The client's IP block (cookie prefixes).
     pub(crate) block: IpBlock,
-    /// The group whose places `limits.per_block_in_flight` and
-    /// `limits.per_block_tunnels` count: the IPv4 block of `cookie.ipv4_prefix`, or
-    /// the IPv6 block of `limits.ipv6_concurrency_prefix` (wider than a /64, which a
-    /// single allocation holds by the thousands).
+    /// The client group, whose places `limits.per_block_in_flight` and
+    /// `limits.per_block_tunnels` count, and which the adaptive engines measure as one
+    /// source: the IPv4 block of `cookie.ipv4_prefix`, or the IPv6 block of
+    /// `limits.ipv6_concurrency_prefix` (wider than a /64, which a single allocation
+    /// holds by the thousands). [`client_group`] turns the key back into the network.
     pub(crate) concurrency_key: u128,
 }
 
@@ -76,6 +78,15 @@ impl Visitor {
             first(headers, &USER_AGENT),
         )
     }
+}
+
+/// The network of the client group with the given [`Visitor::concurrency_key`].
+pub(crate) fn client_group(config: &Config, concurrency_key: u128) -> IpBlock {
+    IpBlock::from_key(
+        concurrency_key,
+        config.cookie.ipv4_prefix,
+        config.limits.ipv6_concurrency_prefix,
+    )
 }
 
 /// The authority of an absolute-form target without its user information
