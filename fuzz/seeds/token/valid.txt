@@ -1,0 +1,6 @@
+now 1767226000
+host App.Example:8443
+agent Mozilla/5.0
+ip 203.0.113.77
+mint 1767227400 16
+cookie theme=dark; powgate=$1; lang=tr

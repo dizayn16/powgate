@@ -489,9 +489,10 @@ same path, so the two kinds of route match differently:
   it.
 
 **Order.** Routes are tried in order and the first match wins, so list specific
-routes before broad ones. `--check-config` rejects a table in which a route could
-never match, or in which a `pass` route would forward, unchecked, another spelling
-of a later route's paths:
+routes before broad ones. `--check-config` rejects a table in which an earlier route
+hides a later one, or in which a `pass` route would forward, unchecked, another
+spelling of a later route's paths
+([the exact rules](docs/CONFIG.md#cross-key-rules)):
 
 ```yaml
 routes:   # rejected: /api/ is tried first and takes /api/hooks/x

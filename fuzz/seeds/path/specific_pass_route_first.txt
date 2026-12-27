@@ -1,0 +1,3 @@
+/webhooks/github/push
+pass /webhooks/github
+challenge /webhooks/

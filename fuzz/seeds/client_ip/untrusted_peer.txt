@@ -1,0 +1,6 @@
+peer 203.0.113.9
+trust 127.0.0.1/32
+xff 127.0.0.1
+xfh admin.example
+xfp https
+host app.example

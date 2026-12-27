@@ -1,0 +1,4 @@
+upstream: "http://127.0.0.1:3000"
+routes:
+  - { prefix: "/Webhooks/", action: pass }
+  - { prefix: "/webhooks/admin", action: challenge }

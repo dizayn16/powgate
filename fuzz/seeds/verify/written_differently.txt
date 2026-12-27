@@ -1,0 +1,6 @@
+now 1767225700
+content-type Application/JSON ; charset=utf-8
+
+{ "nonces": ["$n0", "$n1", "$n2", "$n3"],
+  "seed": "$seed", "rand": "$rand",
+  "bits": $bits, "ts": $ts, "\u0076": 1 }

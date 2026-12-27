@@ -1,0 +1,3 @@
+/%u0061pi/%c0%ae%c0%ae/%c1%a1dmin
+ratelimit /api/
+challenge /admin

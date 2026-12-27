@@ -1,0 +1,39 @@
+# Every value at its lowest. Keep it that way: the target recognizes this file by the
+# length of the cookie name, and checks that it is accepted.
+listen: "0.0.0.0:0"
+upstream: "http://h:1"
+admin_listen: "127.0.0.0:0"
+trusted_proxies: ["0.0.0.0/0", "::/0"]
+cookie: { name: "n", ttl: 60s, ipv4_prefix: 8, ipv6_prefix: 16 }
+challenge: { ttl: 30s }
+limits:
+  per_token_rps: 1
+  per_token_burst: 1
+  per_block_rps: 1
+  per_block_burst: 1
+  verify_per_ip_per_min: 1
+  max_keys: 1
+  max_connections: 1
+  per_block_in_flight: 1
+  max_tunnels: 1
+  per_block_tunnels: 1
+  ipv6_concurrency_prefix: 32
+adaptive:
+  window: 1s
+  cooldown: 1s
+  hysteresis: 0.1
+  source_share: 0.1
+  max_bits: 8
+  levels:
+    - { bits: 8, rps: 0.1 }
+path_normalization: { strip_prefixes: [] }
+routes:
+  - { prefix: "/", action: ratelimit, per_ip_rps: 1, burst: 1 }
+timeouts:
+  header_read: 1s
+  upstream: 1s
+  upload_min_rate: 1
+  upload: 1s
+  idle: 1s
+  write_stall: 1000ms
+  tunnel_idle: 1s

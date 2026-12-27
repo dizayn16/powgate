@@ -1,0 +1,2 @@
+/%20api%20./x::$DATA
+ratelimit /api/

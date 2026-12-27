@@ -1,0 +1,6 @@
+now 1767226000
+name __Host-powgate
+host app.example
+ip 2001:db8:abcd:12::1
+mint 1767227400 20
+cookie powgate=$1; __Host-powgate=$1

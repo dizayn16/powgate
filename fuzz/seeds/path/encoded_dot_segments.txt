@@ -1,0 +1,4 @@
+/webhooks/%2e%2e/admin
+pass /webhooks/
+ratelimit /api/
+challenge /admin

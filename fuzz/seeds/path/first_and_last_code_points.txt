@@ -1,0 +1,1 @@
+/%u007f/%u0080/%u07ff/%u0800/%ud7ff/%ud800/%udfff/%ue000/%uffff

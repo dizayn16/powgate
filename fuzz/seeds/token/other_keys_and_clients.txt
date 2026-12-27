@@ -1,0 +1,9 @@
+now 1767226000
+host app.example
+agent curl/8
+forge 1767227400 16
+rekey 1767227400 16
+stray 1767227400 16
+rehost 1767227400 16
+reagent 1767227400 16
+cookie powgate=$1; powgate=$2; powgate=$3; powgate=$4; powgate=$5

@@ -1,0 +1,67 @@
+# Every value at its highest. Keep it that way: the target recognizes this file by the
+# length of the cookie name, and checks that it is accepted.
+listen: "255.255.255.255:65535"
+upstream: "http://hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh:65535"
+admin_listen: "127.255.255.255:65535"
+trusted_proxies: ["255.255.255.255/32", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128"]
+cookie:
+  name: nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+  ttl: 604800s
+  ipv4_prefix: 32
+  ipv6_prefix: 128
+challenge: { ttl: 3600s }
+limits:
+  per_token_rps: 1000000
+  per_token_burst: 1000000
+  per_block_rps: 1000000
+  per_block_burst: 1000000
+  verify_per_ip_per_min: 1000000
+  max_keys: 10000000
+  max_connections: 1000000
+  per_block_in_flight: 1000000
+  max_tunnels: 1000000
+  per_block_tunnels: 1000000
+  ipv6_concurrency_prefix: 64
+adaptive:
+  window: 300s
+  cooldown: 86400s
+  hysteresis: 1
+  source_share: 0.5
+  max_bits: 32
+  levels:
+    - { bits: 25, rps: 1 }
+    - { bits: 26, rps: 1 }
+    - { bits: 27, rps: 1 }
+    - { bits: 28, rps: 1 }
+    - { bits: 29, rps: 1 }
+    - { bits: 30, rps: 1 }
+    - { bits: 31, rps: 1 }
+    - { bits: 32, rps: 1 }
+path_normalization:
+  strip_prefixes:
+    - "/!~sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss"
+    - "/a"
+    - "/b"
+    - "/c"
+    - "/d"
+    - "/e"
+    - "/f"
+    - "/g"
+    - "/h"
+    - "/i"
+    - "/j"
+    - "/k"
+    - "/l"
+    - "/m"
+    - "/n"
+    - "/o"
+routes:
+  - { prefix: "/!~ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp", action: ratelimit, per_ip_rps: 1000000, burst: 1000000 }
+timeouts:
+  header_read: 300s
+  upstream: 3600s
+  upload_min_rate: 1000000000
+  upload: 086400000ms
+  idle: 3600s
+  write_stall: 3600000ms
+  tunnel_idle: 86400s

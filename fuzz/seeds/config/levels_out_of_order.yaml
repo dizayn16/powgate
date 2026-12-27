@@ -1,0 +1,5 @@
+upstream: "http://127.0.0.1:3000"
+adaptive:
+  levels:
+    - { bits: 20, rps: 100 }
+    - { bits: 16, rps: 800 }

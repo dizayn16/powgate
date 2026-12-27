@@ -1,0 +1,4 @@
+peer 2001:db8::1
+trust 2001:db8::/32
+trust ::/1
+xff 9000::1	,	2001:db8:ffff::2

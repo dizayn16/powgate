@@ -1,0 +1,3 @@
+/webhooks/github
+pass /webhooks/
+challenge /admin/
