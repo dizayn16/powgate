@@ -62,9 +62,14 @@ pub struct Config {
     pub listen: SocketAddr,
     /// The single upstream origin (plain HTTP in v0.1). Required.
     pub upstream: Upstream,
-    /// Address of the admin listener (`/healthz`, `/status`, `PUT /mode`), or
+    /// Address of the admin listener (`/healthz`, `/status`, `/metrics`, `PUT /mode`), or
     /// `None` to disable it (the default). Always a loopback address.
     pub admin_listen: Option<SocketAddr>,
+    /// Address of the listener that serves only `/metrics` and `/healthz`, to whoever can
+    /// connect, or `None` for no such listener (the default). Any address: a Prometheus
+    /// or a probe in another container cannot reach the loopback address of
+    /// `admin_listen`.
+    pub metrics_listen: Option<SocketAddr>,
     /// Peers whose `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto`
     /// headers are believed. Default `127.0.0.1/32` and `::1/128`. Networks are
     /// canonical (host bits zero) and never IPv4-mapped IPv6.
@@ -280,7 +285,7 @@ pub struct LimitsConfig {
     /// range 1..=10 000 000.
     pub max_keys: NonZeroUsize,
     /// Most connections the proxy listener serves at once (upgraded connections
-    /// included; the admin listener is not counted). At the limit powgate stops
+    /// included; the other listeners are not counted). At the limit powgate stops
     /// accepting until a connection closes. Default 4096, range 1..=1 000 000.
     pub max_connections: NonZeroUsize,
     /// Most forwarded requests of one IP block in flight at once, from forwarding
@@ -929,7 +934,7 @@ fn yaml_options() -> serde_saphyr::Options {
 /// A YAML key that is absent, explicitly null (`~`, `null` or no value), or set.
 ///
 /// Every raw field uses this type, so that the validation decides what null
-/// means: only `admin_listen`, `secret_file`, `limits.per_block_rps`,
+/// means: only `admin_listen`, `metrics_listen`, `secret_file`, `limits.per_block_rps`,
 /// `limits.per_block_burst`, `adaptive.source_share` (global and per route),
 /// `timeouts.upload_min_rate` and `timeouts.upload` accept it (their documented type
 /// includes null).
@@ -982,6 +987,7 @@ struct RawConfig {
     listen: Slot<String>,
     upstream: Slot<String>,
     admin_listen: Slot<String>,
+    metrics_listen: Slot<String>,
     trusted_proxies: Slot<Vec<String>>,
     secret_file: Slot<String>,
     mode: Slot<String>,
@@ -1531,6 +1537,19 @@ impl RawConfig {
             }
             None => None,
         };
+        let metrics_listen = match self.metrics_listen.nullable() {
+            Some(text) => {
+                let addr = socket_addr("metrics_listen", &text)?;
+                for (key, other) in [("listen", Some(listen)), ("admin_listen", admin_listen)] {
+                    if other == Some(addr) && addr.port() != 0 {
+                        let message = format!("must differ from {key}");
+                        return Err(invalid("metrics_listen", message));
+                    }
+                }
+                Some(addr)
+            }
+            None => None,
+        };
         let trusted_proxies = match self.trusted_proxies.value("trusted_proxies")? {
             Some(list) => networks("trusted_proxies", list, MAX_TRUSTED_PROXIES)?,
             None => default_trusted_proxies(),
@@ -1566,6 +1585,7 @@ impl RawConfig {
             listen,
             upstream,
             admin_listen,
+            metrics_listen,
             trusted_proxies,
             secret_file,
             mode,
@@ -2369,6 +2389,7 @@ mod tests {
             }
         );
         assert_eq!(config.admin_listen, Some("127.0.0.1:9090".parse().unwrap()));
+        assert_eq!(config.metrics_listen, None);
         assert_eq!(config.trusted_proxies, default_trusted_proxies());
         assert_eq!(
             config.secret_file,
@@ -2420,6 +2441,7 @@ mod tests {
         let config = parse(UPSTREAM);
         assert_eq!(config.listen, DEFAULT_LISTEN);
         assert_eq!(config.admin_listen, None);
+        assert_eq!(config.metrics_listen, None);
         assert_eq!(config.trusted_proxies, default_trusted_proxies());
         assert_eq!(config.secret_file, None);
         assert_eq!(config.mode, Mode::Auto);
@@ -2501,6 +2523,8 @@ mod tests {
     fn null_is_only_accepted_where_documented() {
         for extra in ["admin_listen: ~", "admin_listen: null", "admin_listen:"] {
             assert_eq!(parse(&with(extra)).admin_listen, None, "{extra}");
+            let extra = extra.replace("admin", "metrics");
+            assert_eq!(parse(&with(&extra)).metrics_listen, None, "{extra}");
         }
         assert_eq!(parse(&with("secret_file: ~")).secret_file, None);
         assert_eq!(
@@ -3021,6 +3045,48 @@ mod tests {
     }
 
     #[test]
+    fn metrics_listen_may_be_any_address_of_its_own() {
+        for address in [
+            "0.0.0.0:9091",
+            "\"[::]:9091\"",
+            "10.0.0.5:9091",
+            "127.0.0.1:9091",
+        ] {
+            let config = parse(&with(&format!("metrics_listen: {address}")));
+            let expected = address.trim_matches('"').parse().unwrap();
+            assert_eq!(config.metrics_listen, Some(expected));
+            // It does not turn the admin API on.
+            assert_eq!(config.admin_listen, None);
+        }
+        for address in ["localhost:9091", "9091", "0.0.0.0", "\"\""] {
+            rejects(
+                &with(&format!("metrics_listen: {address}")),
+                "metrics_listen",
+            );
+        }
+        // Not the address of another listener, default or not; the port alone may be.
+        for (listeners, other) in [
+            ("metrics_listen: 127.0.0.1:8080", "listen"),
+            ("listen: 0.0.0.0:80\nmetrics_listen: 0.0.0.0:80", "listen"),
+            (
+                "admin_listen: 127.0.0.1:9090\nmetrics_listen: 127.0.0.1:9090",
+                "admin_listen",
+            ),
+        ] {
+            let yaml = with(listeners);
+            rejects(&yaml, "metrics_listen");
+            let error = Config::from_yaml_str(&yaml).unwrap_err().to_string();
+            assert_eq!(error, format!("metrics_listen: must differ from {other}"));
+        }
+        for listeners in [
+            "listen: 127.0.0.1:0\nadmin_listen: 127.0.0.1:0\nmetrics_listen: 127.0.0.1:0",
+            "listen: 10.0.0.5:8080\nmetrics_listen: 127.0.0.1:8080",
+        ] {
+            parse(&with(listeners));
+        }
+    }
+
+    #[test]
     fn network_entries() {
         for (text, expected) in [
             ("10.0.0.0/8", "10.0.0.0/8"),
@@ -3120,12 +3186,22 @@ mod tests {
     fn mode_values() {
         for (text, mode) in [
             ("off", Mode::Off),
+            ("observe", Mode::Observe),
             ("auto", Mode::Auto),
             ("always", Mode::Always),
         ] {
             assert_eq!(parse(&with(&format!("mode: {text}"))).mode, mode);
         }
-        for text in ["Off", "AUTO", "on", "false", "\"auto \"", "\"\"", "1"] {
+        for text in [
+            "Off",
+            "AUTO",
+            "Observe",
+            "on",
+            "false",
+            "\"auto \"",
+            "\"\"",
+            "1",
+        ] {
             rejects(&with(&format!("mode: {text}")), "mode");
         }
     }
@@ -4191,8 +4267,8 @@ mod tests {
         #[test]
         fn yaml_with_arbitrary_values_never_panics(
             key in prop::sample::select(vec![
-                "listen", "upstream", "admin_listen", "mode", "cookie", "routes",
-                "trusted_proxies", "limits", "adaptive", "timeouts",
+                "listen", "upstream", "admin_listen", "metrics_listen", "mode", "cookie",
+                "routes", "trusted_proxies", "limits", "adaptive", "timeouts",
             ]),
             value in "[ -~]{0,40}",
         ) {

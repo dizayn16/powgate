@@ -27,7 +27,8 @@ trusted_proxies:
 # makes every visitor pass the browser check again.
 
 # auto: the gate closes when the traffic looks like an attack, and opens again by itself.
-# off: it never closes. always: it never opens.
+# off: it never closes. always: it never opens. observe: it never closes, but powgate counts
+# what auto would have stopped.
 mode: auto
 
 adaptive:

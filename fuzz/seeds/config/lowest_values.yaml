@@ -3,6 +3,8 @@
 listen: "0.0.0.0:0"
 upstream: "http://h:1"
 admin_listen: "127.0.0.0:0"
+metrics_listen: "0.0.0.0:0"  # like listen, which is allowed because the port is 0
+mode: observe
 trusted_proxies: ["0.0.0.0/0", "::/0"]
 cookie: { name: "n", ttl: 60s, ipv4_prefix: 8, ipv6_prefix: 16 }
 challenge: { ttl: 30s }

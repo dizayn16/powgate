@@ -557,15 +557,15 @@ asset: `405` with `Allow: GET, HEAD` and `{"error":"method_not_allowed"}`. The p
 templates (`assets/challenge.html`, `assets/blocked.html`) are not served as files.
 
 Whenever the server needs a client context (the verify endpoint, and `challenge`
-routes at level ≥ 1) and cannot form one (§3.2), it answers `400` with
-`{"error":"bad_request"}`.
+routes at level ≥ 1 except in mode `observe`, §7.4) and cannot form one (§3.2), it
+answers `400` with `{"error":"bad_request"}`.
 
 Outside `/.powgate/`, a request in asterisk form (`OPTIONS *`), which has no path to
 route, and every `CONNECT` request also get `400` with `{"error":"bad_request"}`,
 before the route is looked up: they are neither forwarded nor counted by the
 adaptive engines. So does a path longer than 8 KiB (8192 bytes; the query does not
 count), with `414` and `{"error":"uri_too_long"}`, which bounds the work of route
-matching (§7.6). On both listeners, a request head larger than 64 KiB or with more
+matching (§7.6). On every listener, a request head larger than 64 KiB or with more
 than 100 header lines gets `431 Request Header Fields Too Large`, without a body,
 before any rule of this section.
 
@@ -649,6 +649,16 @@ the cap, which is why it applies only in row 5: on `challenge` routes, at `L ≥
 to verified traffic. No other row consumes rate-limit quota. No request header ever
 grants access: `Accept`, `Sec-Fetch-*` and `User-Agent` only choose between rows 6
 and 7 and between HTML and JSON bodies (§7.7), or enter the context.
+
+**Mode `observe`** is a dry run of mode `auto`. `L`, `B` and the matching row are found
+as in `auto`, but rows 5 to 7 all mean `Pass`: the request is forwarded as at `L = 0`, no
+limiter for verified traffic is consulted, and what would have been the answer of row 6
+or 7 is only counted (§7.9), not reported to the adaptive engines. A request for which no
+client context can be formed (§7.1) is treated as one without a token. `ratelimit` routes,
+the caps below and the verify endpoint work as in every mode.
+
+The mode can change at any time (§7.9). It is read once per request, so that a request is
+treated either as in the old mode or as in the new one.
 
 **Requests in flight.** A request that is to be forwarded (rows 1, 3 and 4, and rows
 2 and 5 once the limiter has admitted it, which spends its quota) first takes one
@@ -1009,10 +1019,10 @@ plain request, without `Upgrade` and the headers that `Connection` names (such a
 `HTTP2-Settings`), because an HTTP/2 connection through powgate would carry
 requests that the gate never sees.
 
-### 7.9 Admin API
+### 7.9 Admin API and metrics
 
-Served only on `admin_listen`, which is unset (disabled) by default and must be a
-loopback address. There is no authentication: the `Host` check below only stops
+The admin API is served only on `admin_listen`, which is unset (disabled) by default and
+must be a loopback address. There is no authentication: the `Host` check below only stops
 web pages that use DNS rebinding, so every local process can use the API, and so can
 a server-side request forgery (SSRF) bug in another service on the same machine.
 Connections to it do not count against `limits.max_connections` (§7.10).
@@ -1028,8 +1038,9 @@ switching protection off. Vectors: `admin_host_cases`.
 | Request                         | Response                                                                           |
 |---------------------------------|------------------------------------------------------------------------------------|
 | `GET /healthz`, `HEAD /healthz` | `200`, `text/plain; charset=utf-8`, `Cache-Control: no-store`, body `ok\n`         |
-| `GET /status`, `HEAD /status`   | `200`, `application/json`, `Cache-Control: no-store`: `version`, `uptime_secs`, `mode`; the global engine (`global`) and every route engine (`routes`), see below; limiter statistics (`limiters`); and `connections`: `open` and `max` (connections of the proxy listener, `limits.max_connections`), `tunnels` and `max_tunnels`, `requests_in_flight` and `blocks_in_flight` (forwarded requests in flight and the IP blocks they come from). Informational; the shape may change before 1.0 |
-| `PUT /mode`                     | a body of at most 64 bytes, received within `timeouts.header_read`: `off`, `auto` or `always`, case-sensitive, surrounding ASCII whitespace ignored, whatever the `Content-Type`. `204`, effective immediately but not saved (a restart uses `mode` from the configuration); a change of mode is logged at `warn`. Any other body: `400 {"error":"bad_request"}` |
+| `GET /status`, `HEAD /status`   | `200`, `application/json`, `Cache-Control: no-store`: `version`, `uptime_secs`, `mode`; `would_refuse`: `navigation` and `other`, the requests since the start that the gate would have refused if the mode had been `auto` and not `observe` (rows 6 and 7 of §7.4); the global engine (`global`) and every route engine (`routes`), see below; limiter statistics (`limiters`); and `connections`: `open` and `max` (connections of the proxy listener, `limits.max_connections`), `tunnels` and `max_tunnels`, `requests_in_flight` and `blocks_in_flight` (forwarded requests in flight and the IP blocks they come from). Informational; the shape may change before 1.0 |
+| `GET /metrics`, `HEAD /metrics` | `200`, `text/plain; version=0.0.4; charset=utf-8`, `Cache-Control: no-store`: the metrics below |
+| `PUT /mode`                     | a body of at most 64 bytes, received within `timeouts.header_read`: `off`, `observe`, `auto` or `always`, case-sensitive, surrounding ASCII whitespace ignored, whatever the `Content-Type`. `204`, effective immediately but not saved (a restart uses `mode` from the configuration); a change of mode is logged at `warn`. Any other body: `400 {"error":"bad_request"}` |
 
 An engine in `/status` has these fields. Rates are per second, averaged over the
 engine's window, as of its last one-second tick.
@@ -1041,7 +1052,7 @@ engine's window, as of its last one-second tick.
 | `counted` | an object with the same three rates for the part that the shared level is computed from: without what client groups with a level of their own have sent (§7.4) |
 | `sources` | an object about client groups: `tracked`, how many are measured by themselves at the moment (at most `limits.max_keys`); `gated`, how many had a level of their own at the last tick; `untracked_hits`, how many events since the start came from a group that found the table full and therefore only counted together with everyone else's. All 0 if `adaptive.source_share` is `null` |
 | `calm_for_secs` | since when the shared level has been calm, or `null` |
-| `required` | `level` and `bits` that a request must meet with the mode applied, unless its group's own level asks for more |
+| `required` | `level` and `bits` that a request must meet with the mode applied, unless its group's own level asks for more; 0 in the modes `off` and `observe` |
 | `index`, `prefix` | only in `routes`: the route's position and prefix |
 
 `/status` names no client networks; those of groups that get a level of their own are
@@ -1050,11 +1061,73 @@ only logged.
 A `HEAD` request gets the status and headers without a body. Other paths: `404`;
 other methods on these paths: `405` with `Allow`.
 
+**Metrics listener.** `metrics_listen`, unset by default, may be any address. It serves
+`GET` and `HEAD` of `/metrics` and `/healthz` with the answers above, and nothing else of
+the admin API: `405` with `Allow: GET, HEAD` for other methods on these two paths, `404`
+for every other path. It does not check the `Host`, because a scraper asks for the name
+under which it knows powgate, and nothing can be changed here. It has no authentication:
+whoever can connect can read the numbers below, the prefixes of the routes with engines
+of their own, and the mode.
+
+**Metrics.** `/metrics` is in the Prometheus text format, version 0.0.4. The values of the
+labels come from the fixed sets below and from the configuration, never from a request,
+and every series exists from the start. A text is served for up to 250 ms before a new
+one is rendered. The metrics may change before 1.0.
+
+| Metric | Type | Labels and meaning |
+|--------|------|--------------------|
+| `powgate_build_info` | gauge | `version`; always 1 |
+| `powgate_start_time_seconds` | gauge | when powgate started, in unix seconds |
+| `powgate_mode` | gauge | `mode`: `off`, `observe`, `auto`, `always`; 1 for the current one, 0 for the others |
+| `powgate_requests_total` | counter | requests on non-reserved paths by `action` and `outcome`, see below |
+| `powgate_would_refuse_total` | counter | `kind`: `navigation`, `other`; requests that the gate would have refused if the mode had been `auto` and not `observe` (rows 6 and 7 of §7.4) |
+| `powgate_verifications_total` | counter | requests to the verify endpoint by `result`: `ok`, the error codes of §5.4 (`bad_request`, `expired`, `context_mismatch`, `invalid_solution`, `rate_limited`, `method_not_allowed`), `internal_error`, and `aborted` if the connection was closed before there was an answer |
+| `powgate_upstream_responses_total` | counter | `class`: `1xx` to `5xx`; answers of the upstream that were passed on. `1xx` is only `101`, and a status above 599 counts as `5xx` |
+| `powgate_upstream_errors_total` | counter | `reason`: `connect` (no connection), `invalid_response` (the connection broke before there was a complete response head, or the answer was not valid, such as a `101` to a request that is no upgrade; both reasons `502`), `timeout` (`504`); requests that got no usable answer from the upstream |
+| `powgate_protection_level` | gauge | per engine: the shared level, whatever the mode |
+| `powgate_engine_rate` | gauge | per engine: events per second over the window by `kind`: `requests`, `not_found`, `gated`, and `scope`: `total`, or `counted` for the part that the shared level is computed from |
+| `powgate_sources_tracked`, `powgate_sources_gated` | gauge | per engine: client groups that are measured by themselves, and those that had a level of their own at the last tick |
+| `powgate_untracked_events_total` | counter | per engine: events of client groups that found the table full |
+| `powgate_connections`, `powgate_connections_limit` | gauge | open connections of the proxy listener, and `limits.max_connections` |
+| `powgate_tunnels`, `powgate_tunnels_limit`, `powgate_tunnels_per_group_limit` | gauge | open tunnels (§7.8), `limits.max_tunnels` and `limits.per_block_tunnels` |
+| `powgate_requests_in_flight`, `powgate_requests_in_flight_per_group_limit` | gauge | forwarded requests in flight (§7.4), and `limits.per_block_in_flight` |
+| `powgate_limiter_keys` | gauge | `limiter`: `per_token`, `per_block`, `verify`, `route` (all `ratelimit` routes together); keys held |
+| `powgate_limiter_overflow_total` | counter | checks against the shared bucket of a limiter that is full |
+
+*Per engine* means the labels `engine="global"`, or `engine="route"` with `route` (the
+prefix as configured) and `index` (the position of the route), for every route with an
+engine of its own. The numbers are those of `/status`.
+
+Every request on a non-reserved path counts exactly once in `powgate_requests_total`,
+when its answer is ready or when it is clear that there will be none. `action` is the
+action of its route, `challenge` also for a request that matches no route, or `none` if
+the request ended before a route was looked up: it was refused (§7.1), or its client was
+already gone. `outcome` is one of these:
+
+| `outcome` | Meaning |
+|-----------|---------|
+| `forwarded` | the upstream answered, whatever the status, and the answer was passed on; also an upgrade |
+| `challenged`, `challenge_required` | refused by the gate: the challenge page (row 6 of §7.4), `429 challenge_required` (row 7) |
+| `rate_limited`, `in_flight_limited` | `429 rate_limited` from a rate limiter, or because the client group had no place left for a request in flight |
+| `too_many_tunnels` | `503 too_many_tunnels` |
+| `bad_request`, `uri_too_long` | `400`, `414` (§7.1) |
+| `request_timeout` | `408`, the client's request body was too slow (§7.8) |
+| `bad_gateway`, `gateway_timeout` | `502`, `504` (§7.8); `powgate_upstream_errors_total` has the reasons |
+| `internal_error` | `500` |
+| `aborted` | there was nobody left to answer: the client closed the connection, or broke off its request body or sent an invalid one, before the upstream had answered; or shutdown closed the connection |
+
+A request whose head powgate refuses to read (`431`, or a malformed one) has no path and
+counts nowhere. The answer to a forwarded request counts when its head arrives, so a
+client that goes away in the middle of the body still counts as `forwarded`.
+
 ### 7.10 Connections and shutdown
 
 * The proxy listener holds at most `limits.max_connections` connections, upgraded
   ones included. At the cap it stops accepting, and new connections wait in the
-  kernel's accept queue until one closes. The admin listener is not counted.
+  kernel's accept queue until one closes. The admin listener is not counted. The metrics
+  listener has a cap of its own, 32 connections, which works in the same way. It closes a
+  connection after one request, and the place of a connection is free again after 100 ms
+  at the earliest, so it answers at most 320 requests per second.
 * A connection must deliver a complete request head within `timeouts.header_read`
   of being accepted, or of the first byte of a later request, and is closed after
   `timeouts.idle` without a request.
@@ -1142,6 +1215,13 @@ other methods on these paths: `405` with `Allow`.
 * **Admin API.** Unauthenticated (§7.9): open to every local process and to
   server-side request forgery in other services on the machine. The `Host` check
   only stops DNS rebinding from web pages.
+* **Metrics listener.** Unauthenticated as well (§7.9), and not limited to loopback
+  addresses. It can change nothing, but shows how much traffic the site has, which
+  protection level an attack has reached and whether the gate is in force, all of which
+  is useful to an attacker. It belongs in a private network. What others can make powgate
+  do there is bounded: 32 connections at once, 320 requests and 4 newly rendered texts
+  per second.
+* **Mode `observe`** protects nothing: like `off`, it forwards every flood.
 * **Paths.** `pass` routes match only the exact spelling of their prefix, and the
   suspicious-path rule (§7.6) keeps them from being used to reach other paths
   through dot-segments, encoded slashes, backslashes, double encoding, IIS `%u`

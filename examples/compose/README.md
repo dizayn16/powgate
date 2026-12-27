@@ -102,6 +102,10 @@ are not, and some real attackers can solve puzzles.
 [Threat model and limitations](../../README.md#threat-model-and-limitations) says what
 powgate can do about them and what it cannot.
 
+`mode: observe` is something in between: every request reaches the website, but powgate
+goes on counting, and `watch` tells what it would do now. On a real site,
+[start with that](../../README.md#observe-first-then-protect).
+
 ## Stop and clean up
 
 Press Ctrl+C in both terminals, then run:

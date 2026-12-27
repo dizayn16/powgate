@@ -30,10 +30,11 @@ const DAY: u64 = 24 * HOUR;
 const MILLION: u32 = 1_000_000;
 
 /// The keys of the top level.
-const KEYS: [&str; 14] = [
+const KEYS: [&str; 15] = [
     "listen",
     "upstream",
     "admin_listen",
+    "metrics_listen",
     "trusted_proxies",
     "secret_file",
     "mode",
@@ -199,6 +200,12 @@ fn ranges(config: &Config) {
     if let Some(admin) = config.admin_listen {
         assert!(admin.ip().is_loopback(), "admin_listen {admin}");
         assert!(admin != config.listen || admin.port() == 0);
+    }
+    if let Some(metrics) = config.metrics_listen {
+        // Any address, but not that of another listener. With port 0, the system chooses
+        // a different port for each.
+        let taken = metrics == config.listen || config.admin_listen == Some(metrics);
+        assert!(!taken || metrics.port() == 0, "metrics_listen {metrics}");
     }
     for (key, list, max) in [
         ("trusted_proxies", &config.trusted_proxies, 1024),

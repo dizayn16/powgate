@@ -1,5 +1,6 @@
 //! Everything the request handlers share, built once at startup.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context as _;
@@ -10,7 +11,9 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 
 use super::assets::Assets;
-use super::capacity::Capacity;
+use super::capacity::{Capacity, Throttle};
+use super::exposition::Exposition;
+use super::metrics::Metrics;
 use super::netset::PrefixSet;
 use super::respond::Pages;
 use super::upload::UploadBody;
@@ -34,6 +37,10 @@ const MAX_BUF_SIZE: usize = 64 * 1024;
 /// Most header lines of a request head (hyper's default, set explicitly).
 const MAX_HEADERS: usize = 100;
 
+/// Shortest time between two hints that `trusted_proxies` may miss the front proxy.
+/// Without the entry, every request is a reason for one.
+const PROXY_HINT_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
 /// The upstream HTTP client: HTTP/1.1 over plain TCP, pooled.
 pub(crate) type UpstreamClient = Client<HttpConnector, UploadBody>;
 
@@ -50,6 +57,13 @@ pub(crate) struct State {
     pub(crate) limits: RateLimits,
     /// Connection, in-flight and tunnel caps.
     pub(crate) capacity: Capacity,
+    /// What became of the requests, for `/metrics` and `/status`. Shared with the tallies
+    /// of the requests that are being handled.
+    pub(crate) metrics: Arc<Metrics>,
+    /// The text of `/metrics`.
+    pub(crate) exposition: Exposition,
+    /// Limits the hint about a front proxy that `trusted_proxies` misses.
+    pub(crate) proxy_hint: Throttle,
     pub(crate) client: UpstreamClient,
     /// `host:port` of the upstream, for request URIs.
     pub(crate) upstream: Authority,
@@ -59,6 +73,8 @@ pub(crate) struct State {
     pub(crate) http: http1::Builder,
     /// Origin of the monotonic clock of the adaptive engines.
     pub(crate) started: Instant,
+    /// The same moment in wall-clock unix seconds.
+    pub(crate) started_at: u64,
 }
 
 impl State {
@@ -107,12 +123,16 @@ impl State {
             adaptive,
             limits,
             capacity: Capacity::new(&config.limits),
+            metrics: Arc::new(Metrics::new()),
+            exposition: Exposition::new(),
+            proxy_hint: Throttle::new(PROXY_HINT_INTERVAL),
             client,
             upstream,
             assets: Assets::new()?,
             pages: Pages::new(),
             http,
             started,
+            started_at: unix_now(),
             config,
         })
     }

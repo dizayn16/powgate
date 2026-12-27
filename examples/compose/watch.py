@@ -25,13 +25,22 @@ def describe(status):
     if status["mode"] == "off":
         return "open: powgate is switched off (mode: off)"
     engine = status["global"]
+    # The gate can close for single networks and stay open for everybody else.
+    stopped = engine["sources"]["gated"]
+    networks = "%d network%s" % (stopped, "" if stopped == 1 else "s")
+    if status["mode"] == "observe":
+        # Nobody has to solve a puzzle ("required" is 0), whatever powgate has found out.
+        would = "leave it open"
+        if engine["level"]:
+            would = "close it: a puzzle of %d bits, then a pass" % engine["bits"]
+        elif stopped:
+            would = "close it for %s" % networks
+        return "open: this is a dry run (mode: observe), auto would now %s" % would
     required = engine["required"]
     if required["level"]:
         return "closed: a puzzle of %d bits, then a pass" % required["bits"]
-    # Newer versions of powgate can stop single networks and leave the gate open.
-    stopped = engine.get("sources", {}).get("gated", 0)
     if stopped:
-        return "open, but closed for %d network%s" % (stopped, "" if stopped == 1 else "s")
+        return "open, but closed for %s" % networks
     return "open"
 
 

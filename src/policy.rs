@@ -783,7 +783,8 @@ pub struct Facts {
     pub allowlisted: bool,
     /// [`match_route`] for the request path.
     pub route: RouteMatch,
-    /// What `Adaptive::record_request` returned; none for an allowlisted client.
+    /// The requirement that `Adaptive::record_request` returned; none for an allowlisted
+    /// client. (Whether it is enforced is not decided here.)
     pub requirement: Requirement,
     /// `token::evaluate` for the request. The server may pass
     /// [`TokenStatus::Missing`] without evaluating when it is irrelevant (allowlisted,

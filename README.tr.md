@@ -37,8 +37,9 @@ kendiliğinden kapanır.
   isteği yok.
 
 > **Durum: v0.1, deneysel.** powgate yeni bir proje ve henüz bağımsız bir güvenlik
-> denetiminden geçmedi. Yapılandırma, protokol ve `/status` çıktısı 1.0'dan önce
-> değişebilir. Önce bir test (staging) sitesinde deneyin.
+> denetiminden geçmedi. Yapılandırma, protokol, `/status` çıktısı ve metrikler 1.0'dan
+> önce değişebilir. Önce bir test (staging) sitesinde deneyin, sonra da kimseye challenge
+> göstermeden [gerçek trafiğinizi izleyin](#önce-izleyin-sonra-koruyun).
 
 ## İçindekiler
 
@@ -110,7 +111,9 @@ eşikleri ve bir zorluğu vardır. Varsayılanlar:
 - Rotaların kendi, daha hassas seviyeleri olabilir. Bir istek, kendisini ilgilendiren
   zorlukların en büyüğünü karşılamalıdır.
 - `off` modu hiç challenge göstermez, `auto` (varsayılan) seviyelere uyar, `always`
-  her yerde en az seviye 1'i uygular. Mod çalışma sırasında değiştirilebilir.
+  her yerde en az seviye 1'i uygular. `observe`, `auto` modunun provasıdır: kimseye
+  challenge göstermez, ama `auto` olsaydı kaç isteğin challenge göreceğini sayar. Mod
+  çalışma sırasında değiştirilebilir.
 
 Kuralların tamamı [docs/CONFIG.md](docs/CONFIG.md#adaptive) içinde (İngilizce).
 
@@ -235,7 +238,9 @@ olun:
   sınırlarını ve token bağını. Koruma seviyeleri için de tek bir istemci grubu
   sayılırlar: sitenin tamamı bir eşiğin dörtte birine (varsayılanlarla saniyede 50
   istek) ulaşır ulaşmaz herkes challenge görür; log da kendine ait bir seviye alan grup
-  olarak proxy'nin ağını yazar. Liste gereğinden genişse istemciler adreslerini
+  olarak proxy'nin ağını yazar. powgate bundan önce de uyarır: listede olmayan özel ya da
+  loopback bir adres `X-Forwarded-For` gönderiyorsa bunu loga yazar, çünkü bu büyük
+  olasılıkla proxy'nizdir. Liste gereğinden genişse istemciler adreslerini
   taklit edebilir; bir izin listesi (`allowlist`) varsa bu, korumayı tamamen aşmak
   demektir. Tek adresleri (`/32`, `/128`) tercih edin; bir ağın tamamına ancak oradan
   proxy'lerinizden başka hiçbir şey bağlanamıyorsa güvenin.
@@ -307,6 +312,57 @@ tekrar tekrar challenge görür. Öneki yalnızca her istek powgate'e HTTPS üze
 geliyorsa (güvenilen bir proxy'den `X-Forwarded-Proto: https` ile) kullanın: düz
 HTTP'de powgate çerezi `Secure` olmadan koyar, tarayıcı onu reddeder ve challenge
 tekrarlanır.
+
+### Önce izleyin, sonra koruyun
+
+Varsayılan eşiklerin sitenize uyup uymadığını yalnızca kendi trafiğiniz gösterebilir. Bu
+yüzden canlıya bir provayla geçin:
+
+```yaml
+mode: observe
+```
+
+Bu modda powgate, challenge göstermek dışında `auto` modunda yaptığı her şeyi yapar:
+`auto` modunun geri çevireceği istekleri de iletir, yalnızca sayar. Böylece ne
+ziyaretçileriniz ne de uygulamanız korumayı fark eder. `ratelimit` rotalarının hız
+sınırları ve [kaynak sınırları](#kaynak-sınırları) her modda olduğu gibi çalışır. Bunların
+dışında koruma yoktur: bir istek seli, `off` modunda olduğu gibi uygulamaya ulaşır.
+
+En yoğun saatleriniz, bülten gönderimleriniz, yedeklemeler, izleme sistemleri ve arama
+motoru botları da kapsansın diye en az bir hafta böyle çalıştırın. Sonra üç şeye bakın:
+
+1. **Ne kadarı geri çevrilecekti?** Başlangıçtan bu yana biriken sayıyı
+   [`/status`](#yönetim-apisi) içinde `would_refuse`, [`/metrics`](#metrikler) içinde
+   `powgate_would_refuse_total` gösterir. Saldırısız geçen bir haftanın sonunda 0
+   olmalıdır. Bu sayı bir üst sınırdır: koruma açıkken bir ziyaretçi challenge'ı bir kez
+   çözer ve 30 dakika boyunca token taşır; provada ise istediği her şey sayılır.
+2. **Kimin istekleriydi?** Sayı 0 değilse loga bakın. Log, tek başına challenge görecek
+   istemci ağlarını (saniyede en fazla üçünü) ve herkesin seviyesindeki her değişikliği
+   yazar:
+
+   ```text
+   mode observe, nothing is challenged: global: 1 client group would get a protection level of its own: 203.0.113.0/24 (level 1, 61.2 requests/s, 0.0 upstream 404s/s)
+   mode observe, nothing is challenged: global protection level would rise from 0 to 1 (16 bits): 214.0 requests/s, 0.3 upstream 404s/s, 0.0 gated/s
+   ```
+
+   Ofisiniz ya da izleme sisteminiz gibi tanıdığınız bir ağı `allowlist` listesine, ön
+   proxy'nizin adresini `trusted_proxies` listesine ekleyin. Sıradan ziyaretçilerse
+   eşikleri yükseltin. Bir saldırıysa, koruma zaten bunun için var.
+3. **Olağan en yoğun trafiğiniz ne kadar?** Yoğun bir saatte `/status` içindeki `global`
+   nesnesinin `rps` değerine ya da Prometheus'ta
+   `max_over_time(powgate_engine_rate{engine="global",kind="requests",scope="total"}[7d])`
+   sonucuna bakın. Seviye 1'in `rps` değeri bunun en az iki katı olmalıdır.
+
+Ardından `mode: auto` yazıp powgate'i yeniden başlatın. Modu yeniden başlatmadan da
+değiştirebilirsiniz; ama dosyada da değiştirin, yoksa bir sonraki başlatma yeni bir prova
+olur:
+
+```sh
+curl -X PUT --data auto http://127.0.0.1:9090/mode
+```
+
+Provanın tam olarak ne yaptığını ve neyi gösteremeyeceğini
+[docs/CONFIG.md](docs/CONFIG.md#mode-observe) anlatır (İngilizce).
 
 ### Uygulamaya ne ulaşır
 
@@ -410,6 +466,10 @@ docker run -d --name powgate --restart unless-stopped \
   imajda da shell ya da `curl` yoktur. Aynı ağ ad alanını paylaşan yardımcı bir
   konteyner kullanın, örneğin
   `docker run --rm --network container:powgate curlimages/curl -s http://127.0.0.1:9090/status`.
+- **Metrikler ve sağlık kontrolleri:** `metrics_listen: "0.0.0.0:9091"` ile ağdaki diğer
+  konteynerler `/metrics` ve `/healthz` uçlarını (ve yalnızca bunları)
+  `http://powgate:9091` adresinden okuyabilir. Bu portu `-p` ile dışarı açmayın; bkz.
+  [Metrikler](#metrikler).
 - `POWGATE_SECRET` yerine `secret_file` kullanacaksanız, bağladığınız (mount)
   dosyayı 65532 UID'li kullanıcı okuyabilmelidir.
 
@@ -423,9 +483,10 @@ dönüşmez.
 | Anahtar                              | Neyi belirler                                                  |
 |--------------------------------------|----------------------------------------------------------------|
 | `listen`, `upstream`, `admin_listen` | powgate'in nerede dinlediğini ve hangi uygulamayı koruduğunu   |
+| `metrics_listen`                     | yalnızca `/metrics` ve `/healthz` sunan, isteğe bağlı bir dinleme adresini |
 | `trusted_proxies`                    | `X-Forwarded-*` başlıklarına kimden gelirse inanılacağını      |
 | `secret_file`                        | HMAC anahtarını (`POWGATE_SECRET` önceliklidir)                |
-| `mode`                               | `off`, `auto` ya da `always`                                   |
+| `mode`                               | `off`, `observe`, `auto` ya da `always`                        |
 | `adaptive`                           | pencere, cooldown, histerezis, seviyeler (zorluk, eşikler) ve tek bir istemci grubunun bir eşiğin ne kadarına ulaşınca yalnız kendisinin challenge göreceği |
 | `routes`                             | hangi yollarda ne yapılacağını                                 |
 | `path_normalization`                 | uygulamanın yönlendirmeden önce yoldan attığı önekleri (front controller'lar) |
@@ -560,17 +621,19 @@ portla) olmayan istekler `403` alır; bu da web sayfalarından gelebilecek DNS
 rebinding saldırılarını önler.
 
 ```sh
-curl http://127.0.0.1:9090/healthz                    # "ok"
-curl http://127.0.0.1:9090/status                     # mod, seviyeler, hızlar, limiter ve bağlantı istatistikleri (JSON)
-curl -X PUT --data always http://127.0.0.1:9090/mode  # hemen challenge göster, örneğin bir olay sırasında
-curl -X PUT --data auto   http://127.0.0.1:9090/mode  # otomatiğe dön
-curl -X PUT --data off    http://127.0.0.1:9090/mode  # hiç challenge gösterme
+curl http://127.0.0.1:9090/healthz                     # "ok"
+curl http://127.0.0.1:9090/status                      # mod, seviyeler, hızlar, limiter ve bağlantı istatistikleri (JSON)
+curl http://127.0.0.1:9090/metrics                     # bunlar ve fazlası, Prometheus için
+curl -X PUT --data always  http://127.0.0.1:9090/mode  # hemen challenge göster, örneğin bir olay sırasında
+curl -X PUT --data auto    http://127.0.0.1:9090/mode  # otomatiğe dön
+curl -X PUT --data observe http://127.0.0.1:9090/mode  # kimseye challenge gösterme, ama auto kime gösterirdi, say
+curl -X PUT --data off     http://127.0.0.1:9090/mode  # hiç challenge gösterme
 ```
 
-`/healthz` ve `/status`, `GET` ve `HEAD` isteklerine yanıt verir. `PUT /mode` en
-fazla 64 baytlık bir gövde alır: `off`, `auto` ya da `always`; baştaki ve sondaki
-boşluklar yok sayılır, `Content-Type` ne olursa olsun kabul edilir (`curl --data` bu
-yüzden çalışır). `204` döner ve hemen etkili olur, ama kaydedilmez: yeniden
+`/healthz`, `/status` ve `/metrics`, `GET` ve `HEAD` isteklerine yanıt verir. `PUT /mode`
+en fazla 64 baytlık bir gövde alır: `off`, `observe`, `auto` ya da `always`; baştaki ve
+sondaki boşluklar yok sayılır, `Content-Type` ne olursa olsun kabul edilir (`curl --data`
+bu yüzden çalışır). `204` döner ve hemen etkili olur, ama kaydedilmez: yeniden
 başlatıldığında powgate yapılandırma dosyasındaki `mode` ile açılır. `/status`
 insanların okuması içindir ve 1.0'dan önce değişebilir; içindeki hızlar son
 saniyelik adımın (tick) değerleridir. Sitenin tamamı ve kendi seviyeleri olan her rota
@@ -578,24 +641,93 @@ için toplam hızları, bunların herkesin seviyesine sayılan kısmını (`coun
 istemci grubunun ayrı ölçüldüğünü, kaçının kendine ait bir seviyesi olduğunu
 (`sources`) gösterir. `connections` nesnesi açık bağlantıları ve tünelleri üst
 sınırlarıyla birlikte, işlenmekte olan istekleri de geldikleri IP bloklarının
-sayısıyla birlikte gösterir.
+sayısıyla birlikte gösterir. `would_refuse`, mod `observe` iken gelen ve `auto` modunun
+geri çevireceği istekleri sayar.
+
+### Metrikler
+
+`/metrics`, powgate'in saydıklarını Prometheus metin biçiminde sunar: istekleri
+sonuçlarına göre, çözüm gönderimlerini, uygulamanızın yanıtlarını ve hatalarını, koruma
+seviyelerini ve istek hızlarını, bağlantıları, tünelleri ve işlenmekte olan istekleri üst
+sınırlarıyla birlikte. Her metrik
+[docs/PROTOCOL.md](docs/PROTOCOL.md#79-admin-api-and-metrics) içinde açıklanır
+(İngilizce). Aralarında istemci adresi ya da ağı yoktur.
+
+Aynı makinede çalışan bir Prometheus bunları yönetim API'sinden okuyabilir. Başka bir
+konteynerde ya da makinede çalışan bir Prometheus ve konteyner platformlarının sağlık
+kontrolleri (probe) için yalnızca `/metrics` ve `/healthz` sunan ayrı bir dinleme adresi
+vardır:
+
+```yaml
+metrics_listen: "0.0.0.0:9091"   # herhangi bir adres; ayarlanmazsa kapalı
+```
+
+Burada kimlik doğrulaması yoktur: bağlanabilen herkes istek hızlarınızı, rota öneklerinizi
+ve modu görür. Bu adresi özel bir ağda tutun ve **asla internete açmayın**.
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: powgate
+    static_configs:
+      - targets: ["powgate:9091"]      # başka bir konteyner: metrics_listen
+      # - targets: ["127.0.0.1:9090"]  # aynı makine: admin_listen
+```
+
+(9090, Prometheus'un kendi varsayılan portudur. İkisi aynı makinede çalışıyorsa birine
+başka bir port verin.)
+
+Başlangıç için üç alarm:
+
+```yaml
+# Prometheus kural dosyası.
+groups:
+  - name: powgate
+    rules:
+      # Koruma, sitenin tamamında ya da kendi seviyeleri olan bir rotada herkes için
+      # devrede: ya bir saldırı var ya da eşikler fazla düşük.
+      - alert: PowgateGateClosed
+        expr: >
+          max by (instance) (powgate_protection_level) > 0
+          and on (instance) powgate_mode{mode="auto"} == 1
+        for: 1m
+      # Uygulama zorda: her 100 yanıta karşılık yanıt alamayan 5'ten çok istek var
+      # (powgate bunlara 502 ya da 504 döner).
+      - alert: PowgateUpstreamErrors
+        expr: >
+          sum by (instance) (rate(powgate_upstream_errors_total[5m]))
+          > 0.05 * sum by (instance) (rate(powgate_upstream_responses_total[5m]))
+        for: 5m
+      # Bağlantı sınırına yaklaşılıyor. Sınıra ulaşınca yeni ziyaretçiler bekler.
+      - alert: PowgateConnectionsNearLimit
+        expr: powgate_connections > 0.8 * powgate_connections_limit
+        for: 5m
+```
+
+`/healthz`, powgate'in kendisi çalıştığı sürece yanıt verir; uygulamanız hakkında bir şey
+söylemez.
 
 ### Loglar
 
 powgate varsayılan olarak `info` seviyesinde stderr'e log yazar. Değiştirmek için
 `RUST_LOG` kullanın; örneğin `RUST_LOG=powgate=debug` ya da `RUST_LOG=warn`. Açılışta
 tek bir istemci grubunun hangi hızlardan itibaren yalnız kendisinin challenge göreceğini
-yazar ve bunun için tek bir sayfa görüntülemesi yetiyorsa uyarır. Koruma
-seviyesindeki değişiklikler ve yönetim API'siyle yapılan mod değişiklikleri uyarı
-(warn) olarak loglanır; üretilmiş bir anahtar, dolan bağlantı sınırı
-(`limits.max_connections`) ve `limits.max_keys` sınırına ulaşan hız sınırlayıcıları
-da uyarı üretir. Kendine ait bir koruma seviyesi alan istemci grupları da uyarı olarak
-loglanır; sitenin tamamı için ve kendi seviyeleri olan her rota için saniyede en fazla
-bir satır yazılır. Satırda kaç grup olduğu ve en fazla üçünün ağı ile hızları bulunur:
+yazar; bunun için tek bir sayfa görüntülemesi yetiyorsa ya da mod, kimseye challenge
+göstermeyen `observe` ise uyarır. Koruma seviyesindeki değişiklikler ve yönetim API'siyle
+yapılan mod değişiklikleri uyarı (warn) olarak loglanır; üretilmiş bir anahtar, dolan
+bağlantı sınırı (`limits.max_connections`), `limits.max_keys` sınırına ulaşan hız
+sınırlayıcıları ve ön proxy'nize benzeyen ama `trusted_proxies` listesinde olmayan bir
+bağlantı da (en fazla 10 dakikada bir) uyarı üretir. Kendine ait bir koruma seviyesi alan
+istemci grupları da uyarı olarak loglanır; sitenin tamamı için ve kendi seviyeleri olan
+her rota için saniyede en fazla bir satır yazılır. Satırda kaç grup olduğu ve en fazla
+üçünün ağı ile hızları bulunur:
 
 ```text
 global: 1 client group got a protection level of its own: 203.0.113.0/24 (level 2, 812.3 requests/s, 0.0 upstream 404s/s)
 ```
+
+`observe` modunda seviyelerle ilgili satırlar `mode observe, nothing is challenged:` ile
+başlar ve ne olacağını (would) söyler, ne olduğunu değil.
 
 ### Kaynak sınırları
 
@@ -604,7 +736,7 @@ uygulanır: izin listesindeki istemciler ve `pass` rotaları da muaf değildir.
 
 | Anahtar                      | Varsayılan | Neyi sınırlar                                  | Sınıra ulaşınca |
 |------------------------------|------------|------------------------------------------------|-----------------|
-| `limits.max_connections`     | 4096       | açık istemci bağlantıları (yönetim API'si sayılmaz) | powgate yeni bağlantı kabul etmeyi bırakır; yeni bağlantılar biri kapanana kadar çekirdeğin kuyruğunda bekler |
+| `limits.max_connections`     | 4096       | açık istemci bağlantıları (`admin_listen` ve `metrics_listen` bağlantıları sayılmaz) | powgate yeni bağlantı kabul etmeyi bırakır; yeni bağlantılar biri kapanana kadar çekirdeğin kuyruğunda bekler |
 | `limits.per_block_in_flight` | 256        | bir istemci grubunun aynı anda iletilmekte olan istekleri | `Retry-After: 1` ile `429 rate_limited` |
 | `limits.max_tunnels`         | 1024       | aynı anda açık WebSocket (upgrade edilmiş) bağlantıları | `Retry-After: 30` ile `503 {"error":"too_many_tunnels"}` |
 | `limits.per_block_tunnels`   | 256        | bir istemci grubunun aynı anda açık WebSocket bağlantıları | aynı `503` |
@@ -628,7 +760,8 @@ uygulanır: izin listesindeki istemciler ve `pass` rotaları da muaf değildir.
 - **Herkes tek bir grupta:** `trusted_proxies` ön proxy'nizle eşleşmiyorsa bütün
   ziyaretçiler tek bir istemci grubu sayılır. Blok başına sınırları paylaşırlar ve
   eşiklerin dörtte birinde, varsayılanlarla sitenin tamamı saniyede 50 isteğe
-  ulaşınca, hepsi birden challenge görür. `trusted_proxies` listesini düzeltin; geçici
+  ulaşınca, hepsi birden challenge görür. Proxy özel ya da loopback bir adresten
+  bağlanıyorsa log bu konuda uyarır. `trusted_proxies` listesini düzeltin; geçici
   çözüm olarak `adaptive.source_share: null` eşikleri eski değerlerine döndürür.
 - **Yavaş yüklemeler:** `timeouts.upstream` (60 saniye) bir ilerleme zaman aşımıdır:
   istek gövdesi en fazla bu kadar duraklayabilir (daha uzun bir duraklama
@@ -797,10 +930,17 @@ powgate olabildiğince az veri işleyecek şekilde tasarlandı:
   yoğun olduğu için kendine ait bir koruma seviyesi alınca powgate bu ağı (tam adresi
   değil, örneğin `203.0.113.0/24` ya da `2001:db8:1::/48`) hızlarıyla birlikte loglar;
   sitenin tamamı için ve kendi seviyeleri olan her rota için saniyede en fazla üç ağ.
-  `cookie.ipv4_prefix` değerini 32 yaparsanız bu "ağ" tek bir adrestir. Varsayılan log
-  seviyesinde powgate'in logunda istemciye işaret eden başka bir şey yoktur; `debug`
-  seviyesinde powgate'e bağlanan adresler de yazılır, bunlar normalde ön proxy'nizin
-  adresleridir.
+  `cookie.ipv4_prefix` değerini 32 yaparsanız bu "ağ" tek bir adrestir.
+- **Tam adres yalnızca tek bir durumda, o da asla genel (public) bir adres değil.**
+  `trusted_proxies` listesinde olmayan bir bağlantı loopback, özel ya da link-local bir
+  adresten `X-Forwarded-For` gönderirse powgate bu adresi loglar (en fazla 10 dakikada
+  bir), çünkü bu büyük olasılıkla ön proxy'nizdir. Yerel bir ağda bir kullanıcının cihazı
+  da olabilir.
+  Bunun ve yukarıdaki ağların dışında, varsayılan log seviyesinde powgate'in logunda
+  istemciye işaret eden bir şey yoktur; `debug` seviyesinde powgate'e bağlanan adresler de
+  yazılır, bunlar normalde ön proxy'nizin adresleridir.
+- **Metriklerde yalnızca sayılar.** `/metrics` ve `/status` içinde ne adres ne de ağ
+  bulunur.
 
 Hukuki tavsiye değil, yalnızca bağlam olarak: takip ve üçüncü taraf isteği içermeyen
 tek bir zorunlu güvenlik çerezini KVKK ya da AB'nin GDPR'ı gibi veri koruma
@@ -841,7 +981,6 @@ v0.1 sonrası için fikirler; belirli bir sırası yok ve söz değildir:
   çalışabilmesi için)
 - WebAssembly çözücü ve seçenek olarak belleği yoğun kullanan bulmacalar (Argon2 ya
   da scrypt)
-- Prometheus `/metrics` ucu
 - upstream gecikmesine ve `5xx` yanıt oranına göre tetikleme
 - arama motoru adres listeleri (Google, Bing) ve ters DNS doğrulaması
 - rustls ve ACME ile yerleşik TLS

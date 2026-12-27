@@ -1,4 +1,4 @@
-//! HTTP server: reverse proxy, powgate endpoints and admin endpoint.
+//! HTTP server: reverse proxy, powgate endpoints, admin endpoint and metrics.
 //!
 //! This is the only module that knows about HTTP (`hyper`, `hyper-util`). The wire
 //! behaviour it implements is `docs/PROTOCOL.md` §5 and §7; the other modules
@@ -21,6 +21,8 @@
 //! | `assets`   | The embedded static files (§7.2)                                      |
 //! | `respond`  | JSON errors, the challenge page and the `429` responses               |
 //! | `admin`    | `GET /healthz`, `GET /status`, `PUT /mode` (§7.9)                     |
+//! | `metrics`  | Counters of what became of the requests                               |
+//! | `exposition` | `GET /metrics` on the admin and the metrics listener (§7.9)         |
 //! | `netset`   | Constant-time allowlist lookups                                       |
 //! | `body`     | The response body type                                                |
 //!
@@ -31,15 +33,17 @@
 //!    gets `414` before anything else.
 //! 2. [`crate::policy::match_route`] on the raw path, then
 //!    `Adaptive::record_request(route, group)`, which records the request for its
-//!    client group and returns what it has to prove. Nothing is recorded for
-//!    allowlisted clients on a challenge route, here or later.
+//!    client group and returns what it has to prove, and whether that is enforced (not in
+//!    mode `observe`). Nothing is recorded for allowlisted clients on a challenge route,
+//!    here or later.
 //! 3. On a challenge route with the gate closed and a client that is not
 //!    allowlisted: the client context and [`crate::token::evaluate`] (`400` if no
 //!    context can be formed), and navigation detection.
 //! 4. [`crate::policy::decide`], then: forward; consult the named limiter
 //!    (`RateLimits::check_route` or `RateLimits::check_verified`); serve the
 //!    challenge page; or answer `429 challenge_required`. Both refusals of the gate
-//!    record `Event::Challenged`, forwarded requests `Event::UpstreamStatus`.
+//!    record `Event::Challenged`, forwarded requests `Event::UpstreamStatus`. In mode
+//!    `observe` the last two and `RateLimits::check_verified` turn into forwarding.
 //! 5. A request to be forwarded first takes one of its group's
 //!    `limits.per_block_in_flight` places (`429 rate_limited` if there is none), held
 //!    until the response is complete; an upgrade request also takes a tunnel place
@@ -48,15 +52,20 @@
 //! The client group of steps 2 and 5 is the client's IPv4 block, or its IPv6 network
 //! of `limits.ipv6_concurrency_prefix` bits.
 //!
+//! Whatever the end, the request then counts once in `powgate_requests_total`, also if its
+//! client goes away in the middle (see `metrics`).
+//!
 //! Paths under `/.powgate/` are handled here (assets, verify) and never forwarded or
-//! counted. On the admin listener, every request whose `Host` fails
+//! counted by the engines. On the admin listener, every request whose `Host` fails
 //! [`crate::policy::is_loopback_host`] gets `403`.
 //!
 //! # Resource bounds
 //!
 //! * The proxy listener accepts only while fewer than `limits.max_connections`
 //!   connections are open (upgraded ones included); beyond that, new connections
-//!   wait in the kernel's accept queue.
+//!   wait in the kernel's accept queue. The metrics listener has 32 places of its own,
+//!   serves one request per connection and at most 320 connections per second; the admin
+//!   listener is not capped.
 //! * A write to a client that stays blocked for `timeouts.write_stall` closes the
 //!   connection; quiet connections (server-sent events between events) are fine.
 //! * A forwarded request body that arrives slower than `timeouts.upload_min_rate`
@@ -73,7 +82,8 @@
 //!   it does not share the blocking thread pool, where the lookups of the upstream's
 //!   name can keep every thread waiting. Level changes, and groups that got a level of
 //!   their own, are logged at `warn`. The thread ends when shutdown begins;
-//! * `RateLimits::cleanup` every 10 seconds, on the blocking thread pool.
+//! * `RateLimits::cleanup` every 10 seconds, on the blocking thread pool;
+//! * the metrics listener, if there is one.
 //!
 //! # Shutdown
 //!
@@ -88,9 +98,11 @@ mod assets;
 mod body;
 mod capacity;
 mod conn;
+mod exposition;
 mod forward;
 mod gate;
 mod headers;
+mod metrics;
 mod netset;
 mod respond;
 mod state;
@@ -114,14 +126,15 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 
 use self::body::ResBody;
 use self::capacity::ConnectionPlace;
 use self::conn::{ConnTimer, TimedStream};
+use self::metrics::{Metrics, RequestTally, VerificationTally};
 use self::state::State;
-use crate::adaptive::{NewlyGated, Tick};
+use crate::adaptive::{EngineSnapshot, LevelChange, Mode, NewlyGated, Tick};
 use crate::config::{Config, RouteAction, Secret, SecretSource};
 use crate::policy;
 
@@ -135,9 +148,19 @@ const CLEANUP_INTERVAL: Duration = Duration::from_secs(10);
 /// descriptors), so that the accept loop does not spin.
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
+/// Most connections of the metrics listener at once. It may be reachable by other
+/// machines, so it needs a cap; and one of its own, so that whoever fills it takes no
+/// place away from visitors. A few scrapers and probes need no more.
+const MAX_METRICS_CONNECTIONS: usize = 32;
+
+/// How long a connection of the metrics listener keeps its place at least, however soon it
+/// is closed. The cap alone does not bound what somebody can make powgate do who opens a
+/// new connection after every answer; with this it is 320 answers per second at most.
+const METRICS_PLACE_TIME: Duration = Duration::from_millis(100);
+
 /// Runs powgate until the process receives SIGINT or SIGTERM: resolves the secret,
-/// binds `listen` (and `admin_listen` if set), serves requests, and shuts down
-/// gracefully (see the module docs).
+/// binds `listen` (and `admin_listen` and `metrics_listen` if set), serves requests, and
+/// shuts down gracefully (see the module docs).
 pub async fn run(config: Config) -> anyhow::Result<()> {
     let loaded = config
         .load_secret()
@@ -183,15 +206,16 @@ pub struct Server {
     listener: TcpListener,
     local_addr: SocketAddr,
     admin: Option<(TcpListener, SocketAddr)>,
+    metrics: Option<(TcpListener, SocketAddr)>,
     /// Makes the engines' thread tick; the thread ends when this is dropped.
     ticker: SyncSender<()>,
 }
 
 impl Server {
     /// Builds the shared state from `config` and `secret` (engines, limiters,
-    /// upstream client, embedded assets), binds `listen` and, if set, `admin_listen`,
-    /// and starts the thread that ticks the engines. Port 0 binds an ephemeral port;
-    /// see [`Server::local_addr`].
+    /// upstream client, embedded assets), binds `listen` and, if set, `admin_listen` and
+    /// `metrics_listen`, and starts the thread that ticks the engines. Port 0 binds an
+    /// ephemeral port; see [`Server::local_addr`].
     pub async fn bind(config: Config, secret: Secret) -> anyhow::Result<Server> {
         let state = State::new(config, secret)?;
         let listen = state.config.listen;
@@ -199,16 +223,8 @@ impl Server {
             .await
             .with_context(|| format!("cannot listen on {listen}"))?;
         let local_addr = listener.local_addr()?;
-        let admin = match state.config.admin_listen {
-            Some(admin_listen) => {
-                let admin = TcpListener::bind(admin_listen)
-                    .await
-                    .with_context(|| format!("cannot listen on {admin_listen} (admin API)"))?;
-                let addr = admin.local_addr()?;
-                Some((admin, addr))
-            }
-            None => None,
-        };
+        let admin = bind_optional(state.config.admin_listen, "admin API").await?;
+        let metrics = bind_optional(state.config.metrics_listen, "metrics").await?;
         let state = Arc::new(state);
         let ticking = Arc::clone(&state);
         let ticker = start_ticker(move || tick(&ticking))
@@ -218,6 +234,7 @@ impl Server {
             listener,
             local_addr,
             admin,
+            metrics,
             ticker,
         })
     }
@@ -230,6 +247,11 @@ impl Server {
     /// The address of the admin listener, if `admin_listen` is set.
     pub fn admin_addr(&self) -> Option<SocketAddr> {
         self.admin.as_ref().map(|(_, addr)| *addr)
+    }
+
+    /// The address of the metrics listener, if `metrics_listen` is set.
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics.as_ref().map(|(_, addr)| *addr)
     }
 
     /// Logs what the server does, without secrets.
@@ -258,6 +280,9 @@ impl Server {
             Some(addr) => tracing::info!("admin API on {addr} (loopback only)"),
             None => tracing::info!("admin API disabled"),
         }
+        if let Some(addr) = self.metrics_addr() {
+            tracing::info!("/metrics and /healthz on {addr}, for everyone who can connect to it");
+        }
         tracing::info!(
             "mode {}; levels require {} bits; routes: {} pass, {} ratelimit, {} challenge; \
              {} trusted proxy networks, {} allowlisted networks; cookie {:?}; secret {}",
@@ -271,6 +296,9 @@ impl Server {
             config.cookie.name,
             secret_source,
         );
+        if let Some(warning) = config.mode.warning() {
+            tracing::warn!("{warning}");
+        }
         let notes = config.client_group_notes();
         for line in &notes.info {
             tracing::info!("{line}");
@@ -288,6 +316,7 @@ impl Server {
             state,
             listener,
             admin,
+            metrics,
             ticker,
             ..
         } = self;
@@ -295,6 +324,9 @@ impl Server {
         let mut background = JoinSet::new();
         background.spawn(tick_loop(state.started, ticker, stop.clone()));
         background.spawn(cleanup_loop(Arc::clone(&state), stop.clone()));
+        if let Some((listener, _)) = metrics {
+            background.spawn(metrics_loop(Arc::clone(&state), listener, stop.clone()));
+        }
 
         let mut connections = JoinSet::new();
         let admin_listener = admin.map(|(listener, _)| listener);
@@ -337,7 +369,7 @@ impl Server {
                         Role::Proxy => place
                             .take()
                             .map(|permit| Arc::new(state.capacity.occupy(permit))),
-                        Role::Admin => None,
+                        Role::Admin | Role::Metrics => None,
                     };
                     connections.spawn(serve_connection(
                         Arc::clone(&state),
@@ -372,6 +404,7 @@ impl Server {
         stage.send_replace(Stage::Draining);
         let drained = tokio::time::timeout(SHUTDOWN_GRACE, async {
             while connections.join_next().await.is_some() {}
+            while background.join_next().await.is_some() {}
         })
         .await;
         if drained.is_err() {
@@ -393,14 +426,15 @@ impl Server {
 enum Role {
     Proxy,
     Admin,
+    Metrics,
 }
 
 /// What the request handlers know about their connection.
 pub(crate) struct ConnInfo {
     pub(crate) peer: SocketAddr,
     pub(crate) stop: watch::Receiver<Stage>,
-    /// The connection's place under `limits.max_connections` (`None` on the admin
-    /// listener). An upgraded connection's tunnel keeps a share of it.
+    /// The connection's place under `limits.max_connections` (`None` on the other
+    /// listeners). An upgraded connection's tunnel keeps a share of it.
     pub(crate) place: Option<Arc<ConnectionPlace>>,
 }
 
@@ -416,6 +450,21 @@ pub(crate) enum Stage {
 async fn stopping(stop: &mut watch::Receiver<Stage>) {
     // An error means the sender is gone, which only happens when `serve` returns.
     let _ = stop.wait_for(|stage| *stage != Stage::Running).await;
+}
+
+/// Binds an optional listener, `name` in the error message. Returns its address as well.
+async fn bind_optional(
+    addr: Option<SocketAddr>,
+    name: &str,
+) -> anyhow::Result<Option<(TcpListener, SocketAddr)>> {
+    let Some(addr) = addr else {
+        return Ok(None);
+    };
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("cannot listen on {addr} ({name})"))?;
+    let local_addr = listener.local_addr()?;
+    Ok(Some((listener, local_addr)))
 }
 
 /// `listener.accept()`, or never for an absent listener.
@@ -445,22 +494,28 @@ async fn serve_connection(state: Arc<State>, stream: TcpStream, conn: ConnInfo, 
     let conn = Arc::new(conn);
     let service = {
         let state = Arc::clone(&state);
-        service_fn(move |request| {
+        service_fn(move |request: Request<Incoming>| {
             let state = Arc::clone(&state);
             let timer = Arc::clone(&timer);
             let conn = Arc::clone(&conn);
+            // Not in the future: hyper drops that without having polled it once if the
+            // client is already gone, and the request has to count all the same.
+            let handler = Handler::choose(role, &state.metrics, request.uri().path());
             async move {
                 let in_flight = timer.begin();
-                let mut response = match role {
-                    Role::Proxy => handle_proxy(&state, &conn, request).await,
-                    Role::Admin => handle_admin(&state, request).await,
-                };
+                let mut response = handler.answer(&state, &conn, request).await;
                 response.body_mut().attach(in_flight);
                 Ok::<_, Infallible>(response)
             }
         })
     };
-    let connection = state.http.serve_connection(io, service).with_upgrades();
+    let mut http = state.http.clone();
+    if role == Role::Metrics {
+        // One request per connection: 32 idle ones would keep everyone else out for as
+        // long as `timeouts.idle`.
+        http.keep_alive(false);
+    }
+    let connection = http.serve_connection(io, service).with_upgrades();
     let mut connection = pin!(connection);
     let mut watchdog = pin!(watchdog);
     let result = tokio::select! {
@@ -481,31 +536,51 @@ async fn serve_connection(state: Arc<State>, stream: TcpStream, conn: ConnInfo, 
     }
 }
 
-/// A request on the proxy listener.
-async fn handle_proxy(
-    state: &State,
-    conn: &ConnInfo,
-    request: Request<Incoming>,
-) -> Response<ResBody> {
-    let (parts, body) = request.into_parts();
-    let path = parts.uri.path();
-    if !policy::is_reserved(path.as_bytes()) {
-        return gate::handle(state, conn, parts, body).await;
-    }
-    // Reserved paths: never forwarded, never counted by the engines.
-    if path == verify::PATH {
-        return verify::handle(state, conn.peer, parts, body).await;
-    }
-    match state.assets.get(path) {
-        Some(asset) => assets::serve(asset, &parts.method, &parts.headers),
-        None => respond::not_found(),
-    }
+/// Who answers a request.
+enum Handler {
+    /// A non-reserved path of the proxy listener. The tally is running.
+    Gate(RequestTally),
+    /// The verify endpoint. The tally is running.
+    Verify(VerificationTally),
+    /// Any other reserved path: one of the static files, or nothing.
+    Asset,
+    Admin,
+    Metrics,
 }
 
-/// A request on the admin listener.
-async fn handle_admin(state: &State, request: Request<Incoming>) -> Response<ResBody> {
-    let (parts, body) = request.into_parts();
-    admin::handle(state, parts, body).await
+impl Handler {
+    /// The handler of a request for `path` on the listener with `role`.
+    fn choose(role: Role, metrics: &Arc<Metrics>, path: &str) -> Handler {
+        match role {
+            Role::Proxy if !policy::is_reserved(path.as_bytes()) => {
+                Handler::Gate(RequestTally::new(metrics))
+            }
+            // Reserved paths: never forwarded, never counted by the engines.
+            Role::Proxy if path == verify::PATH => Handler::Verify(VerificationTally::new(metrics)),
+            Role::Proxy => Handler::Asset,
+            Role::Admin => Handler::Admin,
+            Role::Metrics => Handler::Metrics,
+        }
+    }
+
+    async fn answer(
+        self,
+        state: &State,
+        conn: &ConnInfo,
+        request: Request<Incoming>,
+    ) -> Response<ResBody> {
+        let (parts, body) = request.into_parts();
+        match self {
+            Handler::Gate(tally) => gate::handle(state, conn, parts, body, tally).await,
+            Handler::Verify(tally) => verify::handle(state, conn.peer, parts, body, tally).await,
+            Handler::Asset => match state.assets.get(parts.uri.path()) {
+                Some(asset) => assets::serve(asset, &parts.method, &parts.headers),
+                None => respond::not_found(),
+            },
+            Handler::Admin => admin::handle(state, parts, body).await,
+            Handler::Metrics => exposition::handle(state, &parts).await,
+        }
+    }
 }
 
 /// Starts the thread that calls `tick` for every message on the returned channel, until
@@ -564,56 +639,76 @@ async fn tick_loop(started: Instant, ticker: SyncSender<()>, mut stop: watch::Re
 
 /// One tick of the adaptive engines; logs what changed.
 fn tick(state: &State) {
+    let observing = state.adaptive.mode() == Mode::Observe;
     // The time is read on the thread that ticks, so that it is never an old one.
     for (route, tick) in state.adaptive.tick(state.monotonic_secs()) {
-        log_tick(state, route, &tick);
+        log_tick(state, route, &tick, observing);
     }
 }
 
+/// Starts every line about protection levels in mode `observe`. These lines also say what
+/// "would" happen instead of `raised`, `lowered` and `got`: nobody must take them for a gate
+/// that is really closed, and neither must an alert that looks for these words.
+const OBSERVING: &str = "mode observe, nothing is challenged: ";
+
 /// Logs what a tick changed in the global engine (`None`) or that of a route: at most
 /// one line for the level and one for the client groups.
-fn log_tick(state: &State, route: Option<usize>, tick: &Tick) {
+fn log_tick(state: &State, route: Option<usize>, tick: &Tick, observing: bool) {
     let name = state.config.engine_name(route);
     let engine = match route {
         None => Some(state.adaptive.global()),
         Some(index) => state.adaptive.route_engine(index),
     };
+    let prefix = if observing { OBSERVING } else { "" };
     if let (Some(change), Some(engine)) = (tick.change, engine) {
-        let snapshot = engine.snapshot();
-        // The rates that decide about the shared level, and the total next to them if
-        // some groups have a level of their own.
-        let total = if snapshot.rps > snapshot.counted.rps {
-            format!(
-                " (without client groups that have a level of their own; {:.1} requests/s in all)",
-                snapshot.rps
-            )
-        } else {
-            String::new()
-        };
-        tracing::warn!(
-            "{name} protection level {} from {} to {} ({} bits): {:.1} requests/s, \
-             {:.1} upstream 404s/s, {:.1} gated/s{total}",
-            if change.to > change.from {
-                "raised"
-            } else {
-                "lowered"
-            },
-            change.from,
-            change.to,
-            engine.bits_at(change.to),
-            snapshot.counted.rps,
-            snapshot.counted.not_found_per_sec,
-            snapshot.counted.gated_per_sec,
-        );
+        let bits = engine.bits_at(change.to);
+        let change = level_change(change, bits, &engine.snapshot(), observing);
+        tracing::warn!("{prefix}{name} protection level {change}");
     }
     if tick.newly_gated.count > 0 {
-        tracing::warn!("{name}: {}", gated_groups(&state.config, &tick.newly_gated));
+        let groups = gated_groups(&state.config, &tick.newly_gated, observing);
+        tracing::warn!("{prefix}{name}: {groups}");
     }
+}
+
+/// The log text about a change of a shared level, to one of `bits`, with the rates in
+/// `snapshot`.
+fn level_change(
+    change: LevelChange,
+    bits: u8,
+    snapshot: &EngineSnapshot,
+    observing: bool,
+) -> String {
+    let changed = match (observing, change.to > change.from) {
+        (false, true) => "raised",
+        (false, false) => "lowered",
+        (true, true) => "would rise",
+        (true, false) => "would fall",
+    };
+    // The rates that decide about the shared level, and the total next to them if
+    // some groups have a level of their own.
+    let total = if snapshot.rps > snapshot.counted.rps {
+        format!(
+            " (without client groups that have a level of their own; {:.1} requests/s in all)",
+            snapshot.rps
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{changed} from {} to {} ({bits} bits): {:.1} requests/s, {:.1} upstream 404s/s, \
+         {:.1} gated/s{total}",
+        change.from,
+        change.to,
+        snapshot.counted.rps,
+        snapshot.counted.not_found_per_sec,
+        snapshot.counted.gated_per_sec,
+    )
 }
 
 /// The log text about client groups that got a protection level of their own: how
 /// many, and the busiest of them as networks with their rates.
-fn gated_groups(config: &Config, gated: &NewlyGated) -> String {
+fn gated_groups(config: &Config, gated: &NewlyGated, observing: bool) -> String {
     let examples: Vec<String> = gated
         .examples
         .iter()
@@ -627,10 +722,11 @@ fn gated_groups(config: &Config, gated: &NewlyGated) -> String {
             )
         })
         .collect();
-    let got = if gated.count == 1 {
-        "client group got a protection level of its own"
-    } else {
-        "client groups got protection levels of their own"
+    let got = match (observing, gated.count) {
+        (false, 1) => "client group got a protection level of its own",
+        (false, _) => "client groups got protection levels of their own",
+        (true, 1) => "client group would get a protection level of its own",
+        (true, _) => "client groups would get protection levels of their own",
     };
     let more = if gated.count > examples.len() {
         ", ..."
@@ -638,6 +734,47 @@ fn gated_groups(config: &Config, gated: &NewlyGated) -> String {
         ""
     };
     format!("{} {got}: {}{more}", gated.count, examples.join(", "))
+}
+
+/// Serves the metrics listener until shutdown begins, then lets its open requests finish.
+///
+/// It has a loop of its own, so that whoever keeps connecting here does not hold up the
+/// loop that accepts visitors and the operator.
+async fn metrics_loop(state: Arc<State>, listener: TcpListener, mut stop: watch::Receiver<Stage>) {
+    let places = Arc::new(Semaphore::new(MAX_METRICS_CONNECTIONS));
+    let mut connections = JoinSet::new();
+    loop {
+        // A place first, as on the proxy listener. The semaphore is never closed.
+        let accepted = async {
+            let place = Arc::clone(&places).acquire_owned().await.ok();
+            (listener.accept().await, place)
+        };
+        let (accepted, place) = tokio::select! {
+            accepted = accepted => accepted,
+            () = stopping(&mut stop) => break,
+        };
+        match accepted {
+            Ok((stream, peer)) => {
+                let conn = ConnInfo {
+                    peer,
+                    stop: stop.clone(),
+                    place: None,
+                };
+                let serving = serve_connection(Arc::clone(&state), stream, conn, Role::Metrics);
+                connections.spawn(async move {
+                    tokio::join!(serving, tokio::time::sleep(METRICS_PLACE_TIME));
+                    drop(place);
+                });
+                while connections.try_join_next().is_some() {}
+            }
+            Err(error) => {
+                tracing::warn!("cannot accept a connection to the metrics listener: {error}");
+                tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
+            }
+        }
+    }
+    drop(listener);
+    while connections.join_next().await.is_some() {}
 }
 
 /// Drops idle rate-limiter keys every [`CLEANUP_INTERVAL`].
@@ -762,18 +899,61 @@ mod tests {
             count: 1,
             examples: vec![group("203.0.113.7", 2, 812.34, 0.0)],
         };
+        let one = "203.0.113.0/24 (level 2, 812.3 requests/s, 0.0 upstream 404s/s)";
         assert_eq!(
-            gated_groups(&config, &gated),
-            "1 client group got a protection level of its own: \
-             203.0.113.0/24 (level 2, 812.3 requests/s, 0.0 upstream 404s/s)"
+            gated_groups(&config, &gated, false),
+            format!("1 client group got a protection level of its own: {one}")
+        );
+        assert_eq!(
+            gated_groups(&config, &gated, true),
+            format!("1 client group would get a protection level of its own: {one}")
         );
         gated.count = 57;
         gated.examples.push(group("2001:db8:1:2::3", 1, 60.0, 7.5));
+        let more = "2001:db8:1::/48 (level 1, 60.0 requests/s, 7.5 upstream 404s/s), ...";
         assert_eq!(
-            gated_groups(&config, &gated),
-            "57 client groups got protection levels of their own: \
-             203.0.113.0/24 (level 2, 812.3 requests/s, 0.0 upstream 404s/s), \
-             2001:db8:1::/48 (level 1, 60.0 requests/s, 7.5 upstream 404s/s), ..."
+            gated_groups(&config, &gated, false),
+            format!("57 client groups got protection levels of their own: {one}, {more}")
+        );
+        assert_eq!(
+            gated_groups(&config, &gated, true),
+            format!("57 client groups would get protection levels of their own: {one}, {more}")
+        );
+    }
+
+    #[test]
+    fn level_changes_are_logged_with_the_rates_that_caused_them() {
+        let mut snapshot = EngineSnapshot {
+            rps: 253.12,
+            not_found_per_sec: 1.0,
+            ..EngineSnapshot::default()
+        };
+        snapshot.counted.rps = 253.12;
+        snapshot.counted.not_found_per_sec = 1.0;
+        let up = LevelChange { from: 0, to: 1 };
+        let rates = "253.1 requests/s, 1.0 upstream 404s/s, 0.0 gated/s";
+        assert_eq!(
+            level_change(up, 16, &snapshot, false),
+            format!("raised from 0 to 1 (16 bits): {rates}")
+        );
+        assert_eq!(
+            level_change(up, 16, &snapshot, true),
+            format!("would rise from 0 to 1 (16 bits): {rates}")
+        );
+        // Traffic that groups with a level of their own are to blame for.
+        snapshot.rps = 1000.0;
+        let down = LevelChange { from: 2, to: 1 };
+        let rates = format!(
+            "{rates} (without client groups that have a level of their own; 1000.0 requests/s \
+             in all)"
+        );
+        assert_eq!(
+            level_change(down, 16, &snapshot, false),
+            format!("lowered from 2 to 1 (16 bits): {rates}")
+        );
+        assert_eq!(
+            level_change(down, 16, &snapshot, true),
+            format!("would fall from 2 to 1 (16 bits): {rates}")
         );
     }
 }

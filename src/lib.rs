@@ -14,7 +14,7 @@
 //! | [`adaptive`]  | Load/anomaly driven protection level with hysteresis                   |
 //! | [`ratelimit`] | Keyed rate limiters (per token, per IP block) with bounded memory      |
 //! | [`policy`]    | Route matching, navigation detection and the pure [`policy::decide`]   |
-//! | [`server`]    | HTTP glue: proxying, challenge/verify endpoints, admin endpoint        |
+//! | [`server`]    | HTTP glue: proxying, challenge/verify endpoints, admin endpoint, metrics |
 //!
 //! Every module except [`server`] is HTTP-framework-agnostic: it works on plain
 //! values (`&[u8]` header values, `IpAddr`, integers) and never performs network I/O.
