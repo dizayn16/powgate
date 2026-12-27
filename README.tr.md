@@ -446,7 +446,7 @@ RSS okuyucular ise bulmaca çözemez; onlar için bir rota ya da `allowlist` iç
 gerekebilir. powgate listeleri kendisi indirmez, bunu küçük bir cron işi yapar.
 [docs/SUSPECT-LISTS.md](docs/SUSPECT-LISTS.md) (İngilizce) bunun için bir betik içerir; listelerin
 neye yaradığını, botların dışında kimleri etkilediğini ve kimseye challenge göstermeden nasıl
-deneneceğini anlatır.
+deneneceğini anlatır. Listeler için powgate v0.4.0 veya daha yenisi gerekir.
 
 ### Uygulamaya ne ulaşır
 

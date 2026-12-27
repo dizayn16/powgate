@@ -14,7 +14,7 @@ suspects:
 
 powgate brings no lists along and does not download any. It reads files, and notices within a
 few seconds when there is a new one. The keys and the format are in
-[CONFIG.md](CONFIG.md#suspects).
+[CONFIG.md](CONFIG.md#suspects). Lists need powgate v0.4.0 or later.
 
 - [What lists are good for](#what-lists-are-good-for)
 - [Who is hit besides bots](#who-is-hit-besides-bots)

@@ -428,7 +428,7 @@ address is on a list solves one puzzle and goes on. API clients, webhooks and fe
 cannot do that, and may need a route or an entry in the `allowlist`. powgate does not download
 lists; a small cron job does. [docs/SUSPECT-LISTS.md](docs/SUSPECT-LISTS.md) has one, and says
 what lists are good for, whom they hit besides bots, and how to try one without challenging
-anybody.
+anybody. Lists need powgate v0.4.0 or later.
 
 ### What the application receives
 
