@@ -60,7 +60,7 @@ pub struct Config {
     /// Address of the public (proxy) listener. Default `127.0.0.1:8080`.
     /// Port 0 asks the OS for an ephemeral port (useful in tests).
     pub listen: SocketAddr,
-    /// The single upstream origin (plain HTTP in v0.1). Required.
+    /// The single upstream origin (plain HTTP). Required.
     pub upstream: Upstream,
     /// Address of the admin listener (`/healthz`, `/status`, `/metrics`, `PUT /mode`), or
     /// `None` to disable it (the default). Always a loopback address.
@@ -207,7 +207,7 @@ impl Config {
     }
 }
 
-/// The upstream origin (`upstream:` key). v0.1 supports `http://` only.
+/// The upstream origin (`upstream:` key). Only `http://` is supported.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Upstream {
     /// Host as written in the URL, lowercased, without brackets for IPv6
@@ -1324,7 +1324,7 @@ fn upstream(url: &str) -> Result<Upstream, String> {
         .split_once("://")
         .ok_or("must be an http:// URL such as http://127.0.0.1:3000")?;
     if scheme.eq_ignore_ascii_case("https") {
-        return Err("https:// upstreams are not supported in v0.1; use http://".to_owned());
+        return Err("https:// upstreams are not supported yet; use http://".to_owned());
     }
     if !scheme.eq_ignore_ascii_case("http") {
         return Err("must be an http:// URL such as http://127.0.0.1:3000".to_owned());

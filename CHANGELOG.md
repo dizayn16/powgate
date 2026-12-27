@@ -9,100 +9,77 @@ Before 1.0, minor versions may change the configuration, the wire protocol and t
 
 ## [Unreleased]
 
-### Added
+## [0.2.0] - 2026-12-27
 
-- Container image `ghcr.io/dizayn16/powgate` for `linux/amd64` and `linux/arm64`,
-  published to the GitHub Container Registry for every release, starting with
-  v0.1.0. It contains the static Linux binaries of the GitHub Release, checked
-  against its `SHA256SUMS` and not recompiled, and has a signed provenance
-  attestation (`gh attestation verify`).
-- A demo with Docker Compose in `examples/compose`: a small website behind Caddy and
-  powgate, and two attackers that show the two ways the gate can close. `flood` is one
-  noisy client, `swarm` a hundred networks that send a few requests each.
-- Attribution of traffic to its sources, so that one client no longer puts the gate in
-  front of everyone. Every adaptive engine now also measures each client group (an
-  IPv4 client's `cookie.ipv4_prefix` block, an IPv6 client's network of
-  `limits.ipv6_concurrency_prefix` bits) by itself. A group that reaches
-  `adaptive.source_share` (new, default 0.25, at most 0.5) times a threshold gets a
-  protection level of its own with the very request that crosses the line. Only that
-  group is challenged, and what it sends from then on does not count towards the level
-  for everyone. Neither does what it gets through because its clients solve the
-  challenges: only the limits for verified traffic bound that (`limits.per_token_rps`,
-  `limits.per_block_rps`). Route engines inherit the key or set their own. At most
-  `limits.max_keys` groups are measured per engine; further ones only count together.
-- `/status`: every engine has `counted`, the rates that the level for everyone is
-  computed from, and `sources`, how many client groups are tracked and gated by
-  themselves. `rps`, `not_found_per_sec` and `gated_per_sec` stay the totals.
-- A warning in the log when client groups get a level of their own, with up to three of
-  their networks and rates; at most one line per engine and second.
-- At startup, one log line per engine says from which rates on a client group gets a
-  level of its own, and a warning follows if ordinary visitors reach them: if the global
-  levels, or those of a route with the prefix `/`, leave a group less than 100 requests at
-  once, which a single page can take, or if a single request or upstream `404` is enough in
-  any engine. `powgate --check-config` prints the same warnings to stderr; its status and
-  stdout are as before.
-- Mode `observe`, a dry run of `auto`, in the configuration, `PUT /mode` and `/status`.
-  The engines and the gate decide as in `auto`, but the gate refuses nothing: what it
-  would refuse is forwarded and counted (`would_refuse` in `/status`,
-  `powgate_would_refuse_total` in `/metrics`), and the log says which levels would have
-  changed. powgate warns at startup and with `--check-config` that nothing is challenged in
-  this mode. Use it to check the thresholds on real traffic.
-- `GET`/`HEAD /metrics` in the Prometheus text format: every request on a non-reserved path
-  by the action of its route and its outcome, solution submissions, answers and errors of
-  the upstream, the protection levels and rates of every engine, connections, tunnels and
-  requests in flight next to their limits, and the keys of the rate limiters. Three alerts
-  to begin with are in `examples/compose/alerts.yml`.
-- `metrics_listen` (new, default `null`): a listener on any address that serves only
-  `/metrics` and `/healthz`, for a Prometheus or a probe in another container. It has no
-  authentication; keep it in a private network. The admin API serves `/metrics` as well.
-  The demo has an optional Prometheus that reads it.
-- A warning in the log, at most once in 10 minutes, when a peer that is not in
-  `trusted_proxies` sends `X-Forwarded-For` from a loopback, private, shared, link-local
-  or unique local address: most likely that is the front proxy, and without the entry all
-  visitors count as one client. Peers with public addresses are never named.
+One flooding client no longer closes the gate for everybody: powgate challenges the network
+that floods, and nobody else notices. A dry run (`mode: observe`) shows on your real traffic
+what powgate would do, Prometheus can read what it does, and a demo with Docker Compose lets
+you attack a small website on your own computer.
+
+**Before you upgrade from v0.1.0,** read "Changed", and run `powgate --check-config` with
+your configuration: it warns if the new rules could hit ordinary visitors.
 
 ### Changed
 
-- **With the default configuration, a single client group is now challenged from 50
-  requests/s or 7.5 upstream `404`s/s on (500 or 75 at once), a quarter of what used to
-  raise the level for everyone.** That also holds for a group that is merely large: an
-  office, a carrier's NAT, or all visitors if `trusted_proxies` misses the front proxy.
-  Allowlist such a network, raise the thresholds or `adaptive.source_share`, or set
-  `adaptive.source_share: null` to get the behaviour of v0.1 back. **Sites with an `rps`
-  below 40 in the global levels should raise it or `adaptive.source_share`:** otherwise a
-  single visitor who opens one page with many files is challenged in the middle of it.
-  `powgate --check-config` warns about such a configuration.
-- The adaptive engines no longer measure the requests of allowlisted clients. The gate
-  never stops them, so they must not raise the level for others.
-
-### Fixed
-
-- The log can no longer stop powgate. In v0.1.0, a line that could not be written to stderr,
-  because whoever read it was gone, ended the task that lowers protection levels again, so
-  that a closed gate stayed closed; and it ended the whole process at the limit of
-  connections. If nobody read stderr, for example because a container's log driver did not
-  keep up, powgate waited. Now a thread of its own writes the log. powgate never waits for
-  it, keeps up to 1 MB of lines, drops what does not fit, and then says in the log how many
-  lines are missing.
-- A second SIGTERM or SIGINT ends powgate at once, also while a lookup of the upstream's
-  name hangs. In v0.1.0 it waited for that, and so did the end of every shutdown.
-- A one-second tick of the adaptive engines that came late made all later ones late, too.
-  When they had shifted by almost a second, the measured rates could be too high by up to
-  two seconds' requests, which could raise a level for no reason.
-- In mode `off`, lines in the log about protection levels start with
-  `mode off, nothing is challenged:` and say what would have happened. In v0.1.0 they said
-  that the level was raised.
-- Connections that cannot be accepted, for example because there are no file descriptors
-  left, are logged at most once a minute, with their number, and no longer ten times per
-  second.
+- **A single client network is now challenged alone, from a quarter of a threshold on:** 50
+  requests/s or 7.5 upstream `404`s/s with the default configuration, or 500 and 75 at once.
+  In v0.1.0 there was only one level for everybody. This also concerns networks that are
+  merely large: an office, a carrier's NAT, or all of your visitors if `trusted_proxies`
+  misses your front proxy. Put such a network into `allowlist`, raise the thresholds or
+  `adaptive.source_share`, or set `adaptive.source_share: null` to get the behaviour of
+  v0.1.0 back.
+- **Networks that are challenged alone and solve the challenges get through,** up to 300
+  requests/s each (`limits.per_block_rps`), and no longer raise the level for everybody,
+  however many there are. Lower that limit if it is too much for your application.
+- **If your global levels have an `rps` below 40,** raise it or `adaptive.source_share`.
+  Otherwise a visitor who opens one page with many files is challenged in the middle of it.
+- The requests of allowlisted clients are no longer measured. The gate never stops them, so
+  they must not raise the level for others.
 
 ### Security
 
-- In v0.1.0, a single IPv6 client group (a `/48` by default) could hold all connections of
-  `limits.max_connections` and so keep every visitor waiting, by submitting solutions to
-  `/.powgate/verify` whose bodies arrive slowly. A submission now takes one of its client
-  group's `limits.per_block_in_flight` places, like a forwarded request, before powgate
-  reads its body, and gets `429 rate_limited` with `Retry-After: 1` if there is none left.
+- One IPv6 network could keep every visitor of v0.1.0 waiting: by submitting solutions whose
+  bodies arrive slowly, a single `/48` could hold all connections of
+  `limits.max_connections`. Submissions now count towards `limits.per_block_in_flight`, like
+  forwarded requests.
+
+### Added
+
+- **Levels for single networks.** Every engine measures each client network by itself (an
+  IPv4 client's `/24`, an IPv6 client's `/48` by default). One that reaches
+  `adaptive.source_share` (new, default 0.25) times a threshold gets a level of its own, with
+  the very request that crosses the line. What it sends from then on does not count towards
+  the level for everybody. The log names such networks, and `/status` counts them.
+- **Mode `observe`,** a dry run of `auto`: nothing is challenged, but powgate counts what it
+  would have refused and logs which levels would have changed. The README recommends going
+  live with it.
+- **`/metrics`** in the Prometheus text format, on the admin API and on the new optional
+  listener `metrics_listen`, which serves only `/metrics` and `/healthz` and may have any
+  address. It has no authentication, so keep it in a private network. Three alerts to begin
+  with are in `examples/compose/alerts.yml`.
+- **A demo** in `examples/compose`: a small website behind Caddy and powgate, two attackers,
+  and a Prometheus if you like.
+- **Hints about configurations that go wrong:** a warning if one page view is enough to be
+  challenged, and one if a peer with a private address sends `X-Forwarded-For` but is not in
+  `trusted_proxies`, which is most likely your front proxy.
+- **A container image** for every release since v0.1.0, `ghcr.io/dizayn16/powgate`, for
+  `linux/amd64` and `linux/arm64`. It contains the binaries of the release and has a signed
+  provenance attestation.
+
+### Fixed
+
+- The log can no longer stop powgate. In v0.1.0, a line that could not be written to stderr
+  ended the task that lowers the levels again, so that a closed gate stayed closed, and a
+  stderr that nobody read, such as that of a container whose log driver does not keep up,
+  made powgate wait. Now nobody waits for the log. Lines that do not fit into 1 MB are
+  dropped, and the log says how many.
+- A second SIGTERM or SIGINT ends powgate at once, and a shutdown does not take longer than
+  it should, also while a lookup of the upstream's name hangs.
+- One late tick of the engines no longer makes all later ones late, which could make the
+  measured rates too high.
+- In mode `off`, the log no longer sounds as if the gate were closed.
+- Connections that cannot be accepted, for example because there are no file descriptors
+  left, are logged at most once a minute instead of ten times per second.
 
 ## [0.1.0] - 2026-12-19
 
@@ -215,5 +192,6 @@ Hardening from a security review of the server, before the first release:
   with a strip prefix (write `/admin/`, not `/index.php/admin/`), a suspicious `pass`
   prefix, and a `%` in a prefix that is not followed by two hex digits.
 
-[Unreleased]: https://github.com/dizayn16/powgate/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/dizayn16/powgate/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/dizayn16/powgate/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/dizayn16/powgate/releases/tag/v0.1.0

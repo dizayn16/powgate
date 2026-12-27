@@ -58,6 +58,18 @@ jobs:
           docker compose version
           docker compose --profile attack --profile watch --profile metrics config --quiet
 
+      # Who tries the demo gets the published image, while the steps below test the code of
+      # this commit. So the configuration must not need anything newer than that image.
+      - name: The published image accepts the configuration
+        run: |
+          image="$(docker compose config --format json | jq --raw-output .services.powgate.image)"
+          if docker pull --quiet "$image"; then
+            docker run --rm --volume "$PWD/powgate.yaml:/etc/powgate/config.yaml:ro" \
+              "$image" --check-config
+          else
+            echo "::notice::$image is not published yet. Until then, the demo compiles powgate."
+          fi
+
       - name: Build
         run: docker compose build
 

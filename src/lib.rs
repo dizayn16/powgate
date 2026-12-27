@@ -1,7 +1,7 @@
 //! powgate: a reverse proxy that turns on a browser proof-of-work gate by itself
 //! when traffic looks like an attack, and stays fully transparent otherwise.
 //!
-//! Topology (v0.1): `Internet -> Caddy/Nginx (TLS) -> powgate -> application`.
+//! Topology: `Internet -> Caddy/Nginx (TLS) -> powgate -> application`.
 //!
 //! # Module map
 //!

@@ -4,7 +4,7 @@
 # Proxy listener; the TLS front proxy (Caddy/Nginx) connects here.
 listen: "127.0.0.1:8080"
 
-# The application (required). Plain http:// only in v0.1.
+# The application (required). Plain http:// only.
 upstream: "http://127.0.0.1:3000"
 
 # Admin API: GET/HEAD /healthz, /status and /metrics, PUT /mode. No authentication,

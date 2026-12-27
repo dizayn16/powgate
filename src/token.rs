@@ -36,7 +36,7 @@ pub const MAX_TOKEN_LEN: usize = 59;
 /// further ones are ignored.
 pub const MAX_COOKIES_CHECKED: usize = 8;
 
-/// The key id used by v0.1.
+/// The key id of the only key.
 pub const DEFAULT_KID: &str = "k1";
 
 /// A key id: 1 to 8 characters from `[a-z0-9]`.
@@ -63,7 +63,7 @@ impl Default for Kid {
 }
 
 /// The key that issues and verifies tokens: a key id plus the shared secret.
-/// v0.1 knows exactly one key; tokens with another kid are rejected with
+/// powgate knows exactly one key; tokens with another kid are rejected with
 /// [`TokenError::UnknownKid`].
 #[derive(Clone, Debug)]
 pub struct TokenKey {
