@@ -44,7 +44,7 @@ bir bulmaca çözüp devam ediyor. [Kendiniz deneyin](#deneyin).
 - **Gizliliğe saygılı.** Tek bir zorunlu güvenlik çerezi; takip yok, üçüncü taraf
   isteği yok.
 
-> **Durum: v0.1, deneysel.** powgate yeni bir proje ve henüz bağımsız bir güvenlik
+> **Durum: v0.2, deneysel.** powgate yeni bir proje ve henüz bağımsız bir güvenlik
 > denetiminden geçmedi. Yapılandırma, protokol, `/status` çıktısı ve metrikler 1.0'dan
 > önce değişebilir. Önce bir test (staging) sitesinde deneyin, sonra da kimseye challenge
 > göstermeden [gerçek trafiğinizi izleyin](#önce-izleyin-sonra-koruyun).
@@ -72,9 +72,9 @@ powgate ilk saldırıyı kaynağında durdurur ve siz hiçbir şey fark etmezsin
 koruma herkes için devreye girer: tarayıcınız bir bulmaca çözer, sonra sayfa kaldığı yerden
 devam eder.
 
-powgate kaynak kodundan derlendiği için ilk açılış birkaç dakika sürer. Ne gördüğünüzü,
-korumayı terminalde ya da Prometheus'ta nasıl izleyebileceğinizi
-[demonun README'si](examples/compose/README.md) anlatır (İngilizce).
+İlk açılışta yaklaşık 50 MB indirilir. Ne gördüğünüzü, korumayı terminalde ya da
+Prometheus'ta nasıl izleyebileceğinizi [demonun README'si](examples/compose/README.md)
+anlatır (İngilizce).
 
 ## İçindekiler
 
@@ -436,7 +436,7 @@ Her sürüm, GitHub Container Registry'de `linux/amd64` ve `linux/arm64` için b
 konteyner imajı olarak da yayımlanır:
 
 ```sh
-docker pull ghcr.io/dizayn16/powgate:0.1.0
+docker pull ghcr.io/dizayn16/powgate:0.2.0
 ```
 
 İmajda [GitHub sürümündeki](https://github.com/dizayn16/powgate/releases) statik
@@ -445,18 +445,18 @@ kopyalanırlar, yeniden derlenmezler. Taban distroless'tır (shell yok); `LICENS
 `config.example.yaml` dosyaları `/usr/share/doc/powgate/` altındadır. İmaj root
 olmayan 65532 kullanıcısıyla çalışır, 8080 portunu açar ve yapılandırmayı
 `/etc/powgate/config.yaml` dosyasından okur. Her sürüm kendi sürüm numarasıyla
-(`0.1.0`) ve minör sürümüyle (`0.1`) etiketlenir, en yeni sürüm ayrıca `latest`
+(`0.2.0`) ve minör sürümüyle (`0.2`) etiketlenir, en yeni sürüm ayrıca `latest`
 etiketini alır; ön sürümler (pre-release) yalnızca kendi sürüm numarasını alır. Her
 imajın, onu oluşturan bu depodaki iş akışı çalıştırmasını (workflow run) belirten
 imzalı bir köken kaydı (provenance attestation) vardır; bunu
 [GitHub CLI](https://cli.github.com/) ile doğrulayabilirsiniz:
 
 ```sh
-gh attestation verify oci://ghcr.io/dizayn16/powgate:0.1.0 --repo dizayn16/powgate
+gh attestation verify oci://ghcr.io/dizayn16/powgate:0.2.0 --repo dizayn16/powgate
 ```
 
 İmajı kaynaktan kendiniz derlemek isterseniz [Dockerfile](Dockerfile) dosyasını
-kullanın ve aşağıda `ghcr.io/dizayn16/powgate:0.1.0` yerine `powgate` yazın:
+kullanın ve aşağıda `ghcr.io/dizayn16/powgate:0.2.0` yerine `powgate` yazın:
 
 ```sh
 docker build -t powgate .
@@ -480,7 +480,7 @@ docker run -d --name powgate --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
   -v "$PWD/config.yaml:/etc/powgate/config.yaml:ro" \
   --env-file powgate.env \
-  ghcr.io/dizayn16/powgate:0.1.0
+  ghcr.io/dizayn16/powgate:0.2.0
 ```
 
 - **`listen` değeri `0.0.0.0:8080` olmalı.** Varsayılan `127.0.0.1:8080` yalnızca
@@ -958,7 +958,7 @@ uygulamanızdan uzak tutar. Neyi yapmadığını da açıkça söylemek gerekir:
 - **Anahtarı değiştirmek** tüm tokenları ve açık challenge'ları geçersiz kılar;
   koruma etkinse ziyaretçiler yeni bir challenge çözer. Kademeli anahtar rotasyonu
   yol haritasında.
-- **v0.1'in kapsamı.** Instance başına tek upstream, upstream'e düz HTTP/1.1, kendi
+- **Kapsam.** Instance başına tek upstream, upstream'e düz HTTP/1.1, kendi
   TLS desteği yok ve henüz bağımsız bir güvenlik denetimi yapılmadı.
 
 ## Gizlilik
@@ -1021,7 +1021,7 @@ farklıdır:
 | Durum                 | HMAC ile imzalı challenge ve tokenlar, bellekte sayaçlar; kurulacak bir şey yok | geçici veriler için bir depolama altyapısı: varsayılan olarak bellek; ya da bbolt, S3 uyumlu depolama veya Valkey |
 | Entegrasyon           | reverse proxy                                                 | reverse proxy ya da proxy'nizin yanında subrequest kimlik doğrulaması |
 | Dil ve lisans         | Rust, MIT                                                     | Go, MIT                                                       |
-| Olgunluk              | v0.1, deneysel                                                | olgun ve yaygın kullanımda                                    |
+| Olgunluk              | v0.2, deneysel                                                | olgun ve yaygın kullanımda                                    |
 
 Zengin bir politika diliyle sürekli açık bir bot filtresi istiyorsanız Anubis daha
 kapsamlı ve kendini kanıtlamış bir seçimdir. powgate başka bir dengeyi hedefler:
@@ -1032,7 +1032,7 @@ issue açın.)
 
 ## Yol haritası
 
-v0.1 sonrası için fikirler; belirli bir sırası yok ve söz değildir:
+v0.2 sonrası için fikirler; belirli bir sırası yok ve söz değildir:
 
 - ForwardAuth / `auth_request` modu (powgate'in bir proxy'nin yanında
   çalışabilmesi için)

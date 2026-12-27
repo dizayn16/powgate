@@ -42,7 +42,7 @@ one and goes on. [Try it yourself](#try-it).
 - **Private.** One strictly necessary security cookie, no tracking and no
   third-party requests.
 
-> **Status: v0.1, experimental.** powgate is young and has not had an external
+> **Status: v0.2, experimental.** powgate is young and has not had an external
 > security audit. The configuration, the wire protocol, the `/status` output and the
 > metrics may change before 1.0. Try it on a staging site first, and then
 > [observe your real traffic](#observe-first-then-protect) before you let it challenge
@@ -70,9 +70,8 @@ docker compose run --rm swarm   # a hundred networks, two requests per second ea
 powgate stops the flood where it comes from, and you notice nothing. The swarm closes the
 gate for everybody: your browser solves a puzzle, and then the page goes on.
 
-The first start takes a few minutes, because powgate is compiled from its source code.
-[The demo's README](examples/compose/README.md) explains what you see, and how to watch
-the gate in a terminal or in Prometheus.
+The first start downloads about 50 MB. [The demo's README](examples/compose/README.md)
+explains what you see, and how to watch the gate in a terminal or in Prometheus.
 
 ## Contents
 
@@ -417,7 +416,7 @@ Every release is also published as a container image for `linux/amd64` and
 `linux/arm64` on the GitHub Container Registry:
 
 ```sh
-docker pull ghcr.io/dizayn16/powgate:0.1.0
+docker pull ghcr.io/dizayn16/powgate:0.2.0
 ```
 
 The image contains the same static binaries as the
@@ -426,17 +425,17 @@ against its `SHA256SUMS` and copied in, not recompiled. The base is distroless (
 shell), and `LICENSE` and `config.example.yaml` are in `/usr/share/doc/powgate/`.
 The image runs as the non-root user 65532, exposes port 8080 and reads its
 configuration from `/etc/powgate/config.yaml`. Each release is tagged with its
-version (`0.1.0`) and its minor version (`0.1`), and the newest one also with
+version (`0.2.0`) and its minor version (`0.2`), and the newest one also with
 `latest`; pre-releases only get their version. Each image has a signed provenance
 attestation that names the workflow run of this repository that created it; check
 it with the [GitHub CLI](https://cli.github.com/):
 
 ```sh
-gh attestation verify oci://ghcr.io/dizayn16/powgate:0.1.0 --repo dizayn16/powgate
+gh attestation verify oci://ghcr.io/dizayn16/powgate:0.2.0 --repo dizayn16/powgate
 ```
 
 To build an image from source instead, use the [Dockerfile](Dockerfile), and write
-`powgate` instead of `ghcr.io/dizayn16/powgate:0.1.0` below:
+`powgate` instead of `ghcr.io/dizayn16/powgate:0.2.0` below:
 
 ```sh
 docker build -t powgate .
@@ -460,7 +459,7 @@ docker run -d --name powgate --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
   -v "$PWD/config.yaml:/etc/powgate/config.yaml:ro" \
   --env-file powgate.env \
-  ghcr.io/dizayn16/powgate:0.1.0
+  ghcr.io/dizayn16/powgate:0.2.0
 ```
 
 - **`listen` must be `0.0.0.0:8080`.** The default `127.0.0.1:8080` only accepts
@@ -907,7 +906,7 @@ from your application. What it does not do matters just as much:
 - **Secret rotation** invalidates all tokens and open challenges; while the gate is
   active, visitors simply solve a new challenge. Gradual key rotation is on the
   roadmap.
-- **Scope of v0.1.** One upstream per instance, plain HTTP/1.1 to it, no TLS of its
+- **Scope.** One upstream per instance, plain HTTP/1.1 to it, no TLS of its
   own, and no external security audit yet.
 
 ## Privacy
@@ -966,7 +965,7 @@ problem, and the defaults differ:
 | State                 | HMAC-signed challenges and tokens, counters in memory; nothing to set up | a storage backend for temporary data: in memory by default, or bbolt, S3-compatible storage or Valkey |
 | Integration           | reverse proxy                                                 | reverse proxy, or subrequest authentication next to your proxy |
 | Language and license  | Rust, MIT                                                     | Go, MIT                                                       |
-| Maturity              | v0.1, experimental                                            | mature and widely deployed                                    |
+| Maturity              | v0.2, experimental                                            | mature and widely deployed                                    |
 
 If you want always-on filtering of scrapers with a rich policy language, Anubis is
 the more complete and proven choice. powgate aims at a different trade-off: a site
@@ -976,7 +975,7 @@ outdated or unfair, please open an issue.)
 
 ## Roadmap
 
-Ideas for releases after v0.1, in no particular order and without promises:
+Ideas for releases after v0.2, in no particular order and without promises:
 
 - ForwardAuth / `auth_request` mode, so that powgate can run beside a proxy
 - a WebAssembly solver, and memory-hard puzzles (Argon2 or scrypt) as an option

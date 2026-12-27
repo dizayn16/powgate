@@ -470,7 +470,7 @@ context.
 
 ```text
 token = "v1" "." kid "." exp "." bits "." mac
-kid   = 1*8( %x61-7A / %x30-39 )        ; [a-z0-9], v0.1 issues "k1"
+kid   = 1*8( %x61-7A / %x30-39 )        ; [a-z0-9], powgate issues "k1"
 exp   = "0" / ( %x31-39 *19DIGIT )      ; unix seconds, value ≤ 2^64 − 1
 bits  = "0" / ( %x31-39 *2DIGIT )       ; value ≤ 255
 mac   = 22( ALPHA / DIGIT / "-" / "_" ) ; b64u of 16 bytes, canonical (§2.3)
@@ -496,7 +496,7 @@ A cookie value is checked in this order:
 
 1. It matches the grammar of §6.1 exactly: no surrounding whitespace, no quotes,
    no other characters, all values in range. Otherwise **malformed**.
-2. Its `kid` is a key id the server has (v0.1: only `k1`). Otherwise **unknown kid**.
+2. Its `kid` is a key id the server has (so far only `k1`). Otherwise **unknown kid**.
 3. The MAC recomputed for this request's context equals `mac`, compared in
    constant time. Otherwise **bad MAC**.
 4. `now < exp`. Otherwise **expired**.

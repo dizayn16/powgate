@@ -19,7 +19,7 @@ cd powgate/examples/compose
 docker compose up
 ```
 
-The first start takes a few minutes, because powgate is compiled from its source code.
+The first start downloads about 50 MB.
 (powgate then warns that no secret is configured. That is fine here.) When the messages
 stop, open <http://localhost:8080>.
 
@@ -135,9 +135,7 @@ docker compose --profile metrics down --rmi all
 ```
 
 This removes the containers, the networks and the images. (`--profile metrics` is there
-for Prometheus, which would go on running otherwise.) Docker still keeps the
-intermediate results of the build. `docker builder prune` deletes them, but for all your
-projects at once.
+for Prometheus, which would go on running otherwise.)
 
 ## How it is built
 
@@ -188,5 +186,6 @@ site.
   port 9090, the one of Prometheus, the line is `PROMETHEUS_PORT=9095`.
 - **"Pool overlaps with other one on this address space":** another Docker network uses
   one of the ranges that begin with `10.213`. `compose.yaml` says what to change.
-- **You updated the repository, but the demo is still the old one:** start it with
-  `docker compose up --build`.
+- **You want to try a change to powgate itself:** `docker compose up --build` compiles it
+  from the source code in your copy of the repository, which takes a few minutes the first
+  time. `docker compose pull powgate` brings the published image back.

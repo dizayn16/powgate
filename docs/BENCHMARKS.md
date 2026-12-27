@@ -20,8 +20,9 @@ numbers. In short:
 
 ## Results
 
-Apple M5 with 10 cores, macOS 27.3.1, Rust 1.100.1, commit `1e9693d`, 27 December 2026.
-Nothing else was running.
+Apple M5 with 10 cores, macOS 27.3.1, Rust 1.100.1, 27 December 2026. Nothing else
+was running. The code is that of v0.2.0, at commit `1e9693d`, which still called itself
+0.1.0.
 
 ```text
 powgate 0.1.0 on macos/aarch64, 10 logical cores
