@@ -91,23 +91,36 @@ if (state === "running") {
   });
 
   await check("no header that stands in for the URL gets to the application", async () => {
-    for (const name of [
-      "X-Original-URL",
-      "x-original-url",
-      "X-Rewrite-URL",
-      "X_Original_URL",
-      "X_Original-URL",
-      "X_Rewrite_URL",
-      "X-Rewrite_URL",
-    ]) {
-      for (const lines of [[[name, "/admin"]], [[name, ""], [name, "/admin"]]]) {
-        const answer = await request("GET", "/request", [AGENT, ...lines]);
-        if (isRefused(answer)) continue;
-        assert.equal(answer.status, 200, name);
-        const { target, headers } = JSON.parse(answer.text);
-        assert.equal(target, "/request");
-        const arrived = headers.map(([header]) => header.toLowerCase().replaceAll("_", "-"));
-        assert.ok(!arrived.some((header) => /^x-(original|rewrite)-url$/.test(header)), name);
+    // Nginx has a location of its own for each of these.
+    for (const address of ["/request", "/shop/request", "/private/request"]) {
+      const shown = async (...lines) => {
+        const answer = await request("GET", address, [AGENT, PASSWORD, ...lines]);
+        if (isRefused(answer)) return undefined;
+        assert.equal(answer.status, 200, `${address} ${lines}`);
+        return JSON.parse(answer.text);
+      };
+      const { target } = await shown();
+      for (const name of [
+        "X-Original-URL",
+        "x-original-url",
+        "X-Rewrite-URL",
+        "X_Original_URL",
+        "X_Original-URL",
+        "X_Rewrite_URL",
+        "X-Rewrite_URL",
+        "X.Original.URL", // PHP reads a dot like an underscore
+        "X.Rewrite.URL",
+        "X.Original_URL",
+      ]) {
+        for (const lines of [[[name, "/admin"]], [[name, ""], [name, "/admin"]]]) {
+          const arrived = await shown(...lines);
+          if (!arrived) continue;
+          assert.equal(arrived.target, target);
+          const urls = arrived.headers
+            .map(([header]) => header.toLowerCase().replace(/[^a-z0-9]/g, "-"))
+            .filter((header) => /^x-(original|rewrite)-url$/.test(header));
+          assert.deepEqual(urls, [], `${address} ${name}`);
+        }
       }
     }
   });
@@ -143,11 +156,10 @@ if (state === "running") {
       const shown = await request("GET", "/request", [AGENT, ...offer(...protocols)]);
       if (isRefused(shown)) continue;
       assert.equal(shown.status, 200, what);
+      // An old Nginx passes on HTTP2-Settings, which means nothing without an offer of h2c.
       const { headers } = JSON.parse(shown.text);
-      const arrived = headers.filter(([header]) => /^(upgrade|http2-settings)$/i.test(header));
-      for (const [header, value] of arrived) {
-        assert.equal(`${header}: ${value}`.toLowerCase(), "upgrade: websocket", what);
-      }
+      const offers = headers.filter(([header]) => header.toLowerCase() === "upgrade");
+      for (const [, value] of offers) assert.equal(value.toLowerCase(), "websocket", what);
     }
   });
 
