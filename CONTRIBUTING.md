@@ -117,6 +117,21 @@ finding is a vulnerability, please report it as described in
 [SECURITY.md](SECURITY.md) instead. CI fuzzes every target for a minute per pull
 request; that job is informative and not required for merging.
 
+## Measuring under load
+
+```sh
+cargo run --release --example loadgen -- all        # overhead, flood and swarm
+cargo run --release --example loadgen -- flood --json
+```
+
+[`examples/loadgen.rs`](examples/loadgen.rs) starts a trivial application and powgate
+on loopback ports and plays the trusted front proxy, so it can pose as many client
+groups. `overhead` compares requests straight to the application with requests through
+powgate at level 0, `flood` shows what visitors see while one client group floods, and
+`swarm` when the gate closes under many small groups. Each takes less than a minute.
+Everything shares one machine, so compare results from the same machine only, and run
+it before and after a change that touches the request path.
+
 ## Changing the protocol
 
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) is the contract between the Rust server and
