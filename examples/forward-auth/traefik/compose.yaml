@@ -50,7 +50,7 @@ services:
     <<: *locked-down
     # The published image. If it cannot be downloaded, or with "docker compose up --build",
     # powgate is compiled from this repository instead. Neither image uses root.
-    image: ghcr.io/dizayn16/powgate:0.3.0
+    image: ghcr.io/dizayn16/powgate:0.4.0
     build: ../../..
     volumes:
       - ./powgate.yaml:/etc/powgate/config.yaml:ro,z

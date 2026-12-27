@@ -9,6 +9,14 @@ Before 1.0, minor versions may change the configuration, the wire protocol and t
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
+powgate can now challenge the clients on lists of known bots at any time, also while the gate is
+open for everybody else. That is for bots that send too little to raise a level.
+
+**If you upgrade from v0.3.0,** nothing in the configuration has to change. Without the new key
+`suspects`, powgate decides as before.
+
 ### Added
 
 - **Lists of suspects** (`suspects`, new): powgate can read files with networks that are known
@@ -17,11 +25,13 @@ Before 1.0, minor versions may change the configuration, the wire protocol and t
   guess passwords. Nobody is blocked: a visitor whose address is on a list solves one puzzle and
   goes on. What is refused because of a list does not raise any level, so the neighbours in the
   same network notice nothing. powgate notices new versions of the files without a restart, and
-  keeps the old list if a new one is broken. It does not download anything.
-  `docs/SUSPECT-LISTS.md` says how to get a list and whom it hits besides bots. `/status` has
-  `suspects`, and `/metrics` `powgate_suspect_requests_total`, `powgate_suspect_list_networks`
-  and `powgate_suspect_list_modified_time_seconds`; `--check-config` reads the lists as well.
-  Without `suspects` nothing changes.
+  keeps the old list if a new one is broken. It does not download anything:
+  [docs/SUSPECT-LISTS.md](https://github.com/dizayn16/powgate/blob/v0.4.0/docs/SUSPECT-LISTS.md)
+  says how to get a list, whom it hits besides bots, and how to begin.
+
+  `/status` has `suspects`, and `/metrics` `powgate_suspect_requests_total`,
+  `powgate_suspect_list_networks` and `powgate_suspect_list_modified_time_seconds`;
+  `--check-config` reads the lists as well.
 
 ### Changed
 
@@ -261,7 +271,8 @@ Hardening from a security review of the server, before the first release:
   with a strip prefix (write `/admin/`, not `/index.php/admin/`), a suspicious `pass`
   prefix, and a `%` in a prefix that is not followed by two hex digits.
 
-[Unreleased]: https://github.com/dizayn16/powgate/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/dizayn16/powgate/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/dizayn16/powgate/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/dizayn16/powgate/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/dizayn16/powgate/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/dizayn16/powgate/releases/tag/v0.1.0
