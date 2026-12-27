@@ -36,7 +36,7 @@ use powgate::config::Secret;
 use powgate::pow::{self, Challenge, Solved, VerifyError, VerifyParams, VerifyRequest};
 
 use crate::Reached;
-use crate::input;
+use crate::input::{self, Rng};
 
 /// The issue time of the challenges.
 const ISSUED: u64 = 1_767_225_600;
@@ -96,6 +96,15 @@ struct Fixture {
     solved: [Genuine; 4],
 }
 
+impl Fixture {
+    /// Whether the challenge of `request` is one that the server issued.
+    fn issued(&self, request: &VerifyRequest) -> bool {
+        let challenge = |r: &VerifyRequest| (r.ts, r.bits, r.rand, r.seed);
+        let mut issued = self.solved.iter().map(|g| challenge(&g.request));
+        issued.any(|issued| issued == challenge(request))
+    }
+}
+
 /// A challenge that the server issued.
 struct Genuine {
     /// Its solution.
@@ -139,6 +148,30 @@ fn fixture() -> &'static Fixture {
             solved,
         }
     })
+}
+
+/// What powgate and the reference say about a challenge that was never issued, but has the
+/// right seed and is solved.
+#[cfg(test)]
+pub(crate) fn never_issued() -> [Result<Solved, VerifyError>; 2] {
+    let Fixture { secret, client, .. } = fixture();
+    let (ts, bits, rand) = (ISSUED + 1, 8, [8; pow::RAND_LEN]);
+    let seed = pow::compute_seed(secret, client, ts, bits, &rand);
+    let request = VerifyRequest {
+        ts,
+        bits,
+        rand,
+        seed,
+        nonces: pow::solve(&seed, bits),
+    };
+    let params = VerifyParams {
+        challenge_ttl: 300,
+        max_bits: 22,
+    };
+    [
+        pow::verify(secret, client, &request, ts, &params),
+        verify(fixture().issued(&request), &request, ts, &params),
+    ]
 }
 
 /// Reached when all puzzles but this one are solved, and this one but for one bit.
@@ -203,8 +236,11 @@ pub fn check(data: &[u8], reached: Reached) {
         challenge_ttl: input.ttl,
         max_bits: input.max_bits,
     };
+    // Only the first client got challenges, and all of them are known. No other seed is
+    // authentic, and no field of a challenge can be exchanged.
+    let issued = !input.stray && fixture.issued(&request);
     let result = pow::verify(&fixture.secret, ctx, &request, input.now, &params);
-    let expected = verify(&fixture.secret, ctx, &request, input.now, &params);
+    let expected = verify(issued, &request, input.now, &params);
     assert_eq!(
         result,
         expected,
@@ -212,6 +248,19 @@ pub fn check(data: &[u8], reached: Reached) {
         input.now,
         shown()
     );
+    if issued {
+        // All of the seed counts, which has to be tried here: hardly any input comes close
+        // to a right one.
+        let mut close = request;
+        let bit = Rng::from_bytes(data).below(8 * pow::SEED_LEN);
+        close.seed[bit / 8] ^= 1 << (bit % 8);
+        assert_eq!(
+            pow::verify(&fixture.secret, ctx, &close, input.now, &params),
+            verify(false, &close, input.now, &params),
+            "with bit {bit} of the seed changed: {}",
+            shown()
+        );
+    }
     reached(match result {
         Ok(_) => "solution: accepted",
         Err(VerifyError::Expired) => "solution: expired or out of range",
@@ -240,13 +289,6 @@ pub fn check(data: &[u8], reached: Reached) {
         if solved.bits == input.max_bits {
             reached("solution: accepted with max-bits");
         }
-        // Only the first client got challenges, and all of them are known. No other
-        // seed is authentic, and no field of a challenge can be exchanged.
-        assert!(!input.stray);
-        let challenge = |r: &VerifyRequest| (r.ts, r.bits, r.rand, r.seed);
-        let mut issued = fixture.solved.iter().map(|g| challenge(&g.request));
-        let known = issued.any(|issued| issued == challenge(&request));
-        assert!(known, "accepted, but never issued: {}", shown());
     }
 }
 
@@ -291,10 +333,11 @@ fn insert_values(body: &[u8], genuine: &Genuine) -> Vec<u8> {
     out
 }
 
-/// §5.3, steps 7 to 10, in wider integers instead of saturating ones.
+/// §5.3, steps 7 to 10, in wider integers instead of saturating ones. `issued` says whether
+/// the server issued this challenge to this client. The seed that any other challenge would
+/// need is not computed here on purpose (see the module `lib`).
 fn verify(
-    secret: &Secret,
-    ctx: &ClientContext,
+    issued: bool,
     request: &VerifyRequest,
     now: u64,
     params: &VerifyParams,
@@ -303,7 +346,7 @@ fn verify(
     if ts > now + 30 || now - ts > i128::from(params.challenge_ttl) {
         return Err(VerifyError::Expired);
     }
-    if pow::compute_seed(secret, ctx, request.ts, request.bits, &request.rand) != request.seed {
+    if !issued {
         return Err(VerifyError::ContextMismatch);
     }
     if request.bits < 8 || request.bits > params.max_bits {

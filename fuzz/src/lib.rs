@@ -7,6 +7,12 @@
 //! documented rules, or from a relation between two calls. A change of the protocol
 //! therefore changes the matching module here too.
 //!
+//! A target that knows a secret must not give answers away. libFuzzer sees both sides of
+//! a comparison and tries them in other inputs: after a wrong token was compared with the
+//! right one, it brings the right one, and nobody has forged anything. So `token` has
+//! keys of its own for every input, and `verify` never computes the seed of a challenge
+//! that was not issued.
+//!
 //! `reached` is told the name of every interesting branch an input gets to, so that
 //! the tests can check that inputs do get there: a property of accepted tokens says
 //! nothing if no input ever contains one.

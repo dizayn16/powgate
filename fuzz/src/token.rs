@@ -25,22 +25,21 @@
 //!
 //! * [`token::verify`] gives exactly the result of the documented order of checks; the
 //!   only valid spelling of a token is the one that [`token::issue`] writes with the
-//!   server's key for this client. Nothing else is ever valid, a token whose expiry or
-//!   difficulty was edited included;
+//!   server's key for this client. Nothing else is ever valid, a token whose expiry,
+//!   difficulty or MAC was edited included;
 //! * [`token::evaluate`] looks at the first 8 token cookies, prefers the highest
 //!   `bits` and then the first, and tells expired, invalid and missing apart;
 //! * [`token::strip_cookie`] removes every token cookie and nothing else;
 //! * a `Set-Cookie` value sent back as a cookie is accepted until the token expires.
 
 use std::net::IpAddr;
-use std::sync::OnceLock;
 
 use powgate::clientip::{ClientContext, IpBlock, normalize_ip};
 use powgate::config::Secret;
 use powgate::token::{self, Kid, TokenError, TokenKey, TokenStatus, VerifiedToken};
 
 use crate::Reached;
-use crate::input;
+use crate::input::{self, Rng};
 
 /// Most tokens and most `Cookie` lines read from an input. Nine tokens can be named
 /// in a cookie, one more than a server checks.
@@ -111,20 +110,25 @@ struct Keys {
     other_kid: TokenKey,
 }
 
-fn keys() -> &'static Keys {
-    static KEYS: OnceLock<Keys> = OnceLock::new();
-    KEYS.get_or_init(|| {
-        let secret = |byte| Secret::from_bytes(vec![byte; 32]).expect("32 bytes are enough");
-        let key = |kid: &str, byte| TokenKey {
-            kid: Kid::new(kid).expect("a valid key id"),
-            secret: secret(byte),
-        };
-        Keys {
-            server: key("k1", 0x11),
-            other_secret: key("k1", 0x12),
-            other_kid: key("k2", 0x11),
-        }
-    })
+/// The keys for one input. They depend on every byte of it, so that nothing the fuzzer
+/// learns here is a valid token in another input (see the module `lib`): whoever puts it
+/// there changes the keys as well.
+fn keys(data: &[u8]) -> Keys {
+    let mut rng = Rng::from_bytes(data);
+    let mut secret = || {
+        let bytes: Vec<u8> = (0..4).flat_map(|_| rng.next().to_be_bytes()).collect();
+        Secret::from_bytes(bytes).expect("32 bytes are enough")
+    };
+    let key = |kid: &str, secret: &Secret| TokenKey {
+        kid: Kid::new(kid).expect("a valid key id"),
+        secret: secret.clone(),
+    };
+    let (server, other) = (secret(), secret());
+    Keys {
+        server: key("k1", &server),
+        other_secret: key("k1", &other),
+        other_kid: key("k2", &server),
+    }
 }
 
 fn context(host: &[u8], ip: IpAddr, agent: Option<&[u8]>) -> ClientContext {
@@ -145,10 +149,19 @@ fn neighbour(ip: IpAddr, stray: bool) -> IpAddr {
     }
 }
 
+/// The token that would be valid for the client of an input: what [`check`] compares a
+/// wrong one with.
+#[cfg(test)]
+pub(crate) fn right_token(data: &[u8], exp: u64, bits: u8) -> String {
+    let input = Input::parse(data);
+    let ctx = context(input.host, input.ip, input.agent);
+    token::issue(&keys(data).server, exp, bits, &ctx)
+}
+
 /// Runs one input.
 pub fn check(data: &[u8], reached: Reached) {
     let input = Input::parse(data);
-    let keys = keys();
+    let keys = keys(data);
     let ctx = context(input.host, input.ip, input.agent);
 
     let tokens: Vec<String> = input
@@ -192,7 +205,7 @@ pub fn check(data: &[u8], reached: Reached) {
                 _ => Err(TokenError::BadMac),
             };
             assert_eq!(result.map(drop), expected, "{token} at {}", input.now);
-            fields_are_signed(&token, exp, bits, &ctx, input.now);
+            fields_are_signed(&keys.server, &token, exp, bits, &ctx, input.now);
             token
         })
         .collect();
@@ -209,7 +222,7 @@ pub fn check(data: &[u8], reached: Reached) {
     let results: Vec<_> = values
         .iter()
         .map(|value| {
-            let expected = verify(value, &ctx, input.now);
+            let expected = verify(&keys.server, value, &ctx, input.now);
             let result = token::verify(&keys.server, value, &ctx, input.now);
             assert_eq!(result, expected, "\"{}\"", value.escape_ascii());
             expected
@@ -250,7 +263,7 @@ pub fn check(data: &[u8], reached: Reached) {
         assert_eq!(result.is_ok(), len == 1024);
     }
 
-    strip(&cookies, input.name, &ctx, input.now, reached);
+    strip(&keys.server, &cookies, input.name, &ctx, input.now, reached);
     if let TokenStatus::Valid(best) = status {
         if best.exp - input.now == 1 {
             reached("token: valid for one more second");
@@ -260,21 +273,38 @@ pub fn check(data: &[u8], reached: Reached) {
             input.tokens.contains(&(b"mint", best.exp, best.bits)),
             "{best:?} was not minted"
         );
-        round_trip(input.name, best, &ctx, input.now);
+        round_trip(&keys.server, input.name, best, &ctx, input.now);
     }
 }
 
-/// The MAC covers `exp` and `bits`: nobody can prolong a token or claim more work.
-fn fields_are_signed(token: &str, exp: u64, bits: u8, ctx: &ClientContext, now: u64) {
+/// The MAC covers `exp` and `bits`: nobody can prolong a token or claim more work. And all
+/// of it counts, which has to be tried here: no input ever comes close to a right MAC.
+fn fields_are_signed(
+    key: &TokenKey,
+    token: &str,
+    exp: u64,
+    bits: u8,
+    ctx: &ClientContext,
+    now: u64,
+) {
     let mac = token.rsplit('.').next().unwrap_or_default();
-    for (exp, bits) in [
-        (exp ^ 1, bits),
-        (exp ^ (1 << 40), bits),
-        (exp, bits ^ 1),
-        (exp, bits ^ 0x40),
+    // Another character for (almost) every token, because the MACs differ.
+    let at = mac.bytes().map(usize::from).sum::<usize>() % mac.len();
+    let edit = |(i, c)| match c {
+        _ if i != at => c,
+        'A' => 'Q',
+        _ => 'A',
+    };
+    let other_mac: String = mac.chars().enumerate().map(edit).collect();
+    for (exp, bits, mac) in [
+        (exp ^ 1, bits, mac),
+        (exp ^ (1 << 40), bits, mac),
+        (exp, bits ^ 1, mac),
+        (exp, bits ^ 0x40, mac),
+        (exp, bits, &other_mac),
     ] {
         let edited = format!("v1.k1.{exp}.{bits}.{mac}");
-        let result = token::verify(&keys().server, edited.as_bytes(), ctx, now);
+        let result = token::verify(key, edited.as_bytes(), ctx, now);
         assert_eq!(result, Err(TokenError::BadMac), "{token} as {edited}");
     }
 }
@@ -322,12 +352,16 @@ fn scan<'a>(cookies: &[&'a [u8]], name: &str) -> Vec<&'a [u8]> {
 }
 
 /// §6.3: grammar, key id, MAC, expiry. The MAC is judged by writing the token again.
-fn verify(value: &[u8], ctx: &ClientContext, now: u64) -> Result<VerifiedToken, TokenError> {
+fn verify(
+    key: &TokenKey,
+    value: &[u8],
+    ctx: &ClientContext,
+    now: u64,
+) -> Result<VerifiedToken, TokenError> {
     let (kid, exp, bits) = grammar(value).ok_or(TokenError::Malformed)?;
     if kid != "k1" {
         return Err(TokenError::UnknownKid);
     }
-    let key = &keys().server;
     if token::issue(key, exp, bits, ctx).as_bytes() != value {
         return Err(TokenError::BadMac);
     }
@@ -380,7 +414,14 @@ fn evaluate(results: &[Result<VerifiedToken, TokenError>]) -> TokenStatus {
 }
 
 /// §7.8: every token cookie is removed, the other pieces are joined with `; `.
-fn strip(cookies: &[&[u8]], name: &str, ctx: &ClientContext, now: u64, reached: Reached) {
+fn strip(
+    key: &TokenKey,
+    cookies: &[&[u8]],
+    name: &str,
+    ctx: &ClientContext,
+    now: u64,
+    reached: Reached,
+) {
     let start = format!("{name}=");
     let kept: Vec<&[u8]> = pieces(cookies)
         .into_iter()
@@ -394,7 +435,7 @@ fn strip(cookies: &[&[u8]], name: &str, ctx: &ClientContext, now: u64, reached: 
     reached("cookies: some remain for the upstream");
     let line = [stripped.as_slice()];
     assert_eq!(
-        token::evaluate(&keys().server, &line, name, ctx, now),
+        token::evaluate(key, &line, name, ctx, now),
         TokenStatus::Missing
     );
     assert_eq!(
@@ -404,8 +445,7 @@ fn strip(cookies: &[&[u8]], name: &str, ctx: &ClientContext, now: u64, reached: 
 }
 
 /// §6.5: what the browser sends back for a `Set-Cookie` value is the token.
-fn round_trip(name: &str, token: VerifiedToken, ctx: &ClientContext, now: u64) {
-    let key = &keys().server;
+fn round_trip(key: &TokenKey, name: &str, token: VerifiedToken, ctx: &ClientContext, now: u64) {
     let text = token::issue(key, token.exp, token.bits, ctx);
     assert!(text.len() <= token::MAX_TOKEN_LEN);
     let max_age = token::max_age(token.exp, now);
