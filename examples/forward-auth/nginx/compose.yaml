@@ -24,7 +24,7 @@ x-locked-down: &locked-down
 services:
   nginx:
     <<: *locked-down
-    image: nginx:1.30.9-alpine
+    image: nginx:1.31.0-alpine
     user: "65532:65532"  # nobody in particular; the image would use root
     ports:
       # The only way to the website, and only from this computer.
