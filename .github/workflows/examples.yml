@@ -486,7 +486,10 @@ jobs:
           node prepare.mjs "$PROXY"
           docker compose --profile mode config --quiet
           docker compose up --build --detach
+          # A connection of its own for each attempt: Traefik accepts connections before it has
+          # read its routers, and answers all that comes over them later with 421.
           curl --silent --show-error --fail --insecure --output /dev/null \
+            --http1.1 --header "Connection: close" \
             --retry 30 --retry-delay 1 --retry-all-errors \
             --connect-to example.com:8443:127.0.0.1:8443 https://example.com:8443/healthz
 
