@@ -28,7 +28,8 @@ application. While the protection level is 0 it forwards everything, within the
 limits of `ratelimit` routes and the concurrency caps (§7.4). When the
 adaptive engine raises the level, for everyone or only for a client group that floods
 by itself, requests to protected routes need a cookie **token** that proves the
-browser solved a proof-of-work **challenge**.
+browser solved a proof-of-work **challenge**. Those of clients on a list of suspects need one
+at any time (§7.4).
 
 ```text
 browser                         powgate                                  upstream
@@ -634,6 +635,7 @@ the first matching row decides. `L` and `B` are the effective level and required
 difficulty for the request (`Requirement` in the `adaptive` module): in mode `off`
 `L = 0`; in mode `always` `L ≥ 1`; otherwise the adaptive engines decide, from the
 levels that hold for everyone and those of the request's own client group (both below).
+For a client on a list of suspects (below), `L ≥ 1` in every mode but `off`.
 "Challenge route" includes unmatched requests (§7.6). A suspicious path is only
 excluded from `pass` routes; it gets whichever other route matches it, or none.
 
@@ -686,7 +688,8 @@ The **client group** of the concurrency caps is the client IP's IP block for IPv
 the thousands.
 
 **What the adaptive engines measure.** Only requests with the `challenge` action from
-clients that are not allowlisted (rows 4–7) are reported to the adaptive engines.
+clients that are not allowlisted (rows 4–7) are reported to the adaptive engines, with an
+exception for those of suspects (**Suspects**, below).
 Traffic on `pass` and `ratelimit` routes (rows 1–2) and that of allowlisted clients
 (row 3), which the gate cannot stop, never influences a level. Every engine has a
 **shared level** for everyone. Unless `adaptive.source_share` is `null`, it also
@@ -698,6 +701,19 @@ difficulty among the shared levels and the group's own levels, in the global eng
 in that of the route, if it has one. The full rules are in CONFIG.md (`adaptive`) and
 `src/adaptive.rs`; they are not part of the wire contract.
 Vectors: `decision_cases` (the complete table, 192 rows).
+
+**Suspects.** With `suspects` (CONFIG.md), a client is a suspect if its IP (§3.1) lies in a
+network of at least one of the lists, unless it is allowlisted or its address is not public
+(loopback, private, shared, link-local, unique local). In every mode but `off`, a request of a
+suspect with the `challenge` action has `L ≥ 1` and `B ≥ suspects.bits`: the larger of this
+and of what the levels ask for counts, as between two engines. This concerns the request, not
+its client group.
+
+The adaptive engines hear of such a request only if it has a valid token with
+`bits ≥ suspects.bits`. Then it is reported like any other, and if a level asks for more bits,
+so is the refusal. Without such a token, row 6 or 7 applies with the levels of that moment, and
+nothing is reported, neither the request nor the refusal. In mode `observe`, where the request
+is forwarded all the same, that includes the upstream's answer.
 
 ### 7.5 Navigation
 
@@ -1062,7 +1078,7 @@ switching protection off. Vectors: `admin_host_cases`.
 | Request                         | Response                                                                           |
 |---------------------------------|------------------------------------------------------------------------------------|
 | `GET /healthz`, `HEAD /healthz` | `200`, `text/plain; charset=utf-8`, `Cache-Control: no-store`, body `ok\n`         |
-| `GET /status`, `HEAD /status`   | `200`, `application/json`, `Cache-Control: no-store`: `version`, `uptime_secs`, `mode`; `would_refuse`: `navigation` and `other`, the requests since the start that the gate would have refused if the mode had been `auto` and not `observe` (rows 6 and 7 of §7.4); the global engine (`global`) and every route engine (`routes`), see below; limiter statistics (`limiters`); and `connections`: `open` and `max` (connections of the proxy listener, `limits.max_connections`), `tunnels` and `max_tunnels`, `requests_in_flight` and `blocks_in_flight` (the requests that hold a place in flight, §7.4, and the client groups they come from), and only with `forward_auth` `check_open` and `check_max`, the same as `open` and `max` for the check listener (§7.11). Informational; the shape may change before 1.0 |
+| `GET /status`, `HEAD /status`   | `200`, `application/json`, `Cache-Control: no-store`: `version`, `uptime_secs`, `mode`; `would_refuse`: `navigation` and `other`, the requests since the start that the gate would have refused if the mode had been `auto` and not `observe` (rows 6 and 7 of §7.4); the global engine (`global`) and every route engine (`routes`), see below; limiter statistics (`limiters`); and `connections`: `open` and `max` (connections of the proxy listener, `limits.max_connections`), `tunnels` and `max_tunnels`, `requests_in_flight` and `blocks_in_flight` (the requests that hold a place in flight, §7.4, and the client groups they come from), and only with `forward_auth` `check_open` and `check_max`, the same as `open` and `max` for the check listener (§7.11); and only with `suspects` the lists of suspects (`suspects`), see below. Informational; the shape may change before 1.0 |
 | `GET /metrics`, `HEAD /metrics` | `200`, `text/plain; version=0.0.4; charset=utf-8`, `Cache-Control: no-store`: the metrics below |
 | `PUT /mode`                     | a body of at most 64 bytes, received within `timeouts.header_read`: `off`, `observe`, `auto` or `always`, case-sensitive, surrounding ASCII whitespace ignored, whatever the `Content-Type`. `204`, effective immediately but not saved (a restart uses `mode` from the configuration); a change of mode is logged at `warn`. Any other body: `400 {"error":"bad_request"}` |
 
@@ -1076,8 +1092,18 @@ engine's window, as of its last one-second tick.
 | `counted` | an object with the same three rates for the part that the shared level is computed from: without what client groups with a level of their own have sent (§7.4) |
 | `sources` | an object about client groups: `tracked`, how many are measured by themselves at the moment (at most `limits.max_keys`); `gated`, how many had a level of their own at the last tick; `untracked_hits`, how many events since the start came from a group that found the table full and therefore only counted together with everyone else's. All 0 if `adaptive.source_share` is `null` |
 | `calm_for_secs` | since when the shared level has been calm, or `null` |
-| `required` | `level` and `bits` that a request must meet with the mode applied, unless its group's own level asks for more; 0 in the modes `off` and `observe` |
+| `required` | `level` and `bits` that a request must meet with the mode applied, unless its group's own level or a list of suspects asks for more; 0 in the modes `off` and `observe` |
 | `index`, `prefix` | only in `routes`: the route's position and prefix |
+
+An element of `suspects` stands for one list (§7.4) and has these fields:
+
+| Field | Meaning |
+|-------|---------|
+| `name` | its name in the configuration |
+| `networks` | how many networks it has at the moment; one that is there twice counts once |
+| `updated` | when the file that is in use was last modified, in unix seconds; `null` as long as none has been |
+| `requests` | requests of its clients since the start by the row of §7.4 that applied to them, or in mode `observe` would have applied: `verified` (row 5), `navigation` (row 6) and `other` (row 7). A client on several lists counts on each |
+| `problem` | what is wrong with the file, so that it is not in use as it is now, or `null` |
 
 `/status` names no client networks; those of groups that get a level of their own are
 only logged.
@@ -1091,13 +1117,13 @@ the admin API: `405` with `Allow: GET, HEAD` for other methods on these two path
 for every other path. It does not check the `Host`, because a scraper asks for the name
 under which it knows powgate, and nothing can be changed here. It has no authentication:
 whoever can connect can read the numbers below, the prefixes of the routes with engines
-of their own, and the mode.
+of their own, the names of the lists of suspects, and the mode.
 
 **Metrics.** `/metrics` is in the Prometheus text format, version 0.0.4. The values of the
 labels come from the fixed sets below and from the configuration, never from a request,
 and every series exists from the start; those about checks (§7.11) only with
-`forward_auth`. A text is served for up to 250 ms before a new
-one is rendered. The metrics may change before 1.0.
+`forward_auth`, and those about lists of suspects only with `suspects`. A text is served for
+up to 250 ms before a new one is rendered. The metrics may change before 1.0.
 
 | Metric | Type | Labels and meaning |
 |--------|------|--------------------|
@@ -1106,6 +1132,9 @@ one is rendered. The metrics may change before 1.0.
 | `powgate_mode` | gauge | `mode`: `off`, `observe`, `auto`, `always`; 1 for the current one, 0 for the others |
 | `powgate_requests_total` | counter | requests on non-reserved paths by `action` and `outcome`, see below |
 | `powgate_would_refuse_total` | counter | `kind`: `navigation`, `other`; requests that the gate would have refused if the mode had been `auto` and not `observe` (rows 6 and 7 of §7.4) |
+| `powgate_suspect_requests_total` | counter | only with `suspects`: requests of clients on a list of suspects by `list` (its name) and `kind`: `verified`, `navigation`, `other`, as `requests` in `/status` |
+| `powgate_suspect_list_networks` | gauge | only with `suspects`: networks by `list` |
+| `powgate_suspect_list_modified_time_seconds` | gauge | only with `suspects`: when the file that is in use was last modified, in unix seconds, by `list`; 0 as long as none has been |
 | `powgate_verifications_total` | counter | requests to the verify endpoint by `result`: `ok`, the error codes of §5.4 (`bad_request`, also for a body that breaks off, `expired`, `context_mismatch`, `invalid_solution`, `rate_limited` from the verify limiter, `method_not_allowed`), `in_flight_limited` for the `429 rate_limited` of a client group that has no place left for a request in flight, `internal_error`, and `aborted` if the connection was closed before there was an answer |
 | `powgate_upstream_responses_total` | counter | `class`: `1xx` to `5xx`; answers of the upstream that were passed on. `1xx` is only `101`, and a status above 599 counts as `5xx` |
 | `powgate_upstream_errors_total` | counter | `reason`: `connect` (no connection), `invalid_response` (the connection broke before there was a complete response head, or the answer was not valid, such as a `101` to a request that is no upgrade; both reasons `502`), `timeout` (`504`); requests that got no usable answer from the upstream |
@@ -1257,7 +1286,8 @@ reason           = "challenge_required" / "rate_limited"
 ```
 
 `bits` and `seconds` are canonical decimals (§2.4). `bits` is the difficulty of a level, in
-`adaptive.levels` or in those of a route; `seconds` is 1 to 3600. Example: `challenge=16`.
+`adaptive.levels` or in those of a route, or `suspects.bits`; `seconds` is 1 to 3600. Example:
+`challenge=16`.
 Vectors: `answer_header_cases`.
 
 **`listen`.** Reserved paths are served as in §7.1. Every other path gets `404` with

@@ -77,6 +77,11 @@ impl Scrape {
             .collect()
     }
 
+    /// Whether there is a family with this name.
+    pub fn has(&self, name: &str) -> bool {
+        self.families.contains_key(name)
+    }
+
     fn samples(&self, name: &str) -> &BTreeMap<Labels, f64> {
         let family = self.families.get(name);
         &family.unwrap_or_else(|| panic!("no {name}")).samples

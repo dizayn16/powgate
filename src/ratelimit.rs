@@ -13,7 +13,8 @@
 //! The per-block cap bounds what one IP block can push through with many tokens
 //! (a native solver can mint tokens much faster than a browser). Because many users
 //! can share one address behind CGNAT, it only applies to verified traffic on
-//! `challenge` routes while the level is at least 1 (PROTOCOL.md §7.4).
+//! `challenge` routes while the level is at least 1, as it always is for suspects
+//! (PROTOCOL.md §7.4).
 //!
 //! # Bounded memory
 //!

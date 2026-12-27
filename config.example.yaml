@@ -23,7 +23,8 @@ admin_listen: "127.0.0.1:9090"
 # Only GET/HEAD /metrics (Prometheus) and /healthz, on any address, for a Prometheus
 # or a probe that cannot reach admin_listen, such as one in another container:
 # "0.0.0.0:9091". No authentication: whoever can connect sees the request rates, the
-# route prefixes and the mode. Never publish it to the internet.
+# route prefixes, the names of the lists of suspects and the mode. Never publish it to
+# the internet.
 metrics_listen: null
 
 # Peers whose X-Forwarded-For / -Host / -Proto headers are believed, and the only
@@ -119,6 +120,16 @@ routes:
 # Client networks that are never challenged (ratelimit routes still apply).
 # Default: [].
 allowlist: []
+
+# Files with networks that are known for bots, such as scanners. Their clients are challenged at
+# any time, also while the gate is open for everybody else; they are never blocked. powgate
+# reads the files again when they change, but does not fetch them: docs/SUSPECT-LISTS.md says
+# how to do that, and what to look out for. bits is the least difficulty for these clients.
+# Default: not set.
+# suspects:
+#   bits: 16         # default: the bits of level 1
+#   lists:           # up to 8
+#     - { name: scanners, file: "/etc/powgate/lists/scanners.txt" }
 
 timeouts:
   header_read: 10s   # to receive a request head, or the body of a submitted solution

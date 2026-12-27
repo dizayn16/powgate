@@ -25,6 +25,8 @@ bir bulmaca çözüp devam ediyor. [Kendiniz deneyin](#deneyin).
 - **Saldırı olana kadar görünmez.** Koruma seviyesi 0'dayken powgate, `ratelimit`
   rotaları için tanımladığınız hız sınırları ile bağlantı, işlenmekte olan istek ve
   tünel sınırları dışında sıradan bir proxy'dir.
+  [Bilinen bot listeleriniz](#bilinen-botlara-her-zaman-challenge-gösterin) varsa yalnızca
+  onlardaki istemciler challenge görür.
 - **Kendiliğinden devreye girer.** İstek hızı ya da uygulamanın döndürdüğü `404`
   yanıtlarının hızı bir eşiği aşınca koruma seviyesi hemen yükselir, sonra yavaşça
   (histerezisle) iner; kimsenin nöbet tutması gerekmez. İsterseniz korumayı çalışma
@@ -107,6 +109,9 @@ ziyaretçi --HTTPS--> Caddy / Nginx --HTTP--> powgate --HTTP--> uygulama
     geçerli token yok, sayfa gezinmesi .. 503 challenge sayfası (proof-of-work)
     geçerli token yok, diğer istekler ... 429 challenge_required
 ```
+
+Adresi [bilinen bot listelerinizden](#bilinen-botlara-her-zaman-challenge-gösterin) birinde olan
+bir istemci için seviye her zaman en az 1'dir.
 
 Hangi satır karar verirse versin, iletilecek bir istek için bağlantı, işlenmekte olan
 istek ve tünel sınırlarının altında yer olmalıdır; bu sınırlar izin listesindeki
@@ -389,13 +394,14 @@ motoru botları da kapsansın diye en az bir hafta böyle çalıştırın. Sonra
 1. **Ne kadarı geri çevrilecekti?** Başlangıçtan bu yana biriken sayıyı
    [`/status`](#yönetim-apisi) içinde `would_refuse`, [`/metrics`](#metrikler) içinde
    `powgate_would_refuse_total` gösterir. Saldırısız geçen bir haftanın sonunda 0
-   olmalıdır. Bu sayı bir üst sınırdır: koruma açıkken bir ziyaretçi challenge'ı bir kez
-   çözer ve 30 dakika boyunca token taşır; provada ise istediği her şey sayılır. (Tek
-   istisna, `not_found_per_sec` dışında eşiği olmayan seviyelerdir: koruma açıkken bunlar
-   daha fazlasını geri çevirebilir.)
+   olmalıdır; ancak şimdiden [bilinen bot listeleriniz](#bilinen-botlara-her-zaman-challenge-gösterin)
+   varsa onlardaki istemcilerin istekleri de sayılır. Bu sayı bir üst sınırdır: koruma
+   açıkken bir ziyaretçi challenge'ı bir kez çözer ve 30 dakika boyunca token taşır;
+   provada ise istediği her şey sayılır. (Tek istisna, `not_found_per_sec` dışında eşiği
+   olmayan seviyelerdir: koruma açıkken bunlar daha fazlasını geri çevirebilir.)
 2. **Kimin istekleriydi?** Sayı 0 değilse loga bakın. Log, tek başına challenge görecek
    istemci ağlarını (saniyede en fazla üçünü) ve herkesin seviyesindeki her değişikliği
-   yazar:
+   yazar, ama listelerdeki istemcileri yazmaz:
 
    ```text
    mode observe, nothing is challenged: global: 1 client group would get a protection level of its own: 203.0.113.0/24 (level 1, 61.2 requests/s, 0.0 upstream 404s/s)
@@ -420,6 +426,27 @@ curl -X PUT --data auto http://127.0.0.1:9090/mode
 
 Provanın tam olarak ne yaptığını ve neyi gösteremeyeceğini
 [docs/CONFIG.md](docs/CONFIG.md#mode-observe) anlatır (İngilizce).
+
+### Bilinen botlara her zaman challenge gösterin
+
+Ortalık sakinken powgate kimseye challenge göstermez. Bu yüzden güvenlik açığı arayan ya da
+parola deneyen bir bot, az istek gönderiyorsa uygulamanıza ulaşır. Bu tür botların kullandığı
+bilinen adreslerin herkese açık listeleri vardır. powgate böyle listeleri dosyalardan okur ve
+listedeki istemcilere, koruma başka hiç kimse için devrede değilken bile challenge gösterir:
+
+```yaml
+suspects:
+  lists:
+    - { name: known-bots, file: /etc/powgate/lists/known-bots.txt }
+```
+
+Kimse engellenmez, çünkü adresler el değiştirir ve bir adresi birçok kişi paylaşabilir: adresi
+listede olan bir ziyaretçi tek bir bulmaca çözer ve devam eder. API istemcileri, webhook'lar ve
+RSS okuyucular ise bulmaca çözemez; onlar için bir rota ya da `allowlist` içinde bir kayıt
+gerekebilir. powgate listeleri kendisi indirmez, bunu küçük bir cron işi yapar.
+[docs/SUSPECT-LISTS.md](docs/SUSPECT-LISTS.md) (İngilizce) bunun için bir betik içerir; listelerin
+neye yaradığını, botların dışında kimleri etkilediğini ve kimseye challenge göstermeden nasıl
+deneneceğini anlatır. Listeler için powgate v0.4.0 veya daha yenisi gerekir.
 
 ### Uygulamaya ne ulaşır
 
@@ -556,6 +583,7 @@ dönüşmez.
 | `limits`                             | token başına, IP bloğu başına ve doğrulama için hız sınırlarını; bağlantı, işlenmekte olan istek ve tünel sınırlarını |
 | `cookie`, `challenge`                | çerez adını, token ömrünü, IP bloğu boyutlarını, challenge ömrünü |
 | `allowlist`                          | hiç challenge görmeyecek istemci ağlarını                      |
+| `suspects`                           | istemcileri her zaman challenge görecek [ağ listelerinin](docs/SUSPECT-LISTS.md) dosyalarını |
 | `timeouts`                           | istek başlığı, upstream ilerlemesi, boştaki bağlantılar, tıkanan yazmalar ve boştaki tüneller için zaman aşımlarını |
 
 Hiçbir rotayla eşleşmeyen istekler korunur. Yol önekine göre sırayla denenen
@@ -705,14 +733,16 @@ istemci grubunun ayrı ölçüldüğünü, kaçının kendine ait bir seviyesi o
 (`sources`) gösterir. `connections` nesnesi açık bağlantıları ve tünelleri üst
 sınırlarıyla birlikte, işlenmekte olan istekleri de geldikleri IP bloklarının
 sayısıyla birlikte gösterir. `would_refuse`, mod `observe` iken gelen ve `auto` modunun
-geri çevireceği istekleri sayar.
+geri çevireceği istekleri sayar. [Bilinen bot listeleriniz](#bilinen-botlara-her-zaman-challenge-gösterin)
+varsa `suspects`, her listede kaç ağ olduğunu, listenin ne kadar eski olduğunu ve
+listedeki istemcilerden kaç istek geldiğini gösterir.
 
 ### Metrikler
 
 `/metrics`, powgate'in saydıklarını Prometheus metin biçiminde sunar: istekleri
 sonuçlarına göre, çözüm gönderimlerini, uygulamanızın yanıtlarını ve hatalarını, koruma
 seviyelerini ve istek hızlarını, bağlantıları, tünelleri ve işlenmekte olan istekleri üst
-sınırlarıyla birlikte. Her metrik
+sınırlarıyla birlikte, ayrıca bilinen bot listelerinizi. Her metrik
 [docs/PROTOCOL.md](docs/PROTOCOL.md#79-admin-api-and-metrics) içinde açıklanır
 (İngilizce). Aralarında istemci adresi ya da ağı yoktur.
 
@@ -725,8 +755,9 @@ vardır:
 metrics_listen: "0.0.0.0:9091"   # herhangi bir adres; ayarlanmazsa kapalı
 ```
 
-Burada kimlik doğrulaması yoktur: bağlanabilen herkes istek hızlarınızı, rota öneklerinizi
-ve modu görür. Bu adresi özel bir ağda tutun ve **asla internete açmayın**.
+Burada kimlik doğrulaması yoktur: bağlanabilen herkes istek hızlarınızı, rota öneklerinizi,
+bilinen bot listelerinizin adlarını ve modu görür. Bu adresi özel bir ağda tutun ve
+**asla internete açmayın**.
 
 ```yaml
 # prometheus.yml
@@ -963,17 +994,18 @@ uygulamanızdan uzak tutar. Neyi yapmadığını da açıkça söylemek gerekir:
   IP bloğuna düşer ve yeni bir challenge çözer.
 - **JavaScript çalıştırmayan istemciler** (curl, birçok RSS okuyucu, metin tabanlı
   tarayıcılar, JavaScript'i kapalı tarayıcılar) yalnızca koruma etkinken engellenir;
-  seviye 0'da her şey geçer. Bu tür istemciler için `pass` ya da `ratelimit`
+  adresleri [bilinen bot listelerinden](#bilinen-botlara-her-zaman-challenge-gösterin) birinde
+  değilse seviye 0'da her şey geçer. Bu tür istemciler için `pass` ya da `ratelimit`
   rotaları tanımlayın ya da ağlarını izin listesine ekleyin.
 - **Arama motorları.** `auto` modunda arama motoru botları sitenizi saldırı anları
-  dışında normal görür; bir bot tek başına bir eşiğin dörtte birine ulaşırsa yalnız
-  kendisi challenge görür. Koruma etkinken HTML sayfa istekleri challenge sayfasıyla
-  birlikte `503`, `robots.txt`, görseller ya da feed'ler gibi diğer istekler ise
-  genellikle `429 challenge_required` alır; ikisinde de `Retry-After` vardır. Arama
-  motorları bunları geçici hata sayar ve daha sonra yeniden gelir; ancak günlerce
-  açık kalan bir koruma taramayı azaltabilir. `always` modunda botlar sürekli
-  challenge görür: yayımladıkları adres aralıklarını `allowlist` içine ekleyin.
-  powgate, herkesin taklit edebileceği User-Agent'a hiçbir zaman güvenmez.
+  dışında normal görür; bir bot tek başına bir eşiğin dörtte birine ulaşırsa ya da
+  adresi bilinen bot listelerinden birindeyse yalnız kendisi challenge görür. Koruma etkinken
+  HTML sayfa istekleri challenge sayfasıyla birlikte `503`, `robots.txt`, görseller ya da
+  feed'ler gibi diğer istekler ise genellikle `429 challenge_required` alır; ikisinde de
+  `Retry-After` vardır. Arama motorları bunları geçici hata sayar ve daha sonra yeniden
+  gelir; ancak günlerce açık kalan bir koruma taramayı azaltabilir. `always` modunda
+  botlar sürekli challenge görür: yayımladıkları adres aralıklarını `allowlist` içine
+  ekleyin. powgate, herkesin taklit edebileceği User-Agent'a hiçbir zaman güvenmez.
 - **Yeniden başlatma ve birden çok instance.** Seviyeler ve hız sınırı sayaçları
   bellekte tutulur ve yeniden başlatmadan sonra sıfırdan başlar; gizli anahtar aynı
   kaldıkça tokenlar geçerli kalır. Bir yük dengeleyicinin arkasındaki instance'lar
@@ -991,13 +1023,14 @@ powgate olabildiğince az veri işleyecek şekilde tasarlandı:
 
 - **Tek çerez, yalnızca gerektiğinde.** Token çerezi (varsayılan adı `powgate`)
   yalnızca bir tarayıcı challenge'ı çözdükten sonra konur; bu da yalnızca koruma
-  etkinken olur. Zorunlu bir güvenlik çerezidir: `HttpOnly`, `SameSite=Lax`,
-  yalnızca sizin host'unuz için, HTTPS üzerinden `Secure` ve `cookie.ttl` boyunca
-  (varsayılan 30 dakika) geçerli. İçinde bir sürüm, bir anahtar kimliği, bir son
-  kullanma zamanı, bir zorluk ve bir MAC bulunur; kimlik belirten bir bilgi yoktur:
-  bağlı olduğu IP bloğu ve User-Agent MAC'in kapsamındadır, ama ne çerezde ne de
-  sunucuda saklanır. powgate çerezi istekleri iletmeden önce kaldırır; uygulamanız
-  onu hiç görmez.
+  etkinken ya da ziyaretçinin adresi
+  [bilinen bot listelerinden](#bilinen-botlara-her-zaman-challenge-gösterin) birindeyse olur. Zorunlu bir
+  güvenlik çerezidir: `HttpOnly`, `SameSite=Lax`, yalnızca sizin host'unuz için, HTTPS
+  üzerinden `Secure` ve `cookie.ttl` boyunca (varsayılan 30 dakika) geçerli. İçinde bir
+  sürüm, bir anahtar kimliği, bir son kullanma zamanı, bir zorluk ve bir MAC bulunur;
+  kimlik belirten bir bilgi yoktur: bağlı olduğu IP bloğu ve User-Agent MAC'in
+  kapsamındadır, ama ne çerezde ne de sunucuda saklanır. powgate çerezi istekleri
+  iletmeden önce kaldırır; uygulamanız onu hiç görmez.
 - **Sekmede bir yenileme sayacı.** Challenge sayfası, yenileme döngüsüne girmemek
   için kendi otomatik yenilemelerini `sessionStorage` içinde sayar (sayfa başına bir
   sayı ve bir zaman damgası). Bu değer tarayıcıdan dışarı çıkmaz ve sekme kapanınca
@@ -1006,7 +1039,8 @@ powgate olabildiğince az veri işleyecek şekilde tasarlandı:
   `/.powgate/` altındaki kendi dosyalarını yükler: CDN yok, web fontu yok, analitik
   yok, harici bir CAPTCHA hizmeti yok. powgate veritabanı tutmaz; token ya da IP
   bloğu başına tutulan hız sınırı sayaçları ve istemci ağı başına tutulan istek hızları
-  kısa süre bellekte kalır.
+  kısa süre bellekte kalır. Bilinen bot listeleri sunucunuzdaki dosyalardır: powgate
+  adresleri bunlarla kendisi karşılaştırır, kimseye sormaz.
 - **Logda adres değil, ağ.** Bir istemci ağı, istek seli gönderdiği için ya da büyük ve
   yoğun olduğu için kendine ait bir koruma seviyesi alınca powgate bu ağı (tam adresi
   değil, örneğin `203.0.113.0/24` ya da `2001:db8:1::/48`) hızlarıyla birlikte loglar;
@@ -1040,7 +1074,7 @@ farklıdır:
 |                       | powgate                                                       | Anubis                                                        |
 |-----------------------|---------------------------------------------------------------|---------------------------------------------------------------|
 | Varsayılan davranış   | şeffaf; yalnızca trafik saldırıya benzerken (`auto`) ya da her zaman (`always`) challenge gösterir | bir bot politikasına göre challenge gösterir; varsayılan politika tarayıcıya benzeyen her istemciye challenge gösterir |
-| Neye göre karar verir | yerleşik: proxy'lenen trafiğin istek ve upstream `404` hızları, istemci ağı başına, rota başına ve sitenin tamamı için, seviyeler ve histerezisle | User-Agent, yol, başlıklar ve ifadeler (expression) üzerine politika kuralları, ağırlıklar ve eşiklerle; ifadeler sistemin yük ortalamasını (load average) da kullanabilir (varsayılan politikada bu kurallar yorum satırı olarak gelir) |
+| Neye göre karar verir | yerleşik: proxy'lenen trafiğin istek ve upstream `404` hızları, istemci ağı başına, rota başına ve sitenin tamamı için, seviyeler ve histerezisle; isteğe bağlı olarak dosyalardan okunan ağ listeleri de | User-Agent, yol, başlıklar, adres aralıkları ve ifadeler (expression) üzerine politika kuralları, ağırlıklar ve eşiklerle; ifadeler sistemin yük ortalamasını (load average) da kullanabilir (varsayılan politikada bu kurallar yorum satırı olarak gelir) |
 | Challenge             | 4 bulmacaya bölünmüş SHA-256 proof-of-work                    | SHA-256 proof-of-work ve meta-refresh challenge dahil birkaç yöntem |
 | Durum                 | HMAC ile imzalı challenge ve tokenlar, bellekte sayaçlar; kurulacak bir şey yok | geçici veriler için bir depolama altyapısı: varsayılan olarak bellek; ya da bbolt, S3 uyumlu depolama veya Valkey |
 | Entegrasyon           | reverse proxy; ya da [proxy'nizin yanında](docs/FORWARD-AUTH.md) (Traefik, Caddy, Nginx), ama daha az korumayla: `404` oranına göre seviye, istek ve WebSocket üst sınırı ve yükleme zaman aşımı yok | reverse proxy ya da proxy'nizin yanında subrequest kimlik doğrulaması |

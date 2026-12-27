@@ -1,0 +1,12 @@
+upstream: "http://127.0.0.1:3000"
+suspects:
+  lists:
+    - { name: list-1, file: /lists/1 }
+    - { name: list-2, file: /lists/2 }
+    - { name: list-3, file: /lists/3 }
+    - { name: list-4, file: /lists/4 }
+    - { name: list-5, file: /lists/5 }
+    - { name: list-6, file: /lists/6 }
+    - { name: list-7, file: /lists/7 }
+    - { name: list-8, file: /lists/8 }
+    - { name: list-9, file: /lists/9 }

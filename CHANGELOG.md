@@ -9,6 +9,26 @@ Before 1.0, minor versions may change the configuration, the wire protocol and t
 
 ## [Unreleased]
 
+### Added
+
+- **Lists of suspects** (`suspects`, new): powgate can read files with networks that are known
+  for bots, and challenges their clients at any time, also while the gate is open for everybody
+  else. That is for bots that send too little for the levels, such as scanners and those that
+  guess passwords. Nobody is blocked: a visitor whose address is on a list solves one puzzle and
+  goes on. What is refused because of a list does not raise any level, so the neighbours in the
+  same network notice nothing. powgate notices new versions of the files without a restart, and
+  keeps the old list if a new one is broken. It does not download anything.
+  `docs/SUSPECT-LISTS.md` says how to get a list and whom it hits besides bots. `/status` has
+  `suspects`, and `/metrics` `powgate_suspect_requests_total`, `powgate_suspect_list_networks`
+  and `powgate_suspect_list_modified_time_seconds`; `--check-config` reads the lists as well.
+  Without `suspects` nothing changes.
+
+### Changed
+
+- The pages for visitors whose browser has not solved a challenge no longer say that the site is
+  under heavy load. In mode `always`, for a network that is challenged alone and for a client on
+  a list, it need not be.
+
 ## [0.3.0] - 2026-12-27
 
 powgate no longer has to stand between your proxy and your application: it can also stand

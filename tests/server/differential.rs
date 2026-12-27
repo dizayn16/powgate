@@ -20,7 +20,9 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
-use crate::support::{Gate, HOST, Upstream, beside, challenge_text, group, now, yaml};
+use crate::support::{
+    Gate, HOST, Lists, Upstream, beside, challenge_json, challenge_text, group, now, yaml,
+};
 
 /// A request as its visitor sends it, and the address that the front proxy sees.
 #[derive(Clone, Debug)]
@@ -229,8 +231,8 @@ impl Answers {
     }
 }
 
-/// How many requests an instance has counted, by action and outcome, and as `would_refuse` what
-/// a dry run would have refused.
+/// How many requests an instance has counted, by action and outcome, as `would_refuse` what
+/// a dry run would have refused, and by list and kind those of suspects.
 type Counts = BTreeMap<(String, String), u64>;
 
 /// How long after its start an instance first drops the keys of its limiters that are idle:
@@ -353,6 +355,14 @@ impl Trio {
             for (kind, count) in scrape.counted("powgate_would_refuse_total", "kind") {
                 counts.insert(("would_refuse".to_owned(), kind.to_owned()), count);
             }
+            let name = "powgate_suspect_requests_total";
+            if scrape.has(name) {
+                for labels in scrape.series(name) {
+                    let (list, kind) = (&labels["list"], &labels["kind"]);
+                    let count = scrape.get(name, &[("list", list), ("kind", kind)]);
+                    counts.insert((format!("list {list}"), kind.clone()), count as u64);
+                }
+            }
             counts
         })
     }
@@ -472,26 +482,46 @@ fn forms(target: &str) -> Vec<Asked> {
     ]
 }
 
+/// Two clients, and two that are allowlisted.
+const CLIENTS: [&str; 4] = ["203.0.113.7", "192.0.2.7", "2001:db8::7", "2001:db8:7::1"];
+
 /// Asks about every combination of the decision table (PROTOCOL.md §7.4) in the state that
 /// the three are in: action, allowlisted or not, token, form of the request. Returns how often
 /// each kind of answer came.
 async fn every_row(trio: &mut Trio) -> BTreeMap<&'static str, usize> {
+    every_row_for(trio, &CLIENTS, |_, _| {}).await
+}
+
+/// One of these combinations.
+struct Row {
+    target: &'static str,
+    client: String,
+    /// The difficulty of its token, if that is valid.
+    bits: Option<u8>,
+}
+
+/// The same for these clients. `check` hears what became of every request.
+async fn every_row_for(
+    trio: &mut Trio,
+    clients: &[&str],
+    mut check: impl FnMut(Row, &Fate),
+) -> BTreeMap<&'static str, usize> {
     let mut kinds = BTreeMap::new();
     for target in TARGETS {
-        for client in ["203.0.113.7", "192.0.2.7", "2001:db8::7", "2001:db8:7::1"] {
+        for &client in clients {
             for form in forms(target) {
                 let asked = form.from(client).with("user-agent", "ua-1");
                 let mut other = asked.clone();
                 other.headers.last_mut().unwrap().1 = "ua-2".to_owned();
-                for cookie in [
-                    None,
-                    Some(trio.cookie(&asked, 10, 60)),
+                for (bits, cookie) in [
+                    (None, None),
+                    (Some(10), Some(trio.cookie(&asked, 10, 60))),
                     // Enough for `/page`, too few bits for `/search`.
-                    Some(trio.cookie(&asked, 9, 60)),
-                    Some(trio.cookie(&asked, 8, 60)),
-                    Some(trio.cookie(&asked, 22, -1)),
-                    Some(trio.cookie(&other, 22, 60)),
-                    Some("powgate=v1.k1.nonsense; a=b".to_owned()),
+                    (Some(9), Some(trio.cookie(&asked, 9, 60))),
+                    (Some(8), Some(trio.cookie(&asked, 8, 60))),
+                    (None, Some(trio.cookie(&asked, 22, -1))),
+                    (None, Some(trio.cookie(&other, 22, 60))),
+                    (None, Some("powgate=v1.k1.nonsense; a=b".to_owned())),
                 ] {
                     let mut asked = asked.clone();
                     if let Some(cookie) = &cookie {
@@ -499,6 +529,15 @@ async fn every_row(trio: &mut Trio) -> BTreeMap<&'static str, usize> {
                     }
                     let fate = trio.ask(&asked).await;
                     *kinds.entry(kind(&fate)).or_default() += 1;
+                    let client = client.to_owned();
+                    check(
+                        Row {
+                            target,
+                            client,
+                            bits,
+                        },
+                        &fate,
+                    );
                 }
             }
         }
@@ -533,6 +572,97 @@ async fn every_row_of_the_decision_table_in_every_mode() {
             );
         }
         assert_eq!(kinds.len(), 5, "{kinds:?}");
+    }
+}
+
+/// The rows for clients on lists of suspects, against the rules of PROTOCOL.md §7.4 written
+/// down once more: what all three do together could still be wrong.
+#[tokio::test]
+async fn every_row_for_suspects_in_every_mode() {
+    // On both lists, on one, on none although next to one that is, allowlisted, and with an
+    // address that is not public.
+    const BOTH: &str = "203.0.113.7";
+    const ONE: &str = "2001:db8::7";
+    const CLIENTS: [&str; 5] = [BOTH, ONE, "203.0.113.8", "192.0.2.7", "10.1.2.3"];
+    let lists = Lists::with("some", "203.0.113.7\n192.0.2.0/24\n10.0.0.0/8\n");
+    lists.put("more", "2001:db8::/48\n203.0.113.6/31\n");
+    // More than the levels ask for on most paths, and less: the larger one counts.
+    for (suspects, mode) in [
+        (10, "off"),
+        (10, "observe"),
+        (10, "auto"),
+        (10, "always"),
+        (8, "auto"),
+        (8, "always"),
+    ] {
+        let mut trio = Trio::start(&format!(
+            "mode: {mode}\n{OUT_OF_REACH}{SETTINGS}{}",
+            lists.yaml(suspects, &["some", "more"])
+        ))
+        .await;
+        let mut expected = Counts::new();
+        let kinds = every_row_for(&mut trio, &CLIENTS, |row, fate| {
+            let Row {
+                target,
+                client,
+                bits,
+            } = row;
+            let context = format!("{mode}, {suspects}: {client} {target} {bits:?}: {fate:?}");
+            let gated = !target.starts_with("/hooks") && !target.starts_with("/api");
+            let on: &[&str] = match &client[..] {
+                _ if !gated || mode == "off" => &[],
+                BOTH => &["some", "more"],
+                ONE => &["more"],
+                _ => &[],
+            };
+            // What the levels ask for, and what the lists do.
+            let level = match (mode, target) {
+                _ if !gated || client == "192.0.2.7" => None,
+                ("always", "/search?q=a") => Some(10),
+                ("always", _) => Some(9),
+                _ => None,
+            };
+            let list = (!on.is_empty()).then_some(suspects);
+            let required = level.max(list);
+            let enough = required.is_none_or(|required| bits.is_some_and(|b| b >= required));
+            let refused = match fate {
+                Fate::Through => None,
+                Fate::Refused(answer) => Some(answer),
+            };
+            let expect_refusal = !enough && mode != "observe";
+            assert_eq!(refused.is_some(), expect_refusal, "{context}");
+            if let Some(answer) = refused
+                && answer.body.contains("powgate-challenge")
+            {
+                let challenge = challenge_json(&answer.body);
+                assert_eq!(challenge["bits"], required.unwrap(), "{context}");
+            }
+            for list in on {
+                let kind = if enough { "verified" } else { "refused" };
+                let key = (format!("list {list}"), kind.to_owned());
+                *expected.entry(key).or_default() += 1;
+            }
+        })
+        .await;
+        trio.assert_same_counts().await;
+        // Whether a refusal is one of a navigation is not up to the lists. The kinds add up.
+        let [counts, ..] = trio.counts().await;
+        let mut counted = Counts::new();
+        for ((list, kind), count) in counts {
+            if list.starts_with("list ") && count > 0 {
+                let kind = kind
+                    .replace("navigation", "refused")
+                    .replace("other", "refused");
+                *counted.entry((list, kind)).or_default() += count;
+            }
+        }
+        assert_eq!(counted, expected, "{mode}, {suspects}");
+        assert_eq!(expected.is_empty(), mode == "off");
+        assert_eq!(
+            kinds.len() > 1,
+            matches!(mode, "auto" | "always"),
+            "{kinds:?}"
+        );
     }
 }
 
@@ -932,6 +1062,39 @@ fn random_request(trio: &Trio, rng: &mut Rng) -> Asked {
         asked = asked.with("cookie", &token);
     }
     asked
+}
+
+/// The same with lists on which many of the clients are, in every mode.
+#[tokio::test]
+async fn random_requests_of_suspects_are_judged_alike() {
+    const EACH: usize = 600;
+    let lists = Lists::with("some", "203.0.113.7\n192.0.2.9\n2001:db8::/32\n");
+    let suspects = lists.yaml(10, &["some"]);
+    let mut trio = Trio::start(&format!("{OUT_OF_REACH}{SETTINGS}{suspects}")).await;
+    let mut rng = Rng(11);
+    let mut kinds: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for mode in ["auto", "off", "always", "observe"] {
+        trio.set_mode(mode).await;
+        for _ in 0..EACH {
+            let asked = random_request(&trio, &mut rng);
+            if comparable(&asked.target) {
+                let fate = trio.ask(&asked).await;
+                *kinds.entry((mode, kind(&fate))).or_default() += 1;
+            }
+        }
+    }
+    for (mode, kind, met) in [
+        ("auto", "through", true),
+        ("auto", "challenge", true),
+        ("auto", "challenge_required, JSON", true),
+        ("auto", "challenge_required, HTML", true),
+        ("always", "challenge", true),
+        ("off", "challenge", false),
+        ("observe", "challenge", false),
+    ] {
+        let count = kinds.get(&(mode, kind)).copied().unwrap_or(0);
+        assert_eq!(count > 5, met, "{mode}, {kind}: {kinds:?}");
+    }
 }
 
 #[tokio::test]

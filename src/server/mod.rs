@@ -15,6 +15,7 @@
 //! | `capacity` | Caps on connections, requests in flight per IP block, and tunnels     |
 //! | `visitor`  | Client IP, IP block, effective host and scheme, client context (§3)  |
 //! | `gate`     | Non-reserved requests: route, adaptive engines, decision (§7.4–§7.7) |
+//! | `suspects` | The lists of suspects: look-ups, counters, and the threads that read the files |
 //! | `forward`  | Forwarding upstream, request and response headers (§7.8)              |
 //! | `check`    | The same decision for a front proxy that asks, with `forward_auth` (§7.11) |
 //! | `upload`   | Limits until the response head: progress, upload rate, total time    |
@@ -25,7 +26,7 @@
 //! | `admin`    | `GET /healthz`, `GET /status`, `PUT /mode` (§7.9)                     |
 //! | `metrics`  | Counters of what became of the requests                               |
 //! | `exposition` | `GET /metrics` on the admin and the metrics listener (§7.9)         |
-//! | `netset`   | Constant-time allowlist lookups                                       |
+//! | `netset`   | Constant-time lookups in the allowlist and the lists of suspects      |
 //! | `body`     | The response body type                                                |
 //!
 //! # Request flow (non-reserved paths)
@@ -34,10 +35,12 @@
 //!    ([`crate::clientip`]). A path longer than [`crate::policy::MAX_PATH_LEN`]
 //!    gets `414` before anything else.
 //! 2. [`crate::policy::match_route`] on the raw path, then
-//!    `Adaptive::record_request(route, group)`, which records the request for its
+//!    `Adaptive::record_request(mode, route, group)`, which records the request for its
 //!    client group and returns what it has to prove, and whether that is enforced (not in
 //!    mode `observe`). Nothing is recorded for allowlisted clients on a challenge route,
-//!    here or later.
+//!    here or later. A client on a list of suspects has to prove something at any level, so
+//!    its token (step 3) comes first: without one that is good enough for the list,
+//!    `Adaptive::demand` says what the levels ask for, and nothing is recorded either.
 //! 3. On a challenge route with the gate closed and a client that is not
 //!    allowlisted: the client context and [`crate::token::evaluate`] (`400` if no
 //!    context can be formed), and navigation detection.
@@ -97,6 +100,9 @@
 //!   their own, are logged at `warn`. The thread ends when shutdown begins;
 //! * `RateLimits::cleanup` every 10 seconds, on the blocking thread pool. Shutdown does not
 //!   wait for it;
+//! * a look at the file of every list of suspects every two seconds, each on a thread of its
+//!   own (`powgate-list`): a file system may never answer. Shutdown does not wait for them, and
+//!   the start only for a few seconds (see `suspects`);
 //! * the check listener and the metrics listener, if there are any, with an accept loop each.
 //!
 //! # Shutdown
@@ -121,6 +127,7 @@ mod metrics;
 mod netset;
 mod respond;
 mod state;
+mod suspects;
 mod tunnel;
 mod upload;
 mod verify;
@@ -149,6 +156,7 @@ use self::capacity::{ConnectionPlace, Connections, Throttle};
 use self::conn::{ConnTimer, TimedStream};
 use self::metrics::{Metrics, RequestTally, VerificationTally};
 use self::state::State;
+use self::suspects::Watches;
 use crate::adaptive::{EngineSnapshot, LevelChange, Mode, NewlyGated, Tick};
 use crate::config::{Config, FrontProxy, RouteAction, Secret, SecretSource};
 use crate::policy;
@@ -231,12 +239,15 @@ pub struct Server {
     metrics: Option<(TcpListener, SocketAddr)>,
     /// Makes the engines' thread tick; the thread ends when this is dropped.
     ticker: SyncSender<()>,
+    /// The threads that keep the lists of suspects up to date, until this is dropped.
+    lists: Watches,
 }
 
 impl Server {
     /// Builds the shared state from `config` and `secret` (engines, limiters,
     /// upstream client, embedded assets), binds `listen` and, if set, `forward_auth.listen`,
-    /// `admin_listen` and `metrics_listen`, and starts the thread that ticks the engines.
+    /// `admin_listen` and `metrics_listen`, and starts the thread that ticks the engines and
+    /// those that read the lists of suspects, for which it waits a few seconds at most.
     /// Port 0 binds an ephemeral port; see [`Server::local_addr`].
     pub async fn bind(config: Config, secret: Secret) -> anyhow::Result<Server> {
         let state = State::new(config, secret)?;
@@ -253,6 +264,9 @@ impl Server {
         let ticking = Arc::clone(&state);
         let ticker = start_ticker(move || tick(&ticking))
             .context("cannot start the thread that ticks the adaptive engines")?;
+        let mut lists = Watches::start(state.suspects.as_ref(), suspects::LOOK_PERIOD)
+            .context("cannot start the threads that read the lists of suspects")?;
+        lists.first_looks(suspects::FIRST_LOOK_TIME).await;
         Ok(Server {
             state,
             listener,
@@ -261,6 +275,7 @@ impl Server {
             admin,
             metrics,
             ticker,
+            lists,
         })
     }
 
@@ -365,6 +380,7 @@ impl Server {
             admin,
             metrics,
             ticker,
+            lists,
             ..
         } = self;
         let (stage, stop) = watch::channel(Stage::Running);
@@ -445,6 +461,7 @@ impl Server {
 
         drop(listener);
         drop(admin_listener);
+        drop(lists);
         tracing::info!(
             "shutting down: listeners closed; open connections: {}; waiting up to {} s \
              for requests in flight",
@@ -711,24 +728,31 @@ fn start_ticker(mut tick: impl FnMut() + Send + 'static) -> std::io::Result<Sync
             for () in ticks {
                 // Without ticks no level would ever fall again, so a panic must not end
                 // the thread. The engines cope with a tick that was cut short.
-                if let Err(panic) = catch_unwind(AssertUnwindSafe(&mut tick)) {
-                    let message = panic
-                        .downcast_ref::<&str>()
-                        .copied()
-                        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                        .unwrap_or("unknown cause");
-                    // Neither may a panic here, where one is not unlikely: what failed can
-                    // have been the log.
-                    let _ = catch_unwind(|| {
-                        tracing::error!(
-                            "adaptive engine tick failed (panic: {message}); the next one is \
-                             due in a second"
-                        );
-                    });
-                }
+                outlive(&mut tick, |panic| {
+                    format!(
+                        "adaptive engine tick failed (panic: {panic}); the next one is due in a \
+                         second"
+                    )
+                });
             }
         })?;
     Ok(due)
+}
+
+/// Does `job` on a thread that has to go on afterwards. If the job panics, the log gets the text
+/// that `failed` makes of the cause.
+fn outlive(job: impl FnOnce(), failed: impl FnOnce(&str) -> String) {
+    let Err(panic) = catch_unwind(AssertUnwindSafe(job)) else {
+        return;
+    };
+    let cause = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown cause");
+    // A panic here must not end the thread either, and is not unlikely: what failed can have
+    // been the log.
+    let _ = catch_unwind(AssertUnwindSafe(|| tracing::error!("{}", failed(cause))));
 }
 
 /// Has the engines' thread tick once per `period`, until shutdown begins.

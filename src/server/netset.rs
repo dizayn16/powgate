@@ -1,7 +1,8 @@
-//! Constant-time membership tests for large network lists (the allowlist).
+//! Constant-time membership tests for large network lists (the allowlist and the lists of
+//! suspects).
 //!
-//! [`IpSet::contains`] scans every network, and `allowlist` may hold 10 000 of them.
-//! [`PrefixSet`] groups the networks by prefix length and keeps one hash set of
+//! [`IpSet::contains`] scans every network, and `allowlist` may hold 10 000 of them, a list of
+//! suspects a million. [`PrefixSet`] groups the networks by prefix length and keeps one hash set of
 //! network addresses per length, so a lookup costs one hash probe per distinct
 //! prefix length (at most 33 for IPv4 and 129 for IPv6), whatever the list size.
 //! Its answers are those of [`IpSet::contains`], which the tests check.

@@ -3,8 +3,9 @@
 Normally powgate stands in the data path: front proxy → powgate → application. It can also
 stand beside the front proxy. Then the proxy asks powgate about every request ("forward
 auth", or `auth_request` in Nginx), and passes the request on to the application itself if
-powgate has nothing against it. Visitors see the same: nothing at all until there is an
-attack, and then the challenge. This setup needs powgate v0.3.0 or later.
+powgate has nothing against it. Visitors see the same: the challenge during an attack, or if
+their address is on a [list of suspects](SUSPECT-LISTS.md), and nothing at all otherwise. This
+setup needs powgate v0.3.0 or later.
 
 This guide has the complete setups for [Traefik](#traefik), [Caddy](#caddy) and
 [Nginx](#nginx), for Traefik 3.8, Caddy 2.11 and Nginx 1.30 ([older versions](#older-versions)
@@ -34,7 +35,7 @@ This is what powgate cannot do beside a proxy:
 
 | | In the data path | Beside a proxy |
 |-|-|-|
-| Challenges, rate limits, `pass` routes, levels by request rate, mode `observe` | yes | yes |
+| Challenges, rate limits, `pass` routes, levels by request rate, lists of suspects, mode `observe` | yes | yes |
 | Levels by the rate of `404`s (`not_found_per_sec`), against scanners | yes | no: powgate does not see the answers |
 | Caps on requests in flight and on WebSocket connections | yes | no: they are between the proxy and the application |
 | Timeouts for slow uploads and for an application that does not answer | yes | no: set them in the proxy |

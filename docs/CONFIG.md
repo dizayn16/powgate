@@ -48,10 +48,10 @@ listed here.
 | `upstream`        | string (URL)             | **required**, or `forward_auth`  | not together with `forward_auth`; `http://host[:port]` with an optional trailing `/`; scheme case-insensitive; `host` is a DNS name or IPv4 address (`[A-Za-z0-9.-]`, 1 to 253 characters) or a bracketed IPv6 literal; port 1–65535, default 80; no user info, no path other than `/`, no query, no fragment. `https://` is not supported yet. | The application. powgate forwards to it over plain HTTP/1.1. |
 | `forward_auth`    | mapping                  | absent                           | not together with `upstream`; see [`forward_auth`](#forward_auth) | powgate stands beside a front proxy, which asks it about every request, instead of in front of an application. [FORWARD-AUTH.md](FORWARD-AUTH.md) says when to do that, and how. |
 | `admin_listen`    | socket address or null   | null (disabled)                  | must be a loopback address (`127.0.0.0/8` or `::1`); must differ from `listen` unless both use port 0 | Admin API (PROTOCOL.md §7.9): `GET`/`HEAD` `/healthz`, `/status` and `/metrics`, `PUT /mode`. It has no authentication, hence loopback only, and its `Host` check stops only DNS rebinding from web pages: every local process can use it, and so can a server-side request forgery (SSRF) bug in another service on the machine. Leave it unset where that is not acceptable. Its connections do not count against `limits.max_connections`. |
-| `metrics_listen`  | socket address or null   | null (disabled)                  | any address; must differ from `listen` and `admin_listen` unless its port is 0 | A listener that serves only `GET`/`HEAD` of `/metrics` (Prometheus text format) and `/healthz` (PROTOCOL.md §7.9), for a Prometheus or a probe that cannot reach the loopback address of `admin_listen`, such as one in another container. It works with and without `admin_listen`. **There is no authentication and no `Host` check: whoever can connect can read your request rates, route prefixes and the mode. Bind it to a private network and never publish it to the internet.** It serves one request per connection, and at most 32 connections at once and 320 per second; these do not count against `limits.max_connections`, so nobody can take places away from visitors here. The `timeouts` apply as to every connection. |
+| `metrics_listen`  | socket address or null   | null (disabled)                  | any address; must differ from `listen` and `admin_listen` unless its port is 0 | A listener that serves only `GET`/`HEAD` of `/metrics` (Prometheus text format) and `/healthz` (PROTOCOL.md §7.9), for a Prometheus or a probe that cannot reach the loopback address of `admin_listen`, such as one in another container. It works with and without `admin_listen`. **There is no authentication and no `Host` check: whoever can connect can read your request rates, route prefixes, the names of your lists of suspects and the mode. Bind it to a private network and never publish it to the internet.** It serves one request per connection, and at most 32 connections at once and 320 per second; these do not count against `limits.max_connections`, so nobody can take places away from visitors here. The `timeouts` apply as to every connection. |
 | `trusted_proxies` | list of networks         | `["127.0.0.1/32", "::1/128"]`    | at most 1024 entries; may be empty, except with `forward_auth` | Peers whose `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` are believed (see PROTOCOL.md §3), and the only peers whose forwarding, client-IP and identity headers reach the application: every other `X-Forwarded-*` header (such as `X-Forwarded-Port`, or `X-Forwarded-User` from an authenticating proxy), every `X-Original-*` header, `X-Host`, and client-IP headers such as `True-Client-IP` are removed from requests of other peers (PROTOCOL.md §7.8). With an empty list these headers are ignored or removed, and every client is identified by its TCP address. List the front proxy's own addresses (`/32`, `/128`), never a network that other hosts or containers can connect from: they could fake any client address and, with an `allowlist`, bypass the gate. If the front proxy's address is missing, every visitor counts as the proxy: one IP block that shares every per-block limit and cap, and one client group that is challenged as a whole at a fraction of the thresholds (see [`adaptive`](#adaptive), `source_share`). To point this out, powgate logs a warning, at most once in 10 minutes, when a peer that is not in the list sends `X-Forwarded-For` and has an address that is not public (loopback, private, shared `100.64.0.0/10`, link-local or IPv6 unique local); it names the peer. Peers with public addresses are never named: any client can send the header. With `forward_auth`, these are also the only peers whose checks are answered; any other gets `403`, and the same kind of warning if its address is not public. |
 | `secret_file`     | string (path) or null    | null                             | checked when the secret is loaded (see [Secret](#secret)) | File holding the HMAC secret. Ignored when `POWGATE_SECRET` is set. |
-| `mode`            | `off` \| `observe` \| `auto` \| `always` | `auto`           | exactly one of these lowercase words (unquoted `off` works) | Initial protection mode; the admin API can change it at runtime. `off`: never challenge (`ratelimit` routes and the concurrency caps still apply). The engines go on measuring, and what the log says about their levels starts with `mode off, nothing is challenged:`. `observe`: a dry run of `auto` that challenges nobody, but counts what `auto` would refuse; see [Mode `observe`](#mode-observe). `auto`: the adaptive levels decide. `always`: the effective level is at least 1 everywhere. |
+| `mode`            | `off` \| `observe` \| `auto` \| `always` | `auto`           | exactly one of these lowercase words (unquoted `off` works) | Initial protection mode; the admin API can change it at runtime. `off`: never challenge (`ratelimit` routes and the concurrency caps still apply). The engines go on measuring, and what the log says about their levels starts with `mode off, nothing is challenged:`. `observe`: a dry run of `auto` that challenges nobody, but counts what `auto` would refuse; see [Mode `observe`](#mode-observe). `auto`: the adaptive levels and the lists of [`suspects`](#suspects) decide. `always`: the effective level is at least 1 everywhere. |
 | `cookie`          | mapping                  | see below                        |            |         |
 | `challenge`       | mapping                  | see below                        |            |         |
 | `limits`          | mapping                  | see below                        |            |         |
@@ -59,6 +59,7 @@ listed here.
 | `path_normalization` | mapping               | see below                        |            | How the application rewrites paths before routing them; see [`path_normalization`](#path_normalization). |
 | `routes`          | list of mappings         | `[]`                             | at most 256 entries; see [Routes](#routes) | Route table, first match wins. |
 | `allowlist`       | list of networks         | `[]`                             | at most 10 000 entries | Client networks that are never challenged (for example a search engine's published ranges). The adaptive engines do not measure their requests, so they never raise a protection level either. `ratelimit` routes still apply their per-IP limits to them, and the concurrency caps of [`limits`](#limits) apply as to everyone. Matched against the resolved client IP. |
+| `suspects`        | mapping                  | absent                           | see [`suspects`](#suspects) | Lists of networks that are known for bots. Their clients are challenged at any time, also while the gate is open for everybody else. |
 | `timeouts`        | mapping                  | see below                        |            |         |
 
 ### `forward_auth`
@@ -124,9 +125,10 @@ accepted and have no effect:
 Where per-IP-block rate limits apply: `ratelimit` routes (`per_ip_rps`), the verify
 endpoint (`verify_per_ip_per_min`) and the per-block cap above. Many users can share
 one address behind CGNAT, so the cap only covers verified traffic on `challenge`
-routes while the gate is closed (level 1 or higher), where an attacker with a native
-solver could otherwise mint many tokens per IP block and add up their per-token
-limits. Raise it if large NATs sit in front of your users.
+routes while the gate is closed (level 1 or higher, and at any time for clients on a
+list of [`suspects`](#suspects)), where an attacker with a native solver could
+otherwise mint many tokens per IP block and add up their per-token limits. Raise it if
+large NATs sit in front of your users.
 
 **Concurrency caps.** `max_connections`, `per_block_in_flight`, `max_tunnels` and
 `per_block_tunnels` bound what powgate holds open. Unlike the rate limits they apply
@@ -165,11 +167,11 @@ everyone, and `/status` (`untracked_hits`) and `/metrics`
 ### `adaptive`
 
 The global adaptive engine. It measures challenge-action traffic over a sliding
-window and picks a protection level; level 0 means that nothing is challenged
-(`ratelimit` routes and the concurrency caps of [`limits`](#limits) still apply). There
-is one **shared level**, which holds for everyone, and next to it every client group
-that floods by itself gets a level **of its own**, so that nobody else is challenged
-because of it.
+window and picks a protection level; level 0 means that nobody is challenged, except
+clients on a list of [`suspects`](#suspects) (`ratelimit` routes and the concurrency
+caps of [`limits`](#limits) still apply). There is one **shared level**, which holds for
+everyone, and next to it every client group that floods by itself gets a level **of its
+own**, so that nobody else is challenged because of it.
 
 | Key          | Type     | Default | Validation | Meaning |
 |--------------|----------|---------|------------|---------|
@@ -205,7 +207,8 @@ Behaviour (full definition in `src/adaptive.rs`):
   and requests on `challenge` routes. Requests on `pass` and `ratelimit` routes,
   and their upstream responses, are not counted at all, so bulk webhook or API
   traffic never triggers page challenges. Neither are the requests of allowlisted
-  clients, which the gate never stops.
+  clients, which the gate never stops, and those that are refused, or in mode `observe`
+  would be, because their client is on a list of [`suspects`](#suspects).
 * The **shared level** is computed from the events of client groups that have no level
   of their own (see [Client groups](#client-groups)); with `source_share: null`, from
   all of them.
@@ -364,6 +367,9 @@ and the application receives what it would receive in mode `off`.
   `would_refuse` in `/status`, `powgate_would_refuse_total` in `/metrics`. (So is one
   that `auto` would answer with `400`, because its host is too long for a token; its
   method and headers decide which of the two it is.)
+* Requests of clients on a list of [`suspects`](#suspects) are part of this count, although no
+  level is up. How many there were, list by list, is in `suspects` in `/status` and in
+  `powgate_suspect_requests_total`.
 * `ratelimit` routes and the concurrency caps work as always. The limits for verified
   traffic (`per_token_rps`, `per_block_rps`) are a part of the gate: they are not applied,
   and powgate does not say whether they would have been reached.
@@ -429,6 +435,77 @@ usually have low thresholds, and a single group reaches `source_share` of them s
 Callbacks that arrive without a browser (OAuth redirects handled by servers, payment
 webhooks, health checks) should be `pass` routes.
 
+### `suspects`
+
+While it is calm, powgate challenges nobody, so a bot that sends little gets through. A client
+on one of these lists is challenged at any time. It is never blocked: whoever solves the
+challenge goes on with a token, as during an attack. [SUSPECT-LISTS.md](SUSPECT-LISTS.md) says
+what such lists are good for, whom they hit besides bots, and how to get one and keep it up to
+date.
+
+```yaml
+suspects:
+  lists:
+    - { name: scanners, file: /etc/powgate/lists/scanners.txt }
+```
+
+| Key     | Type             | Default | Validation | Meaning |
+|---------|------------------|---------|------------|---------|
+| `bits`  | integer          | the `bits` of the first level in `adaptive.levels` | 8 ≤ bits ≤ `adaptive.max_bits` | The least difficulty for a client on a list. If the levels ask for more at the moment, that counts. |
+| `lists` | list of mappings | **required** | 1–8 entries | The lists; see below. |
+
+Each entry of `lists`:
+
+| Key    | Type          | Validation | Meaning |
+|--------|---------------|------------|---------|
+| `name` | string        | 1–32 characters from `a-z`, `0-9`, `_` and `-`; no name twice | What the list is called in the log, in `/status` and in `/metrics`. Required. |
+| `file` | string (path) | not empty  | The file with the networks. It need not exist yet: powgate starts all the same, with a warning, and the list is empty until there is a good file. Required. |
+
+**Who is a suspect.** A client whose resolved IP address, the one that is also compared with
+the `allowlist`, is on at least one list. The `allowlist` wins, and an address that is not
+public (loopback, private, shared `100.64.0.0/10`, link-local or IPv6 unique local) is never
+one, whatever the lists say.
+
+**What that means.** Only on `challenge` routes and for requests that match no route, and in
+every mode but `off`: there powgate does not look at the lists. In mode `observe` nobody is
+challenged, but powgate counts the requests that would have been refused. Requests that are
+refused because of a list, or would have been, are not measured, so however often a suspect
+comes, no level rises or stays up because of it, and its neighbours in the same network notice
+nothing. Once it has solved the challenge, its requests get to your application, and count like
+anybody's.
+
+**The files.** Text with one IPv4 or IPv6 address or CIDR network per line:
+
+```text
+# A comment
+192.0.2.0/24 ; another one
+198.51.100.7
+2001:db8::/32
+```
+
+* `#` and `;` begin a comment, at the start of a line or behind an entry. Empty lines do not
+  matter, and neither do spaces, tabs and Windows line ends around an entry.
+* Host bits may be set (unlike in `allowlist`): `192.0.2.7/24` is `192.0.2.0/24`. An
+  IPv4-mapped IPv6 address is the IPv4 address.
+* Networks wider than /8 (IPv4) or /16 (IPv6) are left out, with a warning that says how many:
+  a list with a mistake in it must not challenge half of the internet.
+* Anything else makes the whole file invalid, such as an HTML page with an error message. So
+  does a file without a single network, with more than 1 000 000 entries, or with more than
+  64 MB.
+
+**New versions.** powgate looks at the files every two seconds. A file that has changed is read
+as soon as it has stayed the same from one look to the next, and takes the place of the old list
+at once and as a whole, without a restart. If the new file is missing or invalid, the old list
+stays in use, and there is one warning about it. At startup, powgate waits up to 5 seconds for
+the lists.
+
+**What you see.** The log has a line for every list when it is read, with the number of its
+networks (one that is there twice counts once). `/status` and `/metrics` have the same number,
+the modification time of the file, and how many requests came from clients on the list
+(PROTOCOL.md §7.9). `--check-config` reads the lists as well; a problem with one is a warning
+there, not an error. A list takes up to 12 bytes of memory for each IPv4 network and up to 40
+for each IPv6 network.
+
 ### `timeouts`
 
 | Key           | Type     | Default | Validation | Meaning |
@@ -469,7 +546,7 @@ solve one new challenge.
 
 * Exactly one of `upstream` and `forward_auth` is set.
 * `cookie.ttl` > `challenge.ttl`.
-* `adaptive.levels[*].bits` and every route's `adaptive.levels[*].bits` ≤
+* `adaptive.levels[*].bits`, every route's `adaptive.levels[*].bits` and `suspects.bits` ≤
   `adaptive.max_bits`.
 * `admin_listen` ≠ `listen` (unless both use port 0).
 * `metrics_listen` ≠ `listen` and `metrics_listen` ≠ `admin_listen` (unless its port is

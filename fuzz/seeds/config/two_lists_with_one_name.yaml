@@ -1,0 +1,3 @@
+upstream: "http://127.0.0.1:3000"
+adaptive: { levels: [{ bits: 12, rps: 200 }] }
+suspects: { lists: [{ name: bots1, file: /lists/a }, { name: bots, file: /lists/b }, { name: bots, file: /lists/b }] }

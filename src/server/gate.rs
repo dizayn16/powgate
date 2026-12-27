@@ -16,7 +16,7 @@ use super::metrics::{Answer, Metrics, Outcome, RequestTally, WouldRefuse};
 use super::respond::{self, CHALLENGE_RETRY_AFTER_SECS, IN_FLIGHT_RETRY_AFTER_SECS};
 use super::state::{State, unix_now};
 use super::visitor::{Visitor, missed_proxy_hint};
-use crate::adaptive::{Demand, Event};
+use crate::adaptive::{Demand, Event, Mode, Requirement};
 use crate::answer_header::Reason;
 use crate::clientip::ClientContext;
 use crate::config::ActionKind;
@@ -44,8 +44,44 @@ pub(crate) enum Verdict {
 /// What the way to the application needs to know of the decision.
 pub(crate) struct Passage {
     pub(crate) route: RouteMatch,
-    /// Whether the adaptive engines hear of the request: not of an allowlisted client's.
+    /// Whether the adaptive engines hear of the request: not of an allowlisted client's, and
+    /// not of a suspect's that only gets here because of mode `observe`.
     pub(crate) recorded: bool,
+}
+
+/// What a request brings along for the gate.
+struct Proof {
+    /// The context in which its token counts, and for which a challenge would be; `None` if
+    /// none can be formed.
+    context: Option<ClientContext>,
+    /// Its best token. Without a context none is valid.
+    token: TokenStatus,
+}
+
+impl Proof {
+    fn of(state: &State, visitor: &Visitor, request: &Subject<'_>) -> Proof {
+        let Ok(context) = visitor.context(request.headers, request.uri) else {
+            return Proof {
+                context: None,
+                token: TokenStatus::Missing,
+            };
+        };
+        Proof {
+            token: token::evaluate(
+                &state.key,
+                &lines(request.headers, &COOKIE),
+                &state.config.cookie.name,
+                &context,
+                unix_now(),
+            ),
+            context: Some(context),
+        }
+    }
+
+    /// Whether the token is good enough for `requirement`.
+    fn meets(&self, requirement: Requirement) -> bool {
+        matches!(self.token, TokenStatus::Valid(token) if token.bits >= requirement.bits)
+    }
 }
 
 /// Why powgate answers a request itself, with everything that the answer depends on besides
@@ -141,8 +177,9 @@ async fn answer(
 /// Decides about a request of `visitor` (the rows of §7.4), and tells `tally` its route.
 ///
 /// This is all that happens to a request up to its answer or its way to the application: it
-/// is recorded for the adaptive engines, a limiter that has a say spends its quota, and a
-/// refusal of the gate is recorded as well. So it must be called exactly once per request.
+/// is recorded for the adaptive engines, a limiter that has a say spends its quota, a
+/// refusal of the gate is recorded as well, and the lists of suspects count the requests of
+/// their clients. So it must be called exactly once per request.
 pub(crate) fn decide(
     state: &State,
     visitor: &Visitor,
@@ -160,19 +197,40 @@ pub(crate) fn decide(
     }
     let route = policy::match_route(path.as_bytes(), &state.config.routes);
     tally.matched(route.action());
-    // The allowlist only matters on a challenge route (row 3 of §7.4).
-    let allowlisted =
-        route.action() == ActionKind::Challenge && state.allowlist.contains(visitor.ip);
-    // The gate cannot stop an allowlisted client, so the engines do not hear of it: it
-    // must not raise the level for others.
-    let demand = if allowlisted {
+    // The only look at the mode, which can change at any moment.
+    let mode = state.adaptive.mode();
+    // The allowlist and the lists of suspects only matter on a challenge route (rows 3 to 7
+    // of §7.4), and an allowlisted client is no suspect.
+    let gated = route.action() == ActionKind::Challenge;
+    let allowlisted = gated && state.allowlist.contains(visitor.ip);
+    let suspicion = match &state.suspects {
+        Some(suspects) if gated && !allowlisted && mode != Mode::Off => suspects.find(visitor.ip),
+        _ => None,
+    };
+
+    // Whether the engines hear of the request. The gate cannot stop an allowlisted client, so
+    // that one must not raise the level for others. A suspect without a token that is good
+    // enough for every suspect is refused because of the list. That costs the application
+    // nothing, so it must not count against its network, or against everybody. With such a
+    // token its requests get to the application, and count like anybody's.
+    let mut proof = None;
+    let recorded = match &suspicion {
+        Some(suspicion) => proof
+            .insert(Proof::of(state, visitor, request))
+            .meets(suspicion.requirement()),
+        None => !allowlisted,
+    };
+    let group = visitor.concurrency_key;
+    let mut demand = if recorded {
+        state.adaptive.record_request(mode, route, group)
+    } else if allowlisted {
         Demand::NONE
     } else {
-        // The only look at the mode, which can change at any moment.
-        state
-            .adaptive
-            .record_request(route, visitor.concurrency_key)
+        state.adaptive.demand(mode, route, group)
     };
+    if let Some(suspicion) = &suspicion {
+        demand.requirement = demand.requirement.and(suspicion.requirement());
+    }
 
     // The context and the token only matter while the gate is closed for this request
     // (rows 5 to 7); elsewhere `policy::decide` ignores them, so they are not computed.
@@ -180,22 +238,13 @@ pub(crate) fn decide(
     let mut token = TokenStatus::Missing;
     let mut navigation = false;
     if demand.requirement.is_active() {
-        match visitor.context(headers, request.uri) {
-            Ok(ctx) => {
-                token = token::evaluate(
-                    &state.key,
-                    &lines(headers, &COOKIE),
-                    &state.config.cookie.name,
-                    &ctx,
-                    unix_now(),
-                );
-                context = Some(ctx);
-            }
-            Err(_) if demand.enforced => return Verdict::Refuse(Refusal::BadRequest),
-            // Mode `observe` does not refuse this either. No token is valid without a
-            // context, so it is one of the requests that mode `auto` would refuse.
-            Err(_) => {}
+        let proof = proof.unwrap_or_else(|| Proof::of(state, visitor, request));
+        // Mode `observe` does not refuse a request without a context either. No token is
+        // valid then, so it is one of those that mode `auto` would refuse.
+        if proof.context.is_none() && demand.enforced {
+            return Verdict::Refuse(Refusal::BadRequest);
         }
+        (context, token) = (proof.context, proof.token);
         navigation = policy::is_navigation(
             request.method.as_str().as_bytes(),
             first(headers, &SEC_FETCH_MODE),
@@ -211,13 +260,16 @@ pub(crate) fn decide(
         navigation,
     };
     let mut decision = policy::decide(&facts);
+    if let Some(suspicion) = &suspicion {
+        suspicion.count(decision);
+    }
     if !demand.enforced {
         decision = observe(&state.metrics, decision);
     }
-    let gated = || {
-        state
-            .adaptive
-            .record(route, Event::Challenged, visitor.concurrency_key);
+    let refused_by_the_gate = || {
+        if recorded {
+            state.adaptive.record(route, Event::Challenged, group);
+        }
     };
     let admission = match decision {
         Decision::Pass => Admission::Admitted,
@@ -226,7 +278,7 @@ pub(crate) fn decide(
             state.limits.check_verified(token_id, visitor.block.key())
         }
         Decision::Challenge { bits } => {
-            gated();
+            refused_by_the_gate();
             // `policy::decide` only challenges on a gated route for a client that is not
             // allowlisted, which is exactly when the context was formed above.
             return Verdict::Refuse(match context {
@@ -235,7 +287,7 @@ pub(crate) fn decide(
             });
         }
         Decision::TooManyRequests => {
-            gated();
+            refused_by_the_gate();
             return Verdict::Refuse(Refusal::TooManyRequests {
                 reason: Reason::ChallengeRequired,
                 retry_after: CHALLENGE_RETRY_AFTER_SECS,
@@ -243,10 +295,7 @@ pub(crate) fn decide(
         }
     };
     match admission {
-        Admission::Admitted => Verdict::Pass(Passage {
-            route,
-            recorded: !allowlisted,
-        }),
+        Admission::Admitted => Verdict::Pass(Passage { route, recorded }),
         Admission::Limited { retry_after_secs } => Verdict::Refuse(Refusal::TooManyRequests {
             reason: Reason::RateLimited,
             retry_after: retry_after_secs,

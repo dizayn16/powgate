@@ -66,6 +66,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "network_list"
+path = "fuzz_targets/network_list.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "answer_header"
 path = "fuzz_targets/answer_header.rs"
 test = false
