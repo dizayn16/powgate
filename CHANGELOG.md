@@ -16,6 +16,9 @@ Before 1.0, minor versions may change the configuration, the wire protocol and t
   v0.1.0. It contains the static Linux binaries of the GitHub Release, checked
   against its `SHA256SUMS` and not recompiled, and has a signed provenance
   attestation (`gh attestation verify`).
+- A demo with Docker Compose in `examples/compose`: a small website behind Caddy and
+  powgate, and two attackers that show the two ways the gate can close. `flood` is one
+  noisy client, `swarm` a hundred networks that send a few requests each.
 - Attribution of traffic to its sources, so that one client no longer puts the gate in
   front of everyone. Every adaptive engine now also measures each client group (an
   IPv4 client's `cookie.ipv4_prefix` block, an IPv6 client's network of
