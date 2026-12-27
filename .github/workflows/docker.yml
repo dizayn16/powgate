@@ -13,9 +13,17 @@ name: Container image
 #
 #   gh workflow run docker.yml --repo dizayn16/powgate --ref main -f tag=v0.1.0
 #
+# The image is pushed without a tag first. It gets its tags only when this very
+# digest has passed the smoke test on both platforms and is attested. A run that
+# fails before that moves no tag and only leaves an untagged image behind.
+#
 # Tags: the version (0.1.0), <major>.<minor> (0.1) and `latest`; a pre-release such
 # as v0.2.0-rc.1 only gets its version. Running this for a release that is not the
 # newest one moves its <major>.<minor> tag and `latest` back to it.
+#
+# Only GitHub's own actions run here, pinned to a commit: a tag such as v7 can be
+# moved by its owner, or by whoever takes over the account. Dependabot updates the
+# commit together with the version behind it.
 
 on:
   workflow_dispatch:
@@ -33,7 +41,7 @@ on:
 
 run-name: Container image ${{ inputs.tag }}
 
-# Read-only by default; only the `publish` job may push and attest.
+# Read-only by default. Only `build` and `tag` may push, and only `attest` may sign.
 permissions:
   contents: read
 
@@ -52,25 +60,18 @@ env:
   IMAGE: ghcr.io/dizayn16/powgate
 
 jobs:
-  publish:
-    name: Build and push the image
+  build:
+    name: Build the image and push it without a tag
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      contents: read       # the checkout and the release assets
-      packages: write      # push to ghcr.io
-      id-token: write      # sign the provenance attestation (Sigstore)
-      attestations: write  # store the attestation
+      contents: read   # the checkout and the release assets
+      packages: write  # push to ghcr.io
     outputs:
       digest: ${{ steps.build.outputs.digest }}
       version: ${{ steps.release.outputs.version }}
       sha256-amd64: ${{ steps.files.outputs.sha256-amd64 }}
       sha256-arm64: ${{ steps.files.outputs.sha256-arm64 }}
-    env:
-      DESCRIPTION: >-
-        Self-hosted reverse proxy that turns on a browser proof-of-work gate
-        automatically when traffic looks like an attack
-      SOURCE: ${{ github.server_url }}/${{ github.repository }}
     steps:
       - name: Check the tag and the release
         id: release
@@ -143,83 +144,70 @@ jobs:
 
       # Only packaging/release.Dockerfile is used from the repository, from the
       # commit this workflow runs on (older tags do not contain it).
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: docker/setup-buildx-action@v4
-
-      - uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-
-      - name: Tags, labels and annotations
-        id: meta
-        uses: docker/metadata-action@v6
+      - name: Log in to ghcr.io
         env:
-          # ghcr.io shows the description of a multi-platform image from the
-          # annotations of its index.
-          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
-        with:
-          images: ${{ env.IMAGE }}
-          # 0.1.0 and 0.1, and `latest` (latest=auto); a pre-release such as
-          # v0.2.0-rc.1 only gets its version.
-          tags: |
-            type=semver,pattern={{version}},value=${{ steps.release.outputs.tag }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ steps.release.outputs.tag }}
-          flavor: latest=auto
-          # Set explicitly: by default the revision would be the commit this
-          # workflow runs on, and the rest would come from the repository settings.
-          labels: |
-            org.opencontainers.image.description=${{ env.DESCRIPTION }}
-            org.opencontainers.image.licenses=MIT
-            org.opencontainers.image.revision=${{ steps.release.outputs.commit }}
-            org.opencontainers.image.source=${{ env.SOURCE }}
-            org.opencontainers.image.version=${{ steps.release.outputs.version }}
-          annotations: |
-            org.opencontainers.image.description=${{ env.DESCRIPTION }}
-            org.opencontainers.image.licenses=MIT
-            org.opencontainers.image.revision=${{ steps.release.outputs.commit }}
-            org.opencontainers.image.source=${{ env.SOURCE }}
-            org.opencontainers.image.version=${{ steps.release.outputs.version }}
-
-      - name: Build and push
-        id: build
-        uses: docker/build-push-action@v7
-        with:
-          context: ${{ runner.temp }}/context
-          file: ${{ github.workspace }}/packaging/release.Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          annotations: ${{ steps.meta.outputs.annotations }}
-          # Unsigned BuildKit attestations in the image index: the build provenance
-          # and an SBOM of the image's files.
-          provenance: mode=max
-          sbom: true
-
-      # A signed (Sigstore) provenance attestation, stored by GitHub, for
-      # `gh attestation verify`. It names the workflow run that assembled the
-      # image; the binaries themselves come from the release workflow.
-      - name: Attest the image
-        uses: actions/attest@v4
-        with:
-          subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.build.outputs.digest }}
-
-      # The check that README.md tells users to run.
-      - name: Verify the attestation
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
           GH_TOKEN: ${{ github.token }}
-        run: gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY"
+        run: echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build and push by digest
+        id: build
+        env:
+          COMMIT: ${{ steps.release.outputs.commit }}
+          VERSION: ${{ steps.release.outputs.version }}
+          DESCRIPTION: >-
+            Self-hosted reverse proxy that turns on a browser proof-of-work gate
+            automatically when traffic looks like an attack
+        run: |
+          repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          run="$repo/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+
+          # Labels of both images and, with the same values, annotations of the
+          # index: that is where ghcr.io looks for the description of a
+          # multi-platform image.
+          metadata=()
+          for value in \
+            "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            "description=$DESCRIPTION" \
+            "licenses=MIT" \
+            "revision=$COMMIT" \
+            "source=$repo" \
+            "title=powgate" \
+            "url=$repo" \
+            "version=$VERSION"
+          do
+            metadata+=(--label "org.opencontainers.image.$value")
+            metadata+=(--annotation "index:org.opencontainers.image.$value")
+          done
+
+          # Docker's default builder cannot push by digest.
+          docker buildx create --driver docker-container --use
+
+          # The attestations here are BuildKit's own, unsigned and part of the
+          # index: the build provenance and an SBOM of the image's files.
+          docker buildx build \
+            --file packaging/release.Dockerfile \
+            --platform linux/amd64,linux/arm64 \
+            "${metadata[@]}" \
+            --attest "type=provenance,mode=max,builder-id=$run" \
+            --attest type=sbom \
+            --output "type=image,name=$IMAGE,push=true,push-by-digest=true" \
+            --metadata-file "$RUNNER_TEMP/metadata.json" \
+            "$RUNNER_TEMP/context"
+
+          digest="$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/metadata.json")"
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::buildx did not report the digest of the image"
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
   smoke-test:
     name: Smoke test (${{ matrix.platform }})
-    needs: publish
+    needs: build
     strategy:
       fail-fast: false
       matrix:
@@ -234,18 +222,17 @@ jobs:
     permissions:
       packages: read
     env:
-      DIGEST: ${{ needs.publish.outputs.digest }}
-      VERSION: ${{ needs.publish.outputs.version }}
+      DIGEST: ${{ needs.build.outputs.digest }}
+      VERSION: ${{ needs.build.outputs.version }}
       PLATFORM: ${{ matrix.platform }}
-      SHA256_AMD64: ${{ needs.publish.outputs.sha256-amd64 }}
-      SHA256_ARM64: ${{ needs.publish.outputs.sha256-arm64 }}
+      SHA256_AMD64: ${{ needs.build.outputs.sha256-amd64 }}
+      SHA256_ARM64: ${{ needs.build.outputs.sha256-arm64 }}
     steps:
       # Logged in, so that the test also works while the package is still private.
-      - uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 
       - name: Pull the pushed image by digest
         run: docker pull --platform "$PLATFORM" "$IMAGE@$DIGEST"
@@ -273,3 +260,76 @@ jobs:
           got="$(docker run --rm --platform "$PLATFORM" "$IMAGE@$DIGEST" --version)"
           echo "$got"
           test "$got" = "powgate $VERSION"
+
+  # The only job that may sign, so it runs nothing but GitHub's own action and CLI.
+  attest:
+    name: Attest the image
+    needs: [build, smoke-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write      # sign the provenance attestation (Sigstore)
+      attestations: write  # store the attestation
+    steps:
+      # A signed (Sigstore) provenance attestation, stored by GitHub, for
+      # `gh attestation verify`. It names the workflow run that assembled the
+      # image; the binaries themselves come from the release workflow.
+      - name: Attest the image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.build.outputs.digest }}
+
+      # The check that README.md tells users to run. Like them, it needs no login,
+      # because the package is public.
+      - name: Verify the attestation
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+        run: gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY"
+
+  tag:
+    name: Tag the image
+    needs: [build, smoke-test, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write  # move the tags on ghcr.io
+    steps:
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Give the tested digest its tags
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          # 0.1.0, 0.1 and `latest`, but only 0.2.0-rc.1 for a pre-release.
+          tags=("$VERSION")
+          if [[ "$VERSION" != *-* ]]; then
+            tags+=("${VERSION%.*}" latest)
+          fi
+
+          # Fails unless stdin is the index that was tested and attested.
+          same_index() {
+            local sum
+            sum="$(sha256sum)"
+            if [ "sha256:${sum%% *}" != "$DIGEST" ]; then
+              echo "::error::$1 is sha256:${sum%% *}, not $DIGEST"
+              return 1
+            fi
+          }
+
+          # From a single index, and without --annotation and --platform, buildx
+          # makes an exact copy. If that ever changes, this fails before a tag moves.
+          copy="$(docker buildx imagetools create --dry-run "$IMAGE@$DIGEST")"
+          printf '%s' "$copy" | same_index "the copy"
+
+          # One by one, `latest` last: a failure leaves the remaining tags alone.
+          for tag in "${tags[@]}"; do
+            docker buildx imagetools create --tag "$IMAGE:$tag" "$IMAGE@$DIGEST"
+            docker buildx imagetools inspect --raw "$IMAGE:$tag" | same_index "$IMAGE:$tag"
+            echo "$IMAGE:$tag is $DIGEST"
+          done

@@ -10,13 +10,27 @@ updates:
       cargo-minor-and-patch:
         update-types: [minor, patch]
 
-  # Actions used in .github/workflows.
+  # Actions used in .github/workflows. Two entries, because docker.yml and release.yml
+  # pin actions to commits while the other workflows follow major tags. Within one entry,
+  # Dependabot compares a release with the lowest version of the action in any file, so
+  # the v7 in ci.yml would hide v7.0.2 from a pinned v7.0.1. A new workflow has to be
+  # excluded from one of the two.
   - package-ecosystem: github-actions
     directory: /
+    exclude-paths: ["**/docker.yml", "**/release.yml"]
     schedule:
       interval: weekly
     groups:
       actions-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /.github/workflows
+    exclude-paths: ["**/ci.yml", "**/examples.yml"]
+    schedule:
+      interval: weekly
+    groups:
+      pinned-actions-minor-and-patch:
         update-types: [minor, patch]
 
   # Images of the demo in examples/compose. It only ever runs on people's own computers,
