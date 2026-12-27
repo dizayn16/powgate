@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>powgate demo</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2 14V6h2v8zM7 14V2h2v12zM12 14V9h2v5z' fill='%230c76ad'/%3E%3C/svg%3E">
+<style>
+:root {
+  color-scheme: light dark;
+  --page: #f3f6f8;
+  --ink: #14283a;
+  --soft-ink: #4a5f70;
+  --line: #cfd9e0;
+  --code: #e3eaef;
+  --answered: #0c76ad;
+  --check: #c67f00;
+  --missed: #b01c48;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #101d28;
+    --ink: #e8eff4;
+    --soft-ink: #a3b5c3;
+    --line: #2f4252;
+    --code: #1c2d3b;
+    --answered: #3f9fd0;
+    --check: #c98a12;
+    --missed: #e4556a;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto;
+  max-width: 62rem;
+  padding: clamp(1.5rem, 6vh, 4rem) clamp(1rem, 4vw, 2.5rem) 2rem;
+  background: var(--page);
+  color: var(--ink);
+  font: 1.0625rem/1.5 Avenir, Montserrat, Corbel, "URW Gothic", source-sans-pro, sans-serif;
+  font-variant-numeric: lining-nums;
+}
+h1, h2, p, dl, dd { margin: 0; }
+header {
+  display: grid;
+  grid-template-columns: auto minmax(16rem, 1fr);
+  column-gap: 3rem;
+  align-items: end;
+}
+h1 {
+  font-size: clamp(3.25rem, 11vw, 6.5rem);
+  font-weight: 800;
+  letter-spacing: -0.035em;
+  line-height: 0.95;
+}
+h1.gone { color: var(--missed); }
+header p { max-width: 26rem; padding-bottom: 0.4rem; }
+
+.recording { margin: clamp(2rem, 6vh, 3.5rem) 0 0; }
+.above {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 1.5rem;
+  margin-bottom: 0.4rem;
+}
+h2 { font-size: 1.0625rem; font-weight: 700; line-height: 1.5; }
+.legend, .scale, .axis, .summary, footer { color: var(--soft-ink); font-size: 0.9375rem; }
+.legend { display: flex; flex-wrap: wrap; gap: 0 1rem; }
+.legend i { display: inline-block; width: 0.5rem; margin-right: 0.4rem; vertical-align: -0.15rem; }
+
+/* Sixty seconds, one cell each; both lanes share the time axis. */
+.lane { display: grid; grid-template-columns: repeat(60, 1fr); column-gap: 2px; align-items: end; }
+.lane i { display: block; min-width: 0; }
+#marks { height: 2.75rem; }
+#marks i { height: 3px; background: var(--line); }
+/* The three outcomes differ in shape, not only in colour. */
+i.answered, #marks i.answered { height: 100%; border-radius: 2px; background: var(--answered); }
+i.check, #marks i.check { height: 100%; border: 2px solid var(--check); border-radius: 2px; background: none; }
+i.missed, #marks i.missed { height: 35%; border-radius: 2px; background: var(--missed); }
+.legend i.answered, .legend i.check { height: 1rem; }
+.legend i.missed { height: 0.4rem; vertical-align: 0; }
+
+#columns { height: 9rem; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+#columns i { height: 100%; display: flex; align-items: flex-end; }
+#columns b { display: block; width: 100%; border-radius: 3px 3px 0 0; background: var(--answered); }
+#columns i:hover { background: var(--code); }
+.second-lane { margin-top: 1.75rem; }
+.axis { display: flex; justify-content: space-between; margin-top: 0.3rem; }
+.summary { margin-top: 0.9rem; max-width: 46rem; font-size: 1.0625rem; color: var(--ink); }
+.note { margin-top: 0.5rem; padding-left: 0.8rem; border-left: 4px solid var(--check); max-width: 46rem; }
+
+.attacks { margin-top: clamp(2rem, 6vh, 3.5rem); }
+.attacks dl { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem 2.5rem; margin-top: 0.75rem; }
+.attacks dd { margin-top: 0.6rem; }
+code {
+  display: inline-block;
+  max-width: 100%;
+  padding: 0.35rem 0.6rem;
+  border-radius: 4px;
+  background: var(--code);
+  font: 0.9375rem/1.5 ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+  user-select: all;  /* one click selects the whole command */
+}
+footer { margin-top: clamp(2rem, 6vh, 3rem); }
+
+@media (max-width: 44rem) {
+  header, .attacks dl { grid-template-columns: 1fr; }
+  header p { padding: 1rem 0 0; }
+  .lane { column-gap: 1px; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1 id="headline" aria-live="polite">Still here.</h1>
+  <p>Once per second, this page asks its server for news. As long as the answers keep coming, the site works. Attack it, and see whether they stop.</p>
+</header>
+
+<section class="recording" aria-describedby="summary">
+  <div class="above">
+    <h2>Your browser asks</h2>
+    <div class="legend"><span><i class="answered"></i>answered</span> <span><i class="check"></i>browser check first</span> <span><i class="missed"></i>no answer</span></div>
+  </div>
+  <div class="lane" id="marks" aria-hidden="true"></div>
+  <div class="above second-lane">
+    <h2>Requests that reach the server</h2>
+    <div class="scale"><span id="scale">10</span> per second</div>
+  </div>
+  <div class="lane" id="columns" aria-hidden="true"></div>
+  <div class="axis" aria-hidden="true"><span>a minute ago</span><span>now</span></div>
+  <p class="summary" id="summary">Asking for the first time.</p>
+  <p class="note" id="note" aria-live="polite" hidden></p>
+  <noscript><p class="note">This page needs JavaScript to show the recording.</p></noscript>
+</section>
+
+<section class="attacks">
+  <h2>Attack it from a second terminal</h2>
+  <dl>
+    <div>
+      <dt><code>docker compose run --rm flood</code></dt>
+      <dd>One client sends hundreds of requests per second. It stands out, so powgate stops that client and leaves you alone: your line above goes on without a gap.</dd>
+    </div>
+    <div>
+      <dt><code>docker compose run --rm swarm</code></dt>
+      <dd>A hundred networks send a few requests each. None stands out, so powgate closes the gate for everyone. This page reloads by itself, your browser solves a small puzzle, and you are back in.</dd>
+    </div>
+  </dl>
+</section>
+
+<footer>The server knows you as <span id="client">…</span>.</footer>
+
+<script>
+"use strict";
+
+const SECONDS = 60;
+const byId = (id) => document.getElementById(id);
+const count = (n, one, many) => n.toLocaleString("en") + " " + (n === 1 ? one : many);
+const clock = (ms) => new Date(ms).toLocaleTimeString("en-GB");
+const thisSecond = () => Math.floor(Date.now() / 1000);
+const write = (id, text) => {  // screen readers announce every change, even to the same text
+  if (byId(id).textContent !== text) byId(id).textContent = text;
+};
+
+// The memory of this tab, so that the recording survives the reload for a browser check.
+const memory = {
+  read(key) {
+    try { return JSON.parse(sessionStorage.getItem(key)); } catch { return null; }
+  },
+  write(key, value) {
+    try { sessionStorage.setItem(key, JSON.stringify(value)); } catch { /* blocked */ }
+  },
+};
+
+const marks = memory.read("marks") || {};  // second -> "answered", "check" or "missed"
+let latest = "answered";  // the outcome of the latest question
+let answerMs = 0;  // how long that took
+let asking = false;  // a question is still open
+let requests = {};  // second -> how many requests reached the server
+
+function cells(lane) {
+  return Array.from({ length: SECONDS }, () => lane.appendChild(document.createElement("i")));
+}
+const markCells = cells(byId("marks"));
+const columnCells = cells(byId("columns"));
+columnCells.forEach((cell) => cell.appendChild(document.createElement("b")));
+
+async function ask() {
+  const asked = thisSecond();
+  const started = performance.now();
+  let outcome = "missed";
+  asking = true;
+  try {
+    const answer = await fetch("/api/pulse", { cache: "no-store", signal: AbortSignal.timeout(10000) });
+    if (answer.ok) {
+      const pulse = await answer.json();
+      outcome = "answered";
+      answerMs = performance.now() - started;
+      const first = thisSecond() - SECONDS;
+      requests = Object.fromEntries(pulse.requests.map((n, i) => [first + i, n]));
+      write("client", pulse.client);
+    } else if (answer.status === 429 && (await answer.json()).error === "challenge_required") {
+      outcome = "check";
+    }
+  } catch { /* The server is gone, or it took more than ten seconds. */ }
+  if (marks[asked] !== "check") marks[asked] = outcome;
+  if (outcome === "check" && startCheck()) return;
+  latest = outcome;
+  asking = false;
+  render();
+}
+
+// The gate is closed and this browser has no pass yet. A script cannot get past it, but
+// a reload can: powgate answers with its challenge page, the browser solves the puzzle,
+// and this page comes back.
+function startCheck() {
+  const last = memory.read("check");
+  if (last && Date.now() - last.started < 10000) {
+    note("powgate asks for a browser check again and again. Does your browser block the cookies of this site?");
+    return false;
+  }
+  memory.write("marks", marks);
+  memory.write("check", { started: Date.now() });
+  location.reload();
+  return true;
+}
+
+function finishCheck() {
+  const check = memory.read("check");
+  if (!check) return;
+  if (!check.passed) {
+    if (Date.now() - check.started > 120000) return;  // given up long ago
+    check.passed = Date.now();
+    memory.write("check", check);
+    for (let s = Math.floor(check.started / 1000); s <= thisSecond(); s++) marks[s] = "check";
+  }
+  const took = ((check.passed - check.started) / 1000).toFixed(1);
+  note("At " + clock(check.started) + " powgate checked your browser. That took " + took +
+    " seconds, and your browser now has a pass for half an hour.");
+}
+
+function note(text) {
+  write("note", text);
+  byId("note").hidden = false;
+}
+
+function render() {
+  const first = thisSecond() - SECONDS;  // both lanes end with the last complete second
+  for (const second of Object.keys(marks)) {
+    if (second < first) delete marks[second];
+  }
+  memory.write("marks", marks);
+
+  const labels = { answered: "answered", check: "browser check first", missed: "no answer" };
+  const peak = Math.max(0, ...Object.values(requests));
+  const top = [10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000].find((n) => n >= peak) || peak;
+  write("scale", top.toLocaleString("en"));
+  for (let i = 0; i < SECONDS; i++) {
+    const time = clock((first + i) * 1000);
+    const mark = marks[first + i];
+    markCells[i].className = mark || "";
+    markCells[i].title = mark ? time + ": " + labels[mark] : "";
+    const reached = requests[first + i] || 0;
+    columnCells[i].firstChild.style.height = reached ? "max(2px, " + 100 * reached / top + "%)" : "0";
+    columnCells[i].title = time + ": " + count(reached, "request", "requests");
+  }
+
+  const asked = Object.keys(marks).length;
+  const answered = asked - Object.values(marks).filter((mark) => mark === "missed").length;
+  const gone = latest === "missed";
+  write("headline", gone ? "No answer." : "Still here.");
+  byId("headline").className = gone ? "gone" : "";
+  write("summary", gone ?
+    "The last question got no answer. Is the demo still running? “docker compose ps” shows it." :
+    (asked === 1 ? "The first question was answered" :
+      (answered === asked ? "All " : answered + " of ") + asked + " questions of the last minute were answered, the latest") +
+    " in " + Math.max(1, Math.round(answerMs)) + " ms. The busiest second brought " +
+    count(peak, "request", "requests") + " to the server.");
+}
+
+finishCheck();
+ask();
+// From now on once per second, in the middle of it: then a question that comes a little
+// late still falls into the right second.
+setTimeout(() => {
+  ask();
+  setInterval(() => asking ? render() : ask(), 1000);
+}, 1500 - Date.now() % 1000);
+</script>
+</body>
+</html>
