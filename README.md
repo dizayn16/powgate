@@ -14,6 +14,14 @@ attack" mode by itself: browsers have to solve a short SHA-256 proof-of-work bef
 their requests reach the application. When the traffic calms down, it switches the
 gate off again.
 
+<p align="center">
+  <img src="docs/images/demo.gif" width="660" alt="A recording of the demo. Above, a website with a chart of the requests that reach its server: one per second. Below, a terminal in which an attack from a hundred networks begins. The chart jumps to 200 requests per second, the browser shows &quot;Just a moment…&quot; for about a second, and then the website is back. The chart falls to one request per second again, while the terminal reports 200 puzzles per second.">
+</p>
+
+A hundred networks attack a website behind powgate. In the third second the gate closes:
+from then on, the attackers get nothing but puzzles, while the visitor's browser solves
+one and goes on. [Try it yourself](#try-it).
+
 - **Transparent until attacked.** At protection level 0, powgate is a plain proxy,
   apart from the rate limits you configure for `ratelimit` routes and its caps on
   connections, requests in flight and tunnels.
@@ -40,12 +48,40 @@ gate off again.
 > [observe your real traffic](#observe-first-then-protect) before you let it challenge
 > anybody.
 
+## Try it
+
+With [Docker](https://docs.docker.com/get-started/get-docker/) and Docker Compose, you can
+attack a small website behind powgate on your own computer:
+
+```sh
+git clone https://github.com/dizayn16/powgate.git
+cd powgate/examples/compose
+docker compose up
+```
+
+Open <http://localhost:8080>, and start the attacks from a second terminal in the same
+directory:
+
+```sh
+docker compose run --rm flood   # one client, 300 requests per second
+docker compose run --rm swarm   # a hundred networks, two requests per second each
+```
+
+powgate stops the flood where it comes from, and you notice nothing. The swarm closes the
+gate for everybody: your browser solves a puzzle, and then the page goes on.
+
+The first start takes a few minutes, because powgate is compiled from its source code.
+[The demo's README](examples/compose/README.md) explains what you see, and how to watch
+the gate in a terminal or in Prometheus.
+
 ## Contents
 
+- [Try it](#try-it)
 - [How it works](#how-it-works)
 - [Quick start](#quick-start)
 - [Configuration overview](#configuration-overview)
 - [Operations](#operations)
+- [Performance](#performance)
 - [Threat model and limitations](#threat-model-and-limitations)
 - [Privacy](#privacy)
 - [Comparison with Anubis](#comparison-with-anubis)
@@ -732,6 +768,23 @@ On SIGTERM or SIGINT, powgate closes its listeners, closes idle connections and
 WebSocket tunnels at once, and gives requests in flight up to 10 seconds to finish;
 after that it closes whatever is still open, such as server-sent event streams. A
 second signal makes it exit immediately.
+
+## Performance
+
+What powgate costs and how fast it reacts, measured on an Apple M5 with the default
+levels. The load generator, powgate and the application ran on the same machine, so there
+is no network in these numbers.
+
+| Question | Answer |
+|----------|--------|
+| How much longer does a request take while nothing is challenged? | about 28 µs in the median, 35 µs at the 99th percentile |
+| How many requests per second get through? | 93 000 over 32 connections, and 187 000 without powgate. All three programs shared ten cores, so this is a lower bound |
+| One client network sends 1 000 requests/s for 12 seconds. How many reach the application? | about 500 of 12 000, all of them in the first half second |
+| What do 20 visitors notice who open a page every second in the meantime? | nothing: all 240 pages arrive at once, without a challenge |
+| When does the gate close for networks that send only 5 requests/s each? | with 80 networks after 5.6 seconds, with 160 after 2.9 and with 320 after 1.9. From then on, none of their requests reaches the application |
+
+`cargo run --release --example loadgen -- all` measures this on your own machine and takes
+about two minutes. [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the complete output.
 
 ## Threat model and limitations
 
