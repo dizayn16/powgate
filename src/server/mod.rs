@@ -56,8 +56,10 @@
 //! client goes away in the middle (see `metrics`).
 //!
 //! Paths under `/.powgate/` are handled here (assets, verify) and never forwarded or
-//! counted by the engines. On the admin listener, every request whose `Host` fails
-//! [`crate::policy::is_loopback_host`] gets `403`.
+//! counted by the engines. A submission to the verify endpoint takes one of the places of
+//! step 5, too, before its body is read. Nothing else that powgate answers by itself here
+//! needs one, because it reads no body for that. On the admin listener, every request whose
+//! `Host` fails [`crate::policy::is_loopback_host`] gets `403`.
 //!
 //! # Resource bounds
 //!
@@ -70,7 +72,10 @@
 //!   connection; quiet connections (server-sent events between events) are fine.
 //! * A forwarded request body that arrives slower than `timeouts.upload_min_rate`
 //!   on average (after a grace period), or not within `timeouts.upload`, ends the
-//!   request with `408` (see `upload`).
+//!   request with `408` (see `upload`). The body of a submission has to arrive within
+//!   `timeouts.header_read`, or the answer is `400`.
+//! * At most `limits.per_block_in_flight` requests of one client group are being forwarded
+//!   or submit a solution at the same time.
 //! * Tunnels are capped by `limits.max_tunnels` and `limits.per_block_tunnels` and
 //!   closed after `timeouts.tunnel_idle` without traffic.
 //!

@@ -682,7 +682,7 @@ clients and `pass` routes are not exempt.
 | Key                          | Default | Caps                                           | At the cap |
 |------------------------------|---------|------------------------------------------------|------------|
 | `limits.max_connections`     | 4096    | open client connections (without those of `admin_listen` and `metrics_listen`) | powgate stops accepting; new connections wait in the kernel's queue until one closes |
-| `limits.per_block_in_flight` | 256     | forwarded requests of one client group at once | `429 rate_limited` with `Retry-After: 1` |
+| `limits.per_block_in_flight` | 256     | forwarded requests and submitted solutions of one client group at once | `429 rate_limited` with `Retry-After: 1` |
 | `limits.max_tunnels`         | 1024    | WebSocket (upgraded) connections at once       | `503 {"error":"too_many_tunnels"}` with `Retry-After: 30` |
 | `limits.per_block_tunnels`   | 256     | WebSocket connections of one client group at once | the same `503` |
 | `timeouts.write_stall`       | 30s     | how long a write to a client may stay blocked  | the connection is closed; quiet streams such as server-sent events are not affected |

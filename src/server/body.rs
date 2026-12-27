@@ -14,7 +14,8 @@ use super::conn::InFlight;
 ///
 /// It also carries the connection's [`InFlight`] guard, so that the connection
 /// counts as busy until hyper has finished with the body (see `conn`), and for a
-/// forwarded request its IP block's place under `limits.per_block_in_flight`.
+/// forwarded request or a submission to the verify endpoint its IP block's place under
+/// `limits.per_block_in_flight`.
 #[derive(Debug)]
 pub(crate) struct ResBody {
     kind: Kind,

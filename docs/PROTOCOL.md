@@ -407,9 +407,9 @@ failure:
 | Step | Check                                                                                       | Failure                     |
 |------|---------------------------------------------------------------------------------------------|-----------------------------|
 | 1    | method is `POST`                                                                            | `405`, `Allow: POST`        |
-| 2    | the verify rate limit of the client's IP block admits the request (`limits.verify_per_ip_per_min`) | `429 rate_limited`   |
+| 2    | the verify rate limit of the client's IP block admits the request (`limits.verify_per_ip_per_min`), and its client group has a place left for a request in flight (`limits.per_block_in_flight`, §7.4), which it then holds until its response is complete | `429 rate_limited`   |
 | 3    | `Content-Type` media type (before `;`, trimmed) is `application/json`, case-insensitively   | `400 bad_request`           |
-| 4    | body size ≤ 2048 bytes (a larger `Content-Length` is refused before reading)                | `400 bad_request`           |
+| 4    | body size ≤ 2048 bytes (a larger `Content-Length` is refused before reading), received within `timeouts.header_read` | `400 bad_request` |
 | 5    | strict parsing (§5.2)                                                                       | `400 bad_request`           |
 | 6    | the client context can be formed (§3.2)                                                     | `400 bad_request`           |
 | 7    | freshness: `ts ≤ now + 30` and `now − ts ≤ challenge.ttl`                                   | `403 expired`               |
@@ -421,7 +421,10 @@ failure:
 Step 9 comes after step 8 because only an authentic `bits` is worth judging; an
 authentic value outside the range means the challenge was issued under a
 configuration that no longer accepts it, which the client handles like an expired
-challenge. Step 7 uses saturating arithmetic (no overflow for any `ts`).
+challenge. Step 7 uses saturating arithmetic (no overflow for any `ts`). The place of
+step 2 bounds how many connections one client group can hold with bodies that arrive
+slowly; the rate limit cannot, because it counts per IP block, of which an IPv6 client
+group has thousands.
 Vectors: `verify_cases`, `content_type_cases`.
 
 ### 5.4 Responses
@@ -666,7 +669,10 @@ of its client group's `limits.per_block_in_flight` places and holds it until the
 response is complete. If the group holds all of them, the request gets
 `429 rate_limited` with `Retry-After: 1` (§7.7) instead. This applies at every
 level, on `pass` routes and to allowlisted clients too. An upgrade request also
-needs a tunnel place (§7.8). Requests on reserved paths (§7.1) take no place. The
+needs a tunnel place (§7.8). A submission to the verify endpoint takes one of the same
+places, before its body is read (§5.3, step 2). Other requests on reserved paths (§7.1)
+and those that the gate or a limiter refuses take none: powgate answers them at once,
+without reading a body, and closes the connection if a part of it is still missing. The
 **client group** of the concurrency caps is the client IP's IP block for IPv4 (§3.3,
 `cookie.ipv4_prefix`), and its network of `limits.ipv6_concurrency_prefix` bits
 (default 48) for IPv6: wider than the /64 of tokens, which one allocation holds by
@@ -903,7 +909,7 @@ Vectors: `normalized_path_cases`, `path_variant_cases`, `suspicious_path_cases`,
 | Reason               | Cause                                                                 | `Retry-After`                                   |
 |----------------------|-----------------------------------------------------------------------|-------------------------------------------------|
 | `challenge_required` | decision `TooManyRequests`                                            | `30`                                            |
-| `rate_limited`       | a limiter refused: `RateLimitIp`, `RateLimitToken` (per-token limiter or per-IP-block cap), or the verify limiter; or the IP block holds all its `limits.per_block_in_flight` places (§7.4) | for a limiter, seconds until it would admit the next request, rounded up, at least 1; for requests in flight, `1` |
+| `rate_limited`       | a limiter refused: `RateLimitIp`, `RateLimitToken` (per-token limiter or per-IP-block cap), or the verify limiter; or the client group holds all its `limits.per_block_in_flight` places (§7.4) | for a limiter, seconds until it would admit the next request, rounded up, at least 1; for requests in flight, `1` |
 
 The verify endpoint always answers with the JSON form. Every other `429` uses the
 **HTML form** when the request is navigation-like (§7.5), whatever its method, and
@@ -1038,7 +1044,7 @@ switching protection off. Vectors: `admin_host_cases`.
 | Request                         | Response                                                                           |
 |---------------------------------|------------------------------------------------------------------------------------|
 | `GET /healthz`, `HEAD /healthz` | `200`, `text/plain; charset=utf-8`, `Cache-Control: no-store`, body `ok\n`         |
-| `GET /status`, `HEAD /status`   | `200`, `application/json`, `Cache-Control: no-store`: `version`, `uptime_secs`, `mode`; `would_refuse`: `navigation` and `other`, the requests since the start that the gate would have refused if the mode had been `auto` and not `observe` (rows 6 and 7 of §7.4); the global engine (`global`) and every route engine (`routes`), see below; limiter statistics (`limiters`); and `connections`: `open` and `max` (connections of the proxy listener, `limits.max_connections`), `tunnels` and `max_tunnels`, `requests_in_flight` and `blocks_in_flight` (forwarded requests in flight and the IP blocks they come from). Informational; the shape may change before 1.0 |
+| `GET /status`, `HEAD /status`   | `200`, `application/json`, `Cache-Control: no-store`: `version`, `uptime_secs`, `mode`; `would_refuse`: `navigation` and `other`, the requests since the start that the gate would have refused if the mode had been `auto` and not `observe` (rows 6 and 7 of §7.4); the global engine (`global`) and every route engine (`routes`), see below; limiter statistics (`limiters`); and `connections`: `open` and `max` (connections of the proxy listener, `limits.max_connections`), `tunnels` and `max_tunnels`, `requests_in_flight` and `blocks_in_flight` (the requests that hold a place in flight, §7.4, and the client groups they come from). Informational; the shape may change before 1.0 |
 | `GET /metrics`, `HEAD /metrics` | `200`, `text/plain; version=0.0.4; charset=utf-8`, `Cache-Control: no-store`: the metrics below |
 | `PUT /mode`                     | a body of at most 64 bytes, received within `timeouts.header_read`: `off`, `observe`, `auto` or `always`, case-sensitive, surrounding ASCII whitespace ignored, whatever the `Content-Type`. `204`, effective immediately but not saved (a restart uses `mode` from the configuration); a change of mode is logged at `warn`. Any other body: `400 {"error":"bad_request"}` |
 
@@ -1081,7 +1087,7 @@ one is rendered. The metrics may change before 1.0.
 | `powgate_mode` | gauge | `mode`: `off`, `observe`, `auto`, `always`; 1 for the current one, 0 for the others |
 | `powgate_requests_total` | counter | requests on non-reserved paths by `action` and `outcome`, see below |
 | `powgate_would_refuse_total` | counter | `kind`: `navigation`, `other`; requests that the gate would have refused if the mode had been `auto` and not `observe` (rows 6 and 7 of §7.4) |
-| `powgate_verifications_total` | counter | requests to the verify endpoint by `result`: `ok`, the error codes of §5.4 (`bad_request`, `expired`, `context_mismatch`, `invalid_solution`, `rate_limited`, `method_not_allowed`), `internal_error`, and `aborted` if the connection was closed before there was an answer |
+| `powgate_verifications_total` | counter | requests to the verify endpoint by `result`: `ok`, the error codes of §5.4 (`bad_request`, also for a body that breaks off, `expired`, `context_mismatch`, `invalid_solution`, `rate_limited` from the verify limiter, `method_not_allowed`), `in_flight_limited` for the `429 rate_limited` of a client group that has no place left for a request in flight, `internal_error`, and `aborted` if the connection was closed before there was an answer |
 | `powgate_upstream_responses_total` | counter | `class`: `1xx` to `5xx`; answers of the upstream that were passed on. `1xx` is only `101`, and a status above 599 counts as `5xx` |
 | `powgate_upstream_errors_total` | counter | `reason`: `connect` (no connection), `invalid_response` (the connection broke before there was a complete response head, or the answer was not valid, such as a `101` to a request that is no upgrade; both reasons `502`), `timeout` (`504`); requests that got no usable answer from the upstream |
 | `powgate_protection_level` | gauge | per engine: the shared level, whatever the mode |
@@ -1090,7 +1096,7 @@ one is rendered. The metrics may change before 1.0.
 | `powgate_untracked_events_total` | counter | per engine: events of client groups that found the table full |
 | `powgate_connections`, `powgate_connections_limit` | gauge | open connections of the proxy listener, and `limits.max_connections` |
 | `powgate_tunnels`, `powgate_tunnels_limit`, `powgate_tunnels_per_group_limit` | gauge | open tunnels (§7.8), `limits.max_tunnels` and `limits.per_block_tunnels` |
-| `powgate_requests_in_flight`, `powgate_requests_in_flight_per_group_limit` | gauge | forwarded requests in flight (§7.4), and `limits.per_block_in_flight` |
+| `powgate_requests_in_flight`, `powgate_requests_in_flight_per_group_limit` | gauge | requests that hold a place in flight (§7.4): those that are forwarded and submissions to the verify endpoint; and `limits.per_block_in_flight` |
 | `powgate_limiter_keys` | gauge | `limiter`: `per_token`, `per_block`, `verify`, `route` (all `ratelimit` routes together); keys held |
 | `powgate_limiter_overflow_total` | counter | checks against the shared bucket of a limiter that is full |
 
@@ -1194,10 +1200,12 @@ client that goes away in the middle of the body still counts as `forwarded`.
   group whose own level (§7.4) then concerns everyone.
 * **Concurrency.** The caps on connections, requests in flight and tunnels (§7.4,
   §7.8, §7.10) bound what one client group, and all clients together, can hold
-  open, at every level and on every route. A client that stops reading is cut off
-  by `timeouts.write_stall`, one that uploads too slowly by
-  `timeouts.upload_min_rate` (after a 10-second grace), and an idle tunnel by
-  `timeouts.tunnel_idle`.
+  open, at every level, on every route and at the verify endpoint. A client that stops
+  reading is cut off by `timeouts.write_stall`, one that uploads too slowly by
+  `timeouts.upload_min_rate` (after a 10-second grace), one whose submission does not
+  arrive by `timeouts.header_read`, and an idle tunnel by `timeouts.tunnel_idle`. The
+  clients of a group share its places, so one of them can use up those of the others; it
+  needs neither a token nor a solved challenge for that.
 * **Escalation timing.** The shared level changes only at the one-second ticks: a
   burst from many client groups before the first tick reaches the application, and a
   pulsing attack gets through briefly whenever it resumes after the level dropped. A

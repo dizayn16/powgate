@@ -326,7 +326,7 @@ fn render_capacity(text: &mut String, state: &State) {
         ),
         (
             "powgate_requests_in_flight",
-            "Forwarded requests whose response is not complete yet.",
+            "Forwarded requests and submitted solutions whose response is not complete yet.",
             requests_in_flight,
         ),
         (

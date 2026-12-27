@@ -10,7 +10,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpSocket, TcpStream};
 
 use crate::support::{
-    Gate, api, echo_through, navigation, open_tunnel, request, send, time_until_closed,
+    ALWAYS, Gate, HOST, Reply, api, echo_through, mint_token, navigation, open_tunnel, read_head,
+    request, send, solution, time_until_closed, verify_request,
 };
 
 /// Polls `condition` every 50 ms; panics after `limit`.
@@ -362,4 +363,223 @@ async fn ipv6_tunnels_share_places_per_48() {
     echo_through(&mut a, b"a").await;
     echo_through(&mut b, b"b").await;
     assert_eq!(gate.upstream.upgrades(), 2);
+}
+
+/// A request of the client `xff` with a body of 3 bytes, of which only the first arrives.
+async fn slow_body(gate: &Gate, line: &str, xff: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(gate.addr).await.unwrap();
+    let request = format!(
+        "{line} HTTP/1.1\r\nHost: {HOST}\r\nX-Forwarded-For: {xff}\r\n\
+         Content-Type: application/json\r\nContent-Length: 3\r\n\r\n{{"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
+const SUBMIT: &str = "POST /.powgate/verify";
+
+/// Submits an empty object: `400` if the submission gets a place.
+async fn submit(gate: &Gate, xff: &str) -> Reply {
+    let headers = [("x-forwarded-for", xff)];
+    gate.send(verify_request(&headers, "{}")).await
+}
+
+async fn wait_in_flight(gate: &Gate, requests: u64, groups: u64) {
+    gate.status_when("the requests in flight", |status| {
+        let connections = &status["connections"];
+        connections["requests_in_flight"] == requests && connections["blocks_in_flight"] == groups
+    })
+    .await;
+}
+
+fn assert_no_place(reply: &Reply) {
+    reply.assert_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    assert_eq!(reply.header("retry-after"), "1");
+}
+
+#[tokio::test]
+async fn slow_submissions_take_only_the_places_of_their_group() {
+    // Three clients of one group, and one of another: IPv4 blocks, and the /64s of a /48.
+    for [first, second, third, other] in [
+        ["203.0.113.1", "203.0.113.2", "203.0.113.3", "198.51.100.7"],
+        [
+            "2001:db8:1:1::1",
+            "2001:db8:1:2::1",
+            "2001:db8:1:3::1",
+            "2001:db8:2:1::1",
+        ],
+    ] {
+        let gate = Gate::start(&format!("{ALWAYS}limits:\n  per_block_in_flight: 2\n")).await;
+        let _slow = [
+            slow_body(&gate, SUBMIT, first).await,
+            slow_body(&gate, SUBMIT, second).await,
+        ];
+        wait_in_flight(&gate, 2, 1).await;
+
+        // Refused before its body arrives, and without its connection: that is the point.
+        let mut refused = slow_body(&gate, SUBMIT, third).await;
+        let head = read_head(&mut refused).await;
+        assert!(head.starts_with("HTTP/1.1 429 "), "{head}");
+        let closed = time_until_closed(&mut refused).await;
+        assert!(closed < Duration::from_secs(2), "{closed:?}");
+        // JSON also for what looks like a navigation.
+        let navigation_like = [
+            ("x-forwarded-for", third),
+            ("accept", "text/html"),
+            ("sec-fetch-mode", "navigate"),
+        ];
+        assert_no_place(&gate.send(verify_request(&navigation_like, "{}")).await);
+
+        // What reads no body needs no place: the static files, and the gate's refusals.
+        let headers = [("x-forwarded-for", third)];
+        for (request, status) in [
+            (api("/.powgate/challenge.js", &headers), 200),
+            (api("/.powgate/verify", &headers), 405),
+            (navigation("/", &headers), 503),
+        ] {
+            assert_eq!(gate.send(request).await.status, status);
+        }
+        // The other group gets its solution accepted and its page forwarded.
+        let cookie = mint_token(&gate, other, "ua-1", 8).await;
+        let headers = [
+            ("x-forwarded-for", other),
+            ("user-agent", "ua-1"),
+            ("cookie", cookie.as_str()),
+        ];
+        assert_eq!(gate.send(api("/", &headers)).await.status, StatusCode::OK);
+
+        wait_in_flight(&gate, 2, 1).await;
+        let scrape = gate.scrape().await;
+        assert_eq!(scrape.get("powgate_requests_in_flight", &[]), 2.0);
+        assert_eq!(
+            scrape.counted("powgate_verifications_total", "result"),
+            [
+                ("ok", 1),
+                ("in_flight_limited", 2),
+                ("method_not_allowed", 1)
+            ]
+            .into()
+        );
+    }
+}
+
+#[tokio::test]
+async fn submissions_and_forwarded_requests_share_the_places() {
+    let gate = Gate::start("limits:\n  per_block_in_flight: 2\n").await;
+    let client = "203.0.113.1";
+    let headers = [("x-forwarded-for", client)];
+    // A forwarded request whose response is complete when the test says so.
+    let forwarded = || tokio::spawn(send(gate.addr, api("/sse", &headers)));
+    let complete = || gate.upstream.release_sse.notify_one();
+    let page = || gate.send(api("/", &headers));
+
+    // One of each: neither kind gets a third place.
+    let first = forwarded();
+    let submission = slow_body(&gate, SUBMIT, client).await;
+    wait_in_flight(&gate, 2, 1).await;
+    assert_no_place(&submit(&gate, client).await);
+    assert_no_place(&page().await);
+    // The place of the forwarded request serves a submission ...
+    complete();
+    assert_eq!(first.await.unwrap().status, StatusCode::OK);
+    wait_in_flight(&gate, 1, 1).await;
+    assert_eq!(submit(&gate, client).await.status, StatusCode::BAD_REQUEST);
+    // ... and that of the submission a forwarded request.
+    let second = forwarded();
+    wait_in_flight(&gate, 2, 1).await;
+    assert_no_place(&page().await);
+    drop(submission);
+    wait_in_flight(&gate, 1, 1).await;
+    assert_eq!(page().await.status, StatusCode::OK);
+    complete();
+    assert_eq!(second.await.unwrap().status, StatusCode::OK);
+}
+
+/// A submission holds its place until it has ended, however that comes about. Then a
+/// visitor of the same group who was refused gets through, with the same solution.
+#[tokio::test]
+async fn a_place_comes_back_when_the_submission_ends() {
+    const LIMITS: &str = "limits:\n  per_block_in_flight: 1\n";
+    let (client, visitor) = ("203.0.113.1", "203.0.113.2");
+    let headers = [("x-forwarded-for", visitor), ("user-agent", "ua-1")];
+    let gate = Gate::start(LIMITS).await;
+    let body = solution(&gate, visitor, "ua-1", 8);
+    let ask = || gate.send(verify_request(&headers, &body));
+
+    // The body is complete. That the connection stays open does not matter.
+    let mut slow = slow_body(&gate, SUBMIT, client).await;
+    wait_in_flight(&gate, 1, 1).await;
+    assert_no_place(&ask().await);
+    slow.write_all(b"}}").await.unwrap();
+    let head = read_head(&mut slow).await;
+    assert!(head.starts_with("HTTP/1.1 400 "), "{head}");
+    wait_in_flight(&gate, 0, 0).await;
+    assert_eq!(ask().await.status, StatusCode::NO_CONTENT);
+
+    // The client goes away.
+    let slow = slow_body(&gate, SUBMIT, client).await;
+    wait_in_flight(&gate, 1, 1).await;
+    assert_no_place(&ask().await);
+    drop(slow);
+    wait_in_flight(&gate, 0, 0).await;
+    assert_eq!(ask().await.status, StatusCode::NO_CONTENT);
+
+    // A body that breaks off is a bad one, like the first.
+    let scrape = gate.scrape().await;
+    assert_eq!(
+        scrape.counted("powgate_verifications_total", "result"),
+        [("ok", 2), ("bad_request", 2), ("in_flight_limited", 2)].into()
+    );
+
+    // The rest of the body does not come in time.
+    let gate = Gate::start(&format!("{LIMITS}timeouts:\n  header_read: 1s\n")).await;
+    let mut slow = slow_body(&gate, SUBMIT, client).await;
+    let closed = time_until_closed(&mut slow).await;
+    assert!(
+        closed > Duration::from_millis(800) && closed < Duration::from_secs(4),
+        "{closed:?}"
+    );
+    wait_in_flight(&gate, 0, 0).await;
+    mint_token(&gate, visitor, "ua-1", 8).await;
+}
+
+/// The verify limiter is asked first, as the limiters are for a forwarded request.
+#[tokio::test]
+async fn a_submission_over_the_rate_limit_is_refused_for_that() {
+    let gate = Gate::start("limits:\n  per_block_in_flight: 1\n  verify_per_ip_per_min: 1\n").await;
+    let _slow = slow_body(&gate, SUBMIT, "203.0.113.1").await;
+    wait_in_flight(&gate, 1, 1).await;
+    let reply = submit(&gate, "203.0.113.2").await;
+    reply.assert_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    let retry_after: u64 = reply.header("retry-after").parse().unwrap();
+    assert!((30..=60).contains(&retry_after), "{retry_after}");
+    let scrape = gate.scrape().await;
+    assert_eq!(
+        scrape.counted("powgate_verifications_total", "result"),
+        [("rate_limited", 1)].into()
+    );
+}
+
+/// Requests that powgate refuses without reading their body take no place in flight. They
+/// need none, because they lose their connection at once.
+#[tokio::test]
+async fn refused_requests_do_not_keep_their_connection() {
+    let gate = Gate::start(ALWAYS).await;
+    for (line, status) in [
+        ("POST /form", 429),
+        ("POST /.powgate/challenge.js", 405),
+        ("GET /.powgate/challenge.js", 200),
+        ("GET /.powgate/verify", 405),
+        ("POST /.powgate/nothing", 404),
+    ] {
+        let mut stream = slow_body(&gate, line, "203.0.113.1").await;
+        let head = read_head(&mut stream).await;
+        assert!(
+            head.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{line}: {head}"
+        );
+        let closed = time_until_closed(&mut stream).await;
+        assert!(closed < Duration::from_secs(2), "{line}: {closed:?}");
+    }
+    wait_in_flight(&gate, 0, 0).await;
 }

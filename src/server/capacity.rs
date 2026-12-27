@@ -1,6 +1,7 @@
-//! Concurrency caps: inbound connections (`limits.max_connections`), forwarded
-//! requests per IP block (`limits.per_block_in_flight`) and upgraded connections
-//! (`limits.max_tunnels`, `limits.per_block_tunnels`).
+//! Concurrency caps: inbound connections (`limits.max_connections`), requests in flight
+//! per IP block (`limits.per_block_in_flight`: those that are forwarded, and submissions
+//! to the verify endpoint) and upgraded connections (`limits.max_tunnels`,
+//! `limits.per_block_tunnels`).
 //!
 //! Every cap hands out a guard that releases its place when dropped, so a place is
 //! held exactly as long as whatever owns the guard (a connection task, a response
@@ -142,8 +143,8 @@ impl Capacity {
         }
     }
 
-    /// A place for a forwarded request of `block`, or `None` if the block has
-    /// `limits.per_block_in_flight` requests in flight.
+    /// A place for a request of `block` that is to be forwarded or that submits a solution,
+    /// or `None` if the block has `limits.per_block_in_flight` of them in flight.
     pub(crate) fn in_flight(&self, block: u128) -> Option<BlockSlot> {
         self.block_in_flight.try_acquire(block)
     }
@@ -187,7 +188,7 @@ impl Capacity {
         self.max_tunnels
     }
 
-    /// Forwarded requests in flight, and the IP blocks they come from.
+    /// The requests that hold a place in flight, and the IP blocks they come from.
     pub(crate) fn in_flight_stats(&self) -> (usize, usize) {
         (self.block_in_flight.total(), self.block_in_flight.blocks())
     }

@@ -288,8 +288,9 @@ pub struct LimitsConfig {
     /// included; the other listeners are not counted). At the limit powgate stops
     /// accepting until a connection closes. Default 4096, range 1..=1 000 000.
     pub max_connections: NonZeroUsize,
-    /// Most forwarded requests of one IP block in flight at once, from forwarding
-    /// until the response is complete. Default 256, range 1..=1 000 000.
+    /// Most requests of one IP block in flight at once: those that are forwarded and
+    /// submissions to the verify endpoint, each until its response is complete. Default
+    /// 256, range 1..=1 000 000.
     pub per_block_in_flight: NonZeroUsize,
     /// Most upgraded (WebSocket) connections at once. Default 1024, range
     /// 1..=1 000 000.

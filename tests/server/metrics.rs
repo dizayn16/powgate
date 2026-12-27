@@ -235,6 +235,7 @@ async fn every_series_exists_from_the_start() {
                 "context_mismatch",
                 "invalid_solution",
                 "rate_limited",
+                "in_flight_limited",
                 "method_not_allowed",
                 "internal_error",
                 "aborted",
