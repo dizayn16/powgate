@@ -1,0 +1,3 @@
+//api;v=1\x/../y;z
+ratelimit /api/
+pass /api

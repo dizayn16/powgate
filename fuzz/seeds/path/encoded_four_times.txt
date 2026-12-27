@@ -1,0 +1,2 @@
+/%25252561pi/x
+ratelimit /api/

@@ -1,0 +1,66 @@
+[package]
+name = "powgate-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+description = "Fuzz targets for powgate (cargo-fuzz layout); see CONTRIBUTING.md"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+powgate = { path = ".." }
+
+# A workspace of its own: cargo commands and cargo-deny in the repository root do not
+# see this crate and its dependencies.
+[workspace]
+
+# `cargo test` only builds the library, which does not use libfuzzer-sys.
+[lints.cargo]
+unused_dependencies = "allow"
+
+# Used by `cargo fuzz` and by `cargo test --release`: optimized, but an overflow or a
+# failed debug assertion is still a finding.
+[profile.release]
+debug = 1
+debug-assertions = true
+overflow-checks = true
+
+# `test = false`: these binaries only link against libFuzzer. The properties and the
+# tests that run them without it are in `src/`.
+[[bin]]
+name = "path"
+path = "fuzz_targets/path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "token"
+path = "fuzz_targets/token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "verify"
+path = "fuzz_targets/verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_ip"
+path = "fuzz_targets/client_ip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false

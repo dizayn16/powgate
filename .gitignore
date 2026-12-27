@@ -1,6 +1,12 @@
 # Rust build output
 /target
 
+# cargo-fuzz: build output, generated inputs and findings (fuzz/seeds is tracked)
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage
+
 # Local configuration and secrets (config.example.yaml is the tracked template)
 /config.yaml
 /secret

@@ -1,0 +1,2 @@
+upstream: "http://127.0.0.1:3000"
+path_normalization: { strip_prefixes: ["/a\x7Fb"] }

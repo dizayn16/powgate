@@ -1,0 +1,3 @@
+peer 127.0.0.1
+trust 127.0.0.1
+xff ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255

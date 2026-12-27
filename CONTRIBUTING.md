@@ -78,6 +78,45 @@ Then open <http://127.0.0.1:8080/> in a browser, or look at the raw responses wi
 `.gitignore`. Without a secret, powgate generates one at startup and logs a
 warning, which is fine for local testing.
 
+## Fuzzing
+
+[`fuzz/`](fuzz/) is a crate of its own with one target for each part that reads
+untrusted input: `path` (normal forms and route matching), `token` (cookies and
+tokens), `verify` (the verify body and the solution), `client_ip`
+(`X-Forwarded-For`, host and scheme) and `config`. The targets do not only look for
+panics: each compares the code with a second, plain implementation of what
+`docs/PROTOCOL.md` or `docs/CONFIG.md` promises, so a change of those rules also
+changes `fuzz/src/`.
+
+The properties also run without a fuzzer, on stable: over the inputs in
+`fuzz/seeds/`, over every single small step away from them (a number one higher, a
+line left out) and over pseudo-random changes. So a documented limit needs a seed that
+is exactly at it, and both of its sides are tried in every run:
+
+```sh
+cargo test --release --manifest-path fuzz/Cargo.toml
+FUZZ_INPUTS=5000000 cargo test --release --manifest-path fuzz/Cargo.toml -- driver::path
+```
+
+Fuzzing guided by coverage needs a nightly toolchain and
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz)
+(`cargo install --locked cargo-fuzz`). It runs until you stop it or it finds
+something:
+
+```sh
+mkdir -p fuzz/corpus/path
+cargo +nightly fuzz run path fuzz/corpus/path fuzz/seeds/path -- \
+    -dict=fuzz/dictionaries/path.dict
+```
+
+An input that breaks a property is saved in `fuzz/artifacts/<target>/`. Copy it to
+`fuzz/seeds/<target>/` to reproduce it with `cargo test`, and find out which side is
+wrong: fix the code and keep a short, readable form of the input as a seed and in a
+unit test, or correct the property if it claims more than the documentation. If the
+finding is a vulnerability, please report it as described in
+[SECURITY.md](SECURITY.md) instead. CI fuzzes every target for a minute per pull
+request; that job is informative and not required for merging.
+
 ## Changing the protocol
 
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) is the contract between the Rust server and

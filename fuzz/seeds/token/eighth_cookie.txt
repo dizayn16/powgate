@@ -1,0 +1,4 @@
+now 1767226000
+mint 1767227400 16
+cookie powgate=1; powgate=2; powgate=3; powgate=4
+cookie powgate=5; powgate=6; powgate=7; powgate=$1

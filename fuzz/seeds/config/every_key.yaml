@@ -1,0 +1,40 @@
+listen: "127.0.0.1:8080"
+upstream: "http://App.internal:3000/"
+admin_listen: "[::1]:9090"
+trusted_proxies: ["127.0.0.1/32", "::1"]
+secret_file: "/etc/powgate/secret"
+mode: always
+cookie: { name: __Host-powgate, ttl: 30m, ipv4_prefix: 24, ipv6_prefix: 64 }
+challenge: { ttl: 5m }
+limits:
+  per_token_rps: 50
+  per_token_burst: 200
+  per_block_rps: 300
+  per_block_burst: 600
+  verify_per_ip_per_min: 300
+  max_keys: 100000
+  max_connections: 4096
+  per_block_in_flight: 256
+  max_tunnels: 1024
+  per_block_tunnels: 256
+  ipv6_concurrency_prefix: 48
+adaptive:
+  window: 10s
+  cooldown: 5m
+  hysteresis: 0.7
+  source_share: 0.25
+  max_bits: 22
+  levels:
+    - { bits: 16, rps: 200, not_found_per_sec: 30 }
+    - { bits: 20, rps: 800 }
+path_normalization: { strip_prefixes: ["/index.php"] }
+routes: []
+allowlist: ["198.51.100.0/24", "2001:db8::/32"]
+timeouts:
+  header_read: 10s
+  upstream: 60s
+  upload_min_rate: 1024
+  upload: 1h
+  idle: 5m
+  write_stall: 1500ms
+  tunnel_idle: 10m

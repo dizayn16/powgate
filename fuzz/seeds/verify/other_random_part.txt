@@ -1,0 +1,4 @@
+now 1767225700
+challenge 12
+
+{"v":1,"ts":$ts,"bits":$bits,"rand":"AAAAAAAAAAAAAAAAAAAAAA","seed":"$seed","nonces":["$n0","$n1","$n2","$n3"]}

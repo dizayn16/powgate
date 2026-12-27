@@ -1,0 +1,8 @@
+now 1767226000
+host app.example
+mint 1767227400 16
+mint 1767227401 20
+mint 1767227402 20
+mint 1767225999 22
+cookie powgate=$1; powgate=$4
+cookie powgate=$2; powgate=$3

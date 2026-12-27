@@ -1,0 +1,4 @@
+now 1767227400
+host app.example
+mint 1767227400 16
+cookie powgate=$1

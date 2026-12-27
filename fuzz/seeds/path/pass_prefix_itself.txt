@@ -1,0 +1,2 @@
+/oauth/callback
+pass /oauth/callback

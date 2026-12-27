@@ -1,0 +1,10 @@
+now 18446744073709551615
+ttl 18446744073709551615
+
+{"v":1,"ts":9007199254740991,"bits":255,
+"rand":"AAAAAAAAAAAAAAAAAAAAAA",
+"seed":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+"nonces":["ffffffffffffffff",
+"ffffffffffffffff",
+"ffffffffffffffff",
+"ffffffffffffffff"]}

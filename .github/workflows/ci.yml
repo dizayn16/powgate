@@ -93,3 +93,76 @@ jobs:
         run: docker run --rm powgate:ci --version
       - name: Runs as a non-root user
         run: test "$(docker image inspect --format '{{.Config.User}}' powgate:ci)" = "65532:65532"
+
+  # Short fuzzing of the parsers and of route matching (CONTRIBUTING.md, "Fuzzing").
+  # This is not a required check, and it only fails for a finding: a property that does
+  # not hold on stable, where the inputs are the same in every run, or an input from
+  # libFuzzer that fails again when it is repeated. If nightly or cargo-fuzz cannot be
+  # installed or built on some day, that is a warning.
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [path, token, verify, client_ip, config]
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Properties on stable
+        env:
+          FUZZ_INPUTS: 300000
+        run: cargo test --release --manifest-path fuzz/Cargo.toml --lib -- "driver::$TARGET" --nocapture
+      - name: Install nightly and cargo-fuzz
+        id: install
+        continue-on-error: true
+        run: |
+          rustup toolchain install nightly --profile minimal --no-self-update
+          cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Build with coverage and AddressSanitizer
+        id: build
+        if: steps.install.outcome == 'success'
+        continue-on-error: true
+        run: cargo +nightly fuzz build "$TARGET"
+      - name: Fuzz for 60 seconds
+        id: run
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        run: |
+          # New inputs go to the first directory; the seeds are only read.
+          mkdir -p "fuzz/corpus/$TARGET"
+          cargo +nightly fuzz run "$TARGET" "fuzz/corpus/$TARGET" "fuzz/seeds/$TARGET" -- \
+            -dict="fuzz/dictionaries/$TARGET.dict" -max_total_time=60 -timeout=10
+      - name: Repeat what was found
+        env:
+          INSTALL: ${{ steps.install.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          RUN: ${{ steps.run.outcome }}
+        run: |
+          shopt -s nullglob
+          findings=0
+          for input in "fuzz/artifacts/$TARGET"/*; do
+            if cargo +nightly fuzz run "$TARGET" "$input" -- -timeout=10; then
+              echo "::warning::$input failed once, but not again"
+            else
+              echo "::error::$input breaks a property of $TARGET (it is in the artifact of this run)"
+              findings=1
+            fi
+          done
+          if [ "$RUN" != success ] && [ "$findings" = 0 ]; then
+            echo "::warning::$TARGET was not fuzzed to the end: install $INSTALL, build $BUILD, run $RUN"
+          fi
+          exit "$findings"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore

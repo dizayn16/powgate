@@ -1,0 +1,4 @@
+/index.php/Admin/x
+challenge /admin/
+strip /index.php
+strip /app/index.php

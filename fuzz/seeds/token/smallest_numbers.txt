@@ -1,0 +1,5 @@
+now 0
+mint 0 0
+mint 1 0
+cookie powgate=$1; powgate=$2
+cookie powgate=v1.k1.00.0.AAAAAAAAAAAAAAAAAAAAAA; powgate=v1.k1.0.00.AAAAAAAAAAAAAAAAAAAAAA

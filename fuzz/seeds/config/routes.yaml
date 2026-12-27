@@ -1,0 +1,11 @@
+upstream: "http://127.0.0.1:3000"
+routes:
+  - { prefix: "/api/", action: ratelimit, per_ip_rps: 20, burst: 40 }
+  - { prefix: "/webhooks/github", action: pass }
+  - { prefix: "/webhooks/", action: challenge }
+  - prefix: "/search"
+    action: challenge
+    adaptive:
+      window: 5s
+      levels:
+        - { bits: 16, rps: 30 }

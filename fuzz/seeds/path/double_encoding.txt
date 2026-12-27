@@ -1,0 +1,3 @@
+/webhooks/%252e%252e/admin/x
+pass /webhooks/
+challenge /admin/
