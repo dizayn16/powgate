@@ -1,12 +1,13 @@
 //! Connection handling: `timeouts.header_read`, `timeouts.idle`, graceful shutdown.
 
+use std::io::ErrorKind;
 use std::time::{Duration, Instant};
 
 use http::StatusCode;
 use http_body_util::BodyExt as _;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 
 use crate::support::{
     Gate, HOST, METRICS, api, assert_nobody_listens, read_head, request, send, time_until_closed,
@@ -132,6 +133,23 @@ async fn shutdown_lets_requests_in_flight_finish() {
 #[tokio::test]
 async fn shutdown_closes_every_listener_at_once() {
     let mut gate = Gate::start_beside("nginx", METRICS).await;
+    // A connection to every listener, whose end here stays open, keeps the port taken, as in
+    // `assert_nobody_listens`. For that, powgate has to have accepted it, which an answer
+    // shows. It changes nothing else: it is idle, and powgate closes it when shutdown begins
+    // or, on the metrics listener, already after that answer.
+    let mut held = Vec::new();
+    for (listener, addr) in [
+        ("listen", gate.addr),
+        ("forward_auth.listen", gate.check.unwrap()),
+        ("admin_listen", gate.admin),
+        ("metrics_listen", gate.metrics.unwrap()),
+    ] {
+        let mut connection = TcpStream::connect(addr).await.unwrap();
+        let request = b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        connection.write_all(request).await.unwrap();
+        read_head(&mut connection).await;
+        held.push((listener, addr, connection));
+    }
     // powgate waits up to 10 s for the body of a submission.
     let mut submission = TcpStream::connect(gate.addr).await.unwrap();
     let head = format!(
@@ -146,12 +164,7 @@ async fn shutdown_closes_every_listener_at_once() {
 
     let server = gate.begin_shutdown();
     let begun = Instant::now();
-    for (listener, addr) in [
-        ("listen", gate.addr),
-        ("forward_auth.listen", gate.check.unwrap()),
-        ("admin_listen", gate.admin),
-        ("metrics_listen", gate.metrics.unwrap()),
-    ] {
+    for (listener, addr, _) in &held {
         while TcpStream::connect(addr).await.is_ok() {
             let elapsed = begun.elapsed();
             assert!(
@@ -160,6 +173,9 @@ async fn shutdown_closes_every_listener_at_once() {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        // The port was taken all the time, so no parallel test has answered or will.
+        let error = TcpSocket::new_v4().unwrap().bind(*addr).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AddrInUse, "{listener}");
     }
     assert!(
         !server.is_finished(),

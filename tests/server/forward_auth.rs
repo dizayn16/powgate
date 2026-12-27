@@ -874,7 +874,11 @@ async fn shutdown_lets_a_check_finish() {
     let mut asking = TcpStream::connect(gate.check.unwrap()).await.unwrap();
     let part = "GET / HTTP/1.1\r\nHost: x\r\nX-Original-Method: GET\r\nX-Original-URI: /pa";
     asking.write_all(part.as_bytes()).await.unwrap();
-    // A connection from which powgate has read nothing yet would be closed at once.
+    // powgate would close a connection at once from which it has read nothing yet.
+    gate.status_when("the connection is accepted", |status| {
+        status["connections"]["check_open"] == 1
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let server = gate.begin_shutdown();
     tokio::time::sleep(Duration::from_millis(300)).await;

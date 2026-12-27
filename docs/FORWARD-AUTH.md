@@ -305,9 +305,11 @@ server {
   challenge, again and again. And a location with a `proxy_set_header` of its own takes over
   none from outside: without the file, the headers of the visitor would get through to
   powgate.
-- Do not leave out `proxy_connect_timeout`. Nginx looks up the name of powgate only when it
-  starts. If powgate runs in a container and that has stopped, Nginx goes on asking its old
-  address, where nobody is any more, and every request could wait for 60 seconds, the default.
+- Nginx looks up the name of powgate only when it starts. If powgate runs in a container, give
+  it a fixed address, too, as the example does. Or reload Nginx whenever the container has been
+  created anew, for example by an update: at another address, Nginx does not find it, and every
+  request ends with a `500`. And do not leave out `proxy_connect_timeout`: while the container
+  is stopped, nobody is at its address, and every request could wait for 60 seconds, the default.
 - Use `$request_uri` for `X-Original-URI`, which is what the visitor has sent. `$uri` is what
   Nginx makes of it, already decoded.
 - Do not leave out `^~`. Otherwise a location like `~ \.(js|css)$` would take the script and

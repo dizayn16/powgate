@@ -52,7 +52,11 @@ services:
     build: ../../..  # the Dockerfile of this repository; its image does not use root
     volumes:
       - ./powgate.yaml:/etc/powgate/config.yaml:ro,z
-    networks: [gate]
+    networks:
+      gate:
+        # Nginx looks up the name "powgate" only when it starts. After an update, it would not
+        # find the new container at another address.
+        ipv4_address: 10.214.2.11
 
   app:
     <<: *locked-down
