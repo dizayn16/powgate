@@ -142,6 +142,7 @@ async fn the_application_gets_the_same_as_in_mode_off() {
             ("cookie", cookies.as_str()),
             ("x-forwarded-user", "admin"),
             ("x-original-url", "/admin"),
+            ("x_original_url", "/admin"),
             ("x-real-ip", "192.0.2.1"),
             ("connection", "keep-alive, x-hop"),
             ("x-hop", "1"),

@@ -4,7 +4,7 @@
 #
 #   node ../site/prepare.mjs traefik
 #   export COMPOSE_FILE=compose.yaml:compose.labels.yaml:../site/generated/labels.yaml
-#   docker compose up --detach
+#   docker compose up --build --detach
 #   SITE=https://example.com:8080 SERVER=127.0.0.1 node ../test.mjs
 
 services:

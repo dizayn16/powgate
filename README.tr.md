@@ -44,7 +44,7 @@ bir bulmaca çözüp devam ediyor. [Kendiniz deneyin](#deneyin).
 - **Gizliliğe saygılı.** Tek bir zorunlu güvenlik çerezi; takip yok, üçüncü taraf
   isteği yok.
 
-> **Durum: v0.2, deneysel.** powgate yeni bir proje ve henüz bağımsız bir güvenlik
+> **Durum: v0.3, deneysel.** powgate yeni bir proje ve henüz bağımsız bir güvenlik
 > denetiminden geçmedi. Yapılandırma, protokol, `/status` çıktısı ve metrikler 1.0'dan
 > önce değişebilir. Önce bir test (staging) sitesinde deneyin, sonra da kimseye challenge
 > göstermeden [gerçek trafiğinizi izleyin](#önce-izleyin-sonra-koruyun).
@@ -355,6 +355,7 @@ tekrarlanır.
 Uygulamalarınız zaten bir Traefik, Caddy ya da Nginx'in arkasındaysa powgate bu proxy'nin
 yanında da durabilir: proxy her isteği powgate'e sorar (`forwardAuth`, `forward_auth`,
 `auth_request`) ve isteği uygulamaya kendisi iletir. Ziyaretçiler aynı challenge'ı görür.
+Bu kurulum için powgate v0.3.0 veya daha yenisi gerekir.
 
 Ancak powgate bu durumda yalnızca soruyu görür, sonrasında olanları görmez. `404` oranına
 göre seviyeler, işlenmekte olan istekler ile WebSocket bağlantıları için üst sınırlar ve
@@ -440,6 +441,11 @@ bekletmeden (buffering olmadan) aktarır. Şu başlıkları değiştirir:
   başlıkları yalnızca `trusted_proxies` listesindeki bir bağlantı gönderebilir.
 - Kendi çerezini ve hop-by-hop başlıklarını (`Connection`, `Keep-Alive`,
   `Transfer-Encoding`, `Upgrade` ve diğerleri) siler.
+- Bütün bu adların `X_Original_URL` ve `X.Forwarded.User` gibi başka yazımlarını da,
+  kimden gelirse gelsin, siler. Başlıkları CGI değişkenleri olarak alan uygulamalar
+  (PHP, WSGI, Rack ve diğerleri) bunları asıl adlardan ayırt edemez. Bu yüzden ön
+  proxy'niz bu başlıklardan birini koyuyorsa adını `-` ile yazın. İçinde böyle
+  karakterler olan diğer adlar, örneğin `X_Request_Id`, olduğu gibi iletilir.
 
 WebSocket upgrade istekleri HTTP/1.1 üzerinden çalışır. `h2c` upgrade teklifleri
 reddedilir: istek upstream'e düz bir HTTP/1.1 isteği olarak gider, çünkü bir
@@ -453,7 +459,7 @@ Her sürüm, GitHub Container Registry'de `linux/amd64` ve `linux/arm64` için b
 konteyner imajı olarak da yayımlanır:
 
 ```sh
-docker pull ghcr.io/dizayn16/powgate:0.2.0
+docker pull ghcr.io/dizayn16/powgate:0.3.0
 ```
 
 İmajda [GitHub sürümündeki](https://github.com/dizayn16/powgate/releases) statik
@@ -462,18 +468,18 @@ kopyalanırlar, yeniden derlenmezler. Taban distroless'tır (shell yok); `LICENS
 `config.example.yaml` dosyaları `/usr/share/doc/powgate/` altındadır. İmaj root
 olmayan 65532 kullanıcısıyla çalışır, 8080 portunu açar ve yapılandırmayı
 `/etc/powgate/config.yaml` dosyasından okur. Her sürüm kendi sürüm numarasıyla
-(`0.2.0`) ve minör sürümüyle (`0.2`) etiketlenir, en yeni sürüm ayrıca `latest`
+(`0.3.0`) ve minör sürümüyle (`0.3`) etiketlenir, en yeni sürüm ayrıca `latest`
 etiketini alır; ön sürümler (pre-release) yalnızca kendi sürüm numarasını alır. Her
 imajın, onu oluşturan bu depodaki iş akışı çalıştırmasını (workflow run) belirten
 imzalı bir köken kaydı (provenance attestation) vardır; bunu
 [GitHub CLI](https://cli.github.com/) ile doğrulayabilirsiniz:
 
 ```sh
-gh attestation verify oci://ghcr.io/dizayn16/powgate:0.2.0 --repo dizayn16/powgate
+gh attestation verify oci://ghcr.io/dizayn16/powgate:0.3.0 --repo dizayn16/powgate
 ```
 
 İmajı kaynaktan kendiniz derlemek isterseniz [Dockerfile](Dockerfile) dosyasını
-kullanın ve aşağıda `ghcr.io/dizayn16/powgate:0.2.0` yerine `powgate` yazın:
+kullanın ve aşağıda `ghcr.io/dizayn16/powgate:0.3.0` yerine `powgate` yazın:
 
 ```sh
 docker build -t powgate .
@@ -497,7 +503,7 @@ docker run -d --name powgate --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
   -v "$PWD/config.yaml:/etc/powgate/config.yaml:ro" \
   --env-file powgate.env \
-  ghcr.io/dizayn16/powgate:0.2.0
+  ghcr.io/dizayn16/powgate:0.3.0
 ```
 
 - **`listen` değeri `0.0.0.0:8080` olmalı.** Varsayılan `127.0.0.1:8080` yalnızca
@@ -1039,7 +1045,7 @@ farklıdır:
 | Durum                 | HMAC ile imzalı challenge ve tokenlar, bellekte sayaçlar; kurulacak bir şey yok | geçici veriler için bir depolama altyapısı: varsayılan olarak bellek; ya da bbolt, S3 uyumlu depolama veya Valkey |
 | Entegrasyon           | reverse proxy; ya da [proxy'nizin yanında](docs/FORWARD-AUTH.md) (Traefik, Caddy, Nginx), ama daha az korumayla: `404` oranına göre seviye, istek ve WebSocket üst sınırı ve yükleme zaman aşımı yok | reverse proxy ya da proxy'nizin yanında subrequest kimlik doğrulaması |
 | Dil ve lisans         | Rust, MIT                                                     | Go, MIT                                                       |
-| Olgunluk              | v0.2, deneysel                                                | olgun ve yaygın kullanımda                                    |
+| Olgunluk              | v0.3, deneysel                                                | olgun ve yaygın kullanımda                                    |
 
 Zengin bir politika diliyle sürekli açık bir bot filtresi istiyorsanız Anubis daha
 kapsamlı ve kendini kanıtlamış bir seçimdir. powgate başka bir dengeyi hedefler:
@@ -1050,7 +1056,7 @@ issue açın.)
 
 ## Yol haritası
 
-v0.2 sonrası için fikirler; belirli bir sırası yok ve söz değildir:
+v0.3 sonrası için fikirler; belirli bir sırası yok ve söz değildir:
 
 - WebAssembly çözücü ve seçenek olarak belleği yoğun kullanan bulmacalar (Argon2 ya
   da scrypt)

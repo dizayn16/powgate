@@ -3,7 +3,7 @@
 // Traefik, Caddy and Nginx (.github/workflows/examples.yml):
 //
 //   cd nginx
-//   docker compose up --wait
+//   docker compose up --build --wait
 //   node ../test.mjs
 //
 // The environment variables in visitor.mjs say where the website is.

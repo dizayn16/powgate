@@ -9,6 +9,36 @@ Before 1.0, minor versions may change the configuration, the wire protocol and t
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-27
+
+powgate no longer has to stand between your proxy and your application: it can also stand
+beside a Traefik, Caddy or Nginx that asks it about every request. And headers that powgate
+removes, such as `X-Original-URL`, no longer get through under another spelling.
+
+**If you upgrade from v0.2.0,** nothing in powgate's configuration has to change. But read
+"Security" first if your front proxy sets a header such as `X_Forwarded_User`, with `_` instead
+of `-`: powgate now removes it.
+
+### Security
+
+- Headers that powgate removes or sets no longer get to the application under another
+  spelling. Applications that get headers as CGI variables (PHP, WSGI, Rack and others) take
+  `X_Original_URL` for `X-Original-URL`, PHP also `X.Original.URL`, and a few servers do so with
+  every character that is neither a letter nor a digit. Up to v0.2.0, powgate only looked for
+  the names with `-`. If the application believes such headers, a visitor could get another page
+  than the one that powgate had judged (`X_Original_URL`), or be taken for another user or
+  another address (`X_Forwarded_User`, `X_Real_IP`).
+
+  This matters if visitors connect to powgate directly, or through a front proxy that passes
+  such names on. Traefik does, unless `aliasHeadersStrategy` is `delete` or `reject`. Caddy did
+  before 2.11.4 with `_` and before 2.11.5 with `.`, and still does with the other characters.
+  Nginx does not, unless its defaults are changed.
+
+  Now powgate removes every other spelling of these names, also if a trusted proxy sends it. If
+  yours sets a header such as `X_Forwarded_User`, write it with `-`. All other names, such as
+  `X_Request_Id`, arrive as before. See
+  [GHSA-545j-6ch5-c4xq](https://github.com/dizayn16/powgate/security/advisories/GHSA-545j-6ch5-c4xq).
+
 ### Added
 
 - `forward_auth` (new, instead of `upstream`): powgate can stand beside a front proxy that
@@ -18,9 +48,10 @@ Before 1.0, minor versions may change the configuration, the wire protocol and t
   (`forward_auth.listen`), only from `trusted_proxies`, and have their own places for
   connections. `/metrics` counts them as `allowed`, or as what they were refused for;
   `powgate_check_connections` and its limit are new, and so are `check_open` and `check_max`
-  in `/status`. Without `forward_auth` nothing changes. What powgate cannot do there
-  (levels by upstream `404`s, caps on requests in flight and tunnels, upload timeouts) and the
-  setup of each proxy are in `docs/FORWARD-AUTH.md`; `examples/forward-auth` has the three
+  in `/status`. The log points out some mistakes in the setup of the proxy, such as a missing
+  entry in `trusted_proxies`. Without `forward_auth` nothing changes. What powgate cannot do
+  there (levels by upstream `404`s, caps on requests in flight and tunnels, upload timeouts) and
+  the setup of each proxy are in `docs/FORWARD-AUTH.md`; `examples/forward-auth` has the three
   setups with Docker Compose, and CI tests them with the real proxies.
 
 ## [0.2.0] - 2026-12-27
@@ -207,6 +238,7 @@ Hardening from a security review of the server, before the first release:
   with a strip prefix (write `/admin/`, not `/index.php/admin/`), a suspicious `pass`
   prefix, and a `%` in a prefix that is not followed by two hex digits.
 
-[Unreleased]: https://github.com/dizayn16/powgate/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/dizayn16/powgate/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/dizayn16/powgate/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/dizayn16/powgate/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/dizayn16/powgate/releases/tag/v0.1.0

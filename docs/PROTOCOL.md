@@ -991,9 +991,20 @@ requests in flight (§7.4):
 * `X-Forwarded-Proto`: the effective scheme (§3.2).
 * `X-Forwarded-Host`: the effective host (§3.2) as received, not lowercased;
   omitted when empty.
+* **Aliases** of the names above never reach the application, whoever sends them. A
+  header name may also contain ``!#$%&'*+.^_`|~`` (RFC 9110 §5.6.2), and an alias has any
+  of these characters in the place of at least one `-`: `X_Original_URL`,
+  `X.Forwarded.User`, `X_Real-IP`. Applications that get headers as CGI variables (PHP,
+  WSGI, Rack and others) read some or all of them like a `-`, and so cannot tell an
+  alias from the name itself. Trusted proxies write the names with `-`, so an alias that
+  comes through one of them is a client's. The names above are the hop-by-hop headers in
+  the list (not those that only `Connection` names), the headers that are always removed,
+  those that only trusted proxies can send, and the four that powgate sets. powgate
+  itself only believes the names with `-` (§3).
 * `Cookie`: every token cookie (§6.4) is removed; the remaining pieces are joined
   with `"; "` into one `Cookie` header, which is omitted when nothing remains.
   Vectors: `strip_cookie_cases`.
+* All other request headers are forwarded unchanged, also `X_Request_Id`.
 * Responses, including `text/event-stream`, are streamed without buffering.
   powgate adds no headers to proxied responses.
 * If the upstream cannot be reached or fails before sending a response head:

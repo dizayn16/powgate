@@ -1,6 +1,7 @@
 //! Test harness: a dummy upstream, an in-process powgate on ephemeral ports, and
 //! small HTTP clients (hyper for ordinary requests, raw TCP for the rest).
 
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
@@ -44,7 +45,8 @@ pub const HOST: &str = "app.example";
 /// * `/slow?ms=N`: answers after N milliseconds (default 3000).
 /// * `/ws` with an `Upgrade` header: `101`, then echoes every byte. The response
 ///   reports the `Connection` and `Upgrade` lines it saw as `x-seen-connection` and
-///   `x-seen-upgrade`; counted in [`Upstream::upgrades`].
+///   `x-seen-upgrade`, and the names of all headers as `x-seen-names`; counted in
+///   [`Upstream::upgrades`].
 /// * `/missing...`: `404` with the echo body.
 /// * anything else: `200` with a JSON echo of the request (method, target, header
 ///   lines, body), plus hop-by-hop headers and two `Set-Cookie` lines.
@@ -222,6 +224,8 @@ async fn upstream_handler(
             lines.join(" | ")
         };
         let (connection, upgrade) = (seen("connection"), seen("upgrade"));
+        let names: Vec<&str> = request.headers().keys().map(|name| name.as_str()).collect();
+        let names = names.join(" ");
         let on_upgrade = hyper::upgrade::on(&mut request);
         tokio::spawn(async move {
             if let Ok(upgraded) = on_upgrade.await {
@@ -235,6 +239,7 @@ async fn upstream_handler(
             .header("upgrade", "websocket")
             .header("x-seen-connection", connection)
             .header("x-seen-upgrade", upgrade)
+            .header("x-seen-names", names)
             .body(Full::new(Bytes::new()).boxed())
             .unwrap();
         return Ok(response);
@@ -291,6 +296,12 @@ impl Echo {
 
     pub fn body(&self) -> &str {
         self.0["body"].as_str().unwrap()
+    }
+
+    /// The names of all headers.
+    pub fn names(&self) -> BTreeSet<&str> {
+        let headers = self.0["headers"].as_array().unwrap().iter();
+        headers.map(|pair| pair[0].as_str().unwrap()).collect()
     }
 
     /// Every line of header `name`.

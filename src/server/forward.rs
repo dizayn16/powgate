@@ -72,13 +72,53 @@ const CLIENT_IP_HEADERS: [&str; 6] = [
 /// headers. Applications behind proxies trust them for the client's address, the
 /// original URL or host, and the identity of an authenticating proxy
 /// (`X-Forwarded-User`, `-Email`, `-Groups`, `-Client-Cert`).
-fn trusted_only(name: &HeaderName) -> bool {
+fn trusted_only(name: &str) -> bool {
     // Header names are always lowercase.
-    let name = name.as_str();
     name.starts_with("x-forwarded-")
         || name.starts_with("x-original-")
         || name == "x-host"
         || CLIENT_IP_HEADERS.contains(&name)
+}
+
+/// The value that powgate gives a header, from the headers as received; `None` for no header.
+type OwnValue = fn(&HeaderMap, &Forwarding) -> Option<HeaderValue>;
+
+/// The request headers that powgate sets itself, in the place of everything that was received
+/// under these names.
+const SET_BY_POWGATE: [(HeaderName, OwnValue); 4] = [
+    (X_FORWARDED_FOR, |headers, forwarding| {
+        Some(forwarded_for(headers, forwarding.visitor))
+    }),
+    (X_REAL_IP, |_, forwarding| {
+        Some(ip_value(forwarding.visitor.ip))
+    }),
+    (X_FORWARDED_PROTO, |_, forwarding| {
+        Some(HeaderValue::from_static(forwarding.scheme.as_str()))
+    }),
+    (X_FORWARDED_HOST, |_, forwarding| forwarding.host.clone()),
+];
+
+/// Whether powgate removes or sets request headers with this name, be it only for some peers.
+/// That follows from the lists above, so a name that is added to one of them is known here, too.
+/// (The names in a `Connection` header are not: its sender chooses them.)
+fn is_managed(name: &str) -> bool {
+    HOP_BY_HOP.iter().any(|listed| listed == name)
+        || ALWAYS_STRIPPED.iter().any(|listed| listed == name)
+        || SET_BY_POWGATE.iter().any(|(listed, _)| listed == name)
+        || trusted_only(name)
+}
+
+/// Whether an application may take `name` for the name of a header that powgate manages.
+///
+/// Besides letters, digits and `-`, a name can have ``!#$%&'*+.^_`|~`` in it. Applications that
+/// get headers as CGI variables read some or all of these like a `-`: in PHP, `X_Original_URL`
+/// and `X.Original.URL` are the same `HTTP_X_ORIGINAL_URL` as `X-Original-URL`. Trusted proxies
+/// write the names with `-`, so an alias that comes through one of them is a visitor's.
+fn is_alias(name: &str) -> bool {
+    // Header names are always lowercase.
+    let other = |c: char| !matches!(c, 'a'..='z' | '0'..='9' | '-');
+    // Hardly any request has such a name, and for the others nothing is allocated.
+    name.contains(other) && is_managed(&name.replace(other, "-"))
 }
 
 /// What the forwarding headers say about the client, computed before the request
@@ -174,7 +214,7 @@ pub(crate) async fn forward(
     rewrite_request_headers(
         &mut parts.headers,
         &forwarding,
-        state,
+        &state.config.cookie.name,
         tunnel.as_ref().map(|tunnel| tunnel.protocols.as_slice()),
     );
     // The target goes upstream in origin form, so the host of an absolute-form
@@ -360,11 +400,11 @@ fn restore_upgrade(headers: &mut HeaderMap, protocols: &[HeaderValue]) {
 fn rewrite_request_headers(
     headers: &mut HeaderMap,
     forwarding: &Forwarding,
-    state: &State,
+    cookie_name: &str,
     upgrade: Option<&[HeaderValue]>,
 ) {
     // From the lines as received, before anything is removed.
-    let forwarded_for = forwarded_for(headers, forwarding.visitor);
+    let own = SET_BY_POWGATE.map(|(name, value)| (name, value(headers, forwarding)));
 
     strip_hop_by_hop(headers);
     if let Some(protocols) = upgrade {
@@ -373,36 +413,27 @@ fn rewrite_request_headers(
     for name in ALWAYS_STRIPPED {
         headers.remove(name);
     }
-    if !forwarding.visitor.peer_trusted {
-        let untrusted: Vec<HeaderName> = headers
-            .keys()
-            .filter(|name| trusted_only(name))
-            .cloned()
-            .collect();
-        for name in untrusted {
-            headers.remove(name);
-        }
-    }
+    let trusted = forwarding.visitor.peer_trusted;
+    headers.retain(|name, _| {
+        let name = name.as_str();
+        !is_alias(name) && (trusted || !trusted_only(name))
+    });
 
-    let cookie = token::strip_cookie(&lines(headers, &COOKIE), &state.config.cookie.name);
+    let cookie = token::strip_cookie(&lines(headers, &COOKIE), cookie_name);
     headers.remove(COOKIE);
     // The pieces come from received `Cookie` lines, so the value stays valid.
     if let Some(cookie) = cookie.and_then(|cookie| HeaderValue::from_bytes(&cookie).ok()) {
         headers.insert(COOKIE, cookie);
     }
 
-    headers.insert(X_FORWARDED_FOR, forwarded_for);
-    headers.insert(X_REAL_IP, ip_value(forwarding.visitor.ip));
-    headers.insert(
-        X_FORWARDED_PROTO,
-        HeaderValue::from_static(forwarding.scheme.as_str()),
-    );
-    match &forwarding.host {
-        Some(host) => {
-            headers.insert(X_FORWARDED_HOST, host.clone());
-        }
-        None => {
-            headers.remove(X_FORWARDED_HOST);
+    for (name, value) in own {
+        match value {
+            Some(value) => {
+                headers.insert(name, value);
+            }
+            None => {
+                headers.remove(name);
+            }
         }
     }
 }
@@ -429,7 +460,12 @@ fn ip_value(ip: IpAddr) -> HeaderValue {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use proptest::prelude::*;
+
     use super::*;
+    use crate::clientip::IpBlock;
 
     fn map(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -490,7 +526,7 @@ mod tests {
             "fastly-client-ip",
             "x-cluster-client-ip",
         ] {
-            assert!(trusted_only(&HeaderName::from_static(name)), "{name}");
+            assert!(trusted_only(name), "{name}");
         }
         for name in [
             "x-forwarded",
@@ -502,7 +538,173 @@ mod tests {
             "user-agent",
             "x-client-ip-extra",
         ] {
-            assert!(!trusted_only(&HeaderName::from_static(name)), "{name}");
+            assert!(!trusted_only(name), "{name}");
+        }
+    }
+
+    /// Whose word the application gets under a name.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Says {
+        Nobody,
+        Powgate,
+        TrustedProxies,
+        Everybody,
+    }
+
+    /// Names with a `-` that PROTOCOL.md §7.8 is about, and others that look like them.
+    const NAMES: [(&str, Says); 33] = [
+        ("keep-alive", Says::Nobody),
+        ("proxy-connection", Says::Nobody),
+        ("proxy-authenticate", Says::Nobody),
+        ("proxy-authorization", Says::Nobody),
+        ("transfer-encoding", Says::Nobody),
+        ("x-original-url", Says::Nobody),
+        ("x-rewrite-url", Says::Nobody),
+        ("x-forwarded-for", Says::Powgate),
+        ("x-forwarded-proto", Says::Powgate),
+        ("x-forwarded-host", Says::Powgate),
+        ("x-real-ip", Says::Powgate),
+        ("x-forwarded-user", Says::TrustedProxies),
+        ("x-forwarded-client-cert", Says::TrustedProxies),
+        ("x-forwarded-7", Says::TrustedProxies),
+        ("x-original-uri", Says::TrustedProxies),
+        ("x-original-remote-addr", Says::TrustedProxies),
+        ("x-host", Says::TrustedProxies),
+        ("x-client-ip", Says::TrustedProxies),
+        ("true-client-ip", Says::TrustedProxies),
+        ("client-ip", Says::TrustedProxies),
+        ("cf-connecting-ip", Says::TrustedProxies),
+        ("fastly-client-ip", Says::TrustedProxies),
+        ("x-cluster-client-ip", Says::TrustedProxies),
+        ("x-request-id", Says::Everybody),
+        ("x-forwarded", Says::Everybody),
+        ("x-forwardedfor", Says::Everybody),
+        ("forwarded-for", Says::Everybody),
+        ("x-original", Says::Everybody),
+        ("x-originals-url", Says::Everybody),
+        ("x-hostname", Says::Everybody),
+        ("x-real-ip-2", Says::Everybody),
+        ("my-client-ip", Says::Everybody),
+        ("sec-fetch-mode", Says::Everybody),
+    ];
+
+    /// What a name may have in it besides letters, digits and `-`.
+    const OTHER_CHARACTERS: &str = "!#$%&'*+.^_`|~";
+
+    #[test]
+    fn aliases_of_every_managed_name_with_every_character() {
+        let accepted = |byte: &u8| HeaderName::from_bytes(&[b'x', *byte]).is_ok();
+        let others = (0..=u8::MAX).filter(|byte| !byte.is_ascii_alphanumeric() && *byte != b'-');
+        let others: String = others.filter(accepted).map(char::from).collect();
+        assert_eq!(others, OTHER_CHARACTERS);
+
+        for (name, says) in NAMES {
+            let managed = says != Says::Everybody;
+            assert_eq!(is_managed(name), managed, "{name}");
+            assert!(!is_alias(name), "{name} is the name itself");
+            for c in OTHER_CHARACTERS.chars() {
+                let c = c.to_string();
+                for spelled in [name.replace('-', &c), name.replacen('-', &c, 1)] {
+                    assert_eq!(is_alias(&spelled), managed, "{spelled}");
+                }
+            }
+        }
+        // One character does not stand for two, or for none.
+        for name in [
+            "x_-real-ip",
+            "x-real--ip",
+            "_x-real-ip",
+            "x-real-ip_",
+            "xreal_ip",
+        ] {
+            assert!(!is_alias(name), "{name}");
+        }
+    }
+
+    /// The name of the variable in which an application gets a header that reads every other
+    /// character like a `-`.
+    fn variable(name: &str) -> String {
+        name.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+            .to_ascii_uppercase()
+    }
+
+    /// The values that such an application may find in the variable of `name`, by the names
+    /// under which they have arrived.
+    fn found(headers: &HeaderMap, name: &str) -> BTreeMap<String, Vec<String>> {
+        let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (header, value) in headers {
+            if variable(header.as_str()) == variable(name) {
+                let values = found.entry(header.to_string()).or_default();
+                values.push(value.to_str().unwrap().to_owned());
+            }
+        }
+        found
+    }
+
+    /// One of `NAMES`, where any `-` may be another character.
+    fn spelled() -> impl Strategy<Value = String> {
+        let others: Vec<char> = OTHER_CHARACTERS.chars().collect();
+        let dash = prop_oneof![Just('-'), prop::sample::select(others)];
+        let name = prop::sample::select(NAMES.to_vec());
+        (name, prop::collection::vec(dash, 3)).prop_map(|((name, _), dashes)| {
+            let mut dashes = dashes.into_iter();
+            name.chars()
+                .map(|c| if c == '-' { dashes.next().unwrap() } else { c })
+                .collect()
+        })
+    }
+
+    proptest! {
+        /// Whatever a request contains: under the names that powgate manages, an application
+        /// only finds what powgate or a trusted proxy says, and it gets everything else as it
+        /// was sent.
+        #[test]
+        fn no_variable_of_a_managed_header_is_a_visitors(
+            lines in prop::collection::vec((spelled(), "[a-z]{1,3}"), 0..60),
+            peer_trusted: bool,
+            upgrade: bool,
+        ) {
+            let lines: Vec<(&str, &str)> = lines.iter().map(|(n, v)| (&n[..], &v[..])).collect();
+            let received = map(&lines);
+            let [peer, ip] = ["10.0.0.1", "203.0.113.7"].map(|ip| ip.parse().unwrap());
+            let block = IpBlock::new(ip, 24, 64);
+            let forwarding = Forwarding {
+                route: RouteMatch::Default,
+                recorded: true,
+                visitor: Visitor { peer, peer_trusted, ip, block, concurrency_key: block.key() },
+                scheme: Scheme::Https,
+                host: Some(HeaderValue::from_static("app.example")),
+            };
+            let protocols = [HeaderValue::from_static("websocket")];
+            let mut sent = received.clone();
+            let offer = upgrade.then_some(&protocols[..]);
+            rewrite_request_headers(&mut sent, &forwarding, "powgate", offer);
+
+            for (name, says) in NAMES {
+                let itself = |values: Vec<String>| -> BTreeMap<String, Vec<String>> {
+                    let any = (!values.is_empty()).then(|| (name.to_owned(), values));
+                    any.into_iter().collect()
+                };
+                let mut as_sent = found(&received, name);
+                let real = as_sent.get(name).cloned().unwrap_or_default();
+                let expected = match says {
+                    Says::Nobody => itself(vec![]),
+                    Says::Powgate => itself(vec![match name {
+                        "x-forwarded-for" if peer_trusted => {
+                            [&real[..], &["10.0.0.1".to_owned()]].concat().join(", ")
+                        }
+                        "x-forwarded-for" => "10.0.0.1".to_owned(),
+                        "x-real-ip" => "203.0.113.7".to_owned(),
+                        "x-forwarded-proto" => "https".to_owned(),
+                        _ => "app.example".to_owned(),
+                    }]),
+                    Says::TrustedProxies if peer_trusted => itself(real),
+                    Says::TrustedProxies => itself(vec![]),
+                    Says::Everybody => std::mem::take(&mut as_sent),
+                };
+                prop_assert_eq!(found(&sent, name), expected, "{}", name);
+            }
+            prop_assert_eq!(sent.contains_key(UPGRADE), upgrade);
         }
     }
 

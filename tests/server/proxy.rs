@@ -1,6 +1,7 @@
 //! Forwarding (PROTOCOL.md §7.8): pass-through at level 0, forwarding headers,
 //! hop-by-hop headers, the token cookie, streaming, upgrades and upstream errors.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use http::StatusCode;
@@ -9,7 +10,17 @@ use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
-use crate::support::{Echo, Gate, Upstream, api, closed_port, raw, read_head, request, yaml};
+use crate::support::{
+    ALWAYS, Echo, Gate, Upstream, api, closed_port, mint_token, raw, read_head, request, yaml,
+};
+
+/// powgate with a configuration that trusts nobody. (`yaml()` trusts 127.0.0.1.)
+async fn trusting_nobody() -> Gate {
+    let upstream = Upstream::start().await;
+    let config = yaml(upstream.addr, "")
+        .replace("trusted_proxies: [\"127.0.0.1/32\"]", "trusted_proxies: []");
+    Gate::start_config(upstream, &config).await
+}
 
 #[tokio::test]
 async fn level_0_is_transparent() {
@@ -93,11 +104,7 @@ async fn level_0_is_transparent() {
 
 #[tokio::test]
 async fn untrusted_peer_cannot_set_forwarding_headers() {
-    // `yaml()` trusts 127.0.0.1; this configuration trusts nobody.
-    let upstream = Upstream::start().await;
-    let config = yaml(upstream.addr, "")
-        .replace("trusted_proxies: [\"127.0.0.1/32\"]", "trusted_proxies: []");
-    let gate = Gate::start_config(upstream, &config).await;
+    let gate = trusting_nobody().await;
     let echo = gate
         .send(request(
             "GET",
@@ -182,14 +189,20 @@ async fn connection_cannot_remove_host() {
 #[tokio::test]
 async fn request_without_host_has_no_forwarded_host() {
     let gate = Gate::start("").await;
-    let response = raw(gate.addr, b"GET /old HTTP/1.0\r\n\r\n").await;
-    assert!(response.starts_with("HTTP/1.0 200 "), "{response}");
-    let echo = raw_echo(&response);
-    assert!(echo.all("host").is_empty());
-    assert!(echo.all("x-forwarded-host").is_empty());
-    assert_eq!(echo.one("x-forwarded-for").as_deref(), Some("127.0.0.1"));
-    assert_eq!(echo.one("x-real-ip").as_deref(), Some("127.0.0.1"));
-    assert_eq!(echo.one("x-forwarded-proto").as_deref(), Some("http"));
+    for request in [
+        &b"GET /old HTTP/1.0\r\n\r\n"[..],
+        // An empty one is none either, also from a trusted proxy.
+        b"GET /old HTTP/1.0\r\nX-Forwarded-Host:\r\n\r\n",
+    ] {
+        let response = raw(gate.addr, request).await;
+        assert!(response.starts_with("HTTP/1.0 200 "), "{response}");
+        let echo = raw_echo(&response);
+        assert!(echo.all("host").is_empty());
+        assert!(echo.all("x-forwarded-host").is_empty());
+        assert_eq!(echo.one("x-forwarded-for").as_deref(), Some("127.0.0.1"));
+        assert_eq!(echo.one("x-real-ip").as_deref(), Some("127.0.0.1"));
+        assert_eq!(echo.one("x-forwarded-proto").as_deref(), Some("http"));
+    }
 }
 
 #[tokio::test]
@@ -258,7 +271,9 @@ async fn websocket_upgrade_is_tunnelled() {
         .write_all(
             b"GET /ws HTTP/1.1\r\nHost: app.example\r\nConnection: keep-alive, Upgrade\r\n\
               Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
-              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nX_Original_URL: /admin\r\n\
+              X.Forwarded.User: admin\r\nX_Real-IP: 192.0.2.60\r\nKeep_Alive: x\r\n\
+              X_Request_Id: 7\r\n\r\n",
         )
         .await
         .unwrap();
@@ -272,6 +287,23 @@ async fn websocket_upgrade_is_tunnelled() {
         "{head}"
     );
     assert!(head.contains("\r\nx-seen-upgrade: websocket\r\n"), "{head}");
+    let names = head
+        .lines()
+        .find_map(|line| line.strip_prefix("x-seen-names: "));
+    let names: BTreeSet<&str> = names.unwrap().split(' ').collect();
+    let expected = [
+        "connection",
+        "host",
+        "sec-websocket-key",
+        "sec-websocket-version",
+        "upgrade",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-real-ip",
+        "x_request_id",
+    ];
+    assert_eq!(names, expected.into());
 
     for message in [&b"ping"[..], b"a longer second message"] {
         stream.write_all(message).await.unwrap();
@@ -390,10 +422,7 @@ async fn trusted_proxy_keeps_its_forwarding_headers() {
 
 #[tokio::test]
 async fn untrusted_client_cannot_send_forwarding_headers() {
-    let upstream = Upstream::start().await;
-    let config = yaml(upstream.addr, "")
-        .replace("trusted_proxies: [\"127.0.0.1/32\"]", "trusted_proxies: []");
-    let gate = Gate::start_config(upstream, &config).await;
+    let gate = trusting_nobody().await;
     let echo = spoofed_echo(&gate).await;
     for (name, _) in SPOOFED {
         assert!(echo.all(name).is_empty(), "{name} was forwarded");
@@ -403,6 +432,186 @@ async fn untrusted_client_cannot_send_forwarding_headers() {
     assert_eq!(echo.one("x-forwarded-proto").as_deref(), Some("http"));
     assert_eq!(echo.one("x-forwarded-host").as_deref(), Some("app.example"));
     assert_eq!(echo.one("x-real-ip").as_deref(), Some("127.0.0.1"));
+}
+
+/// What a name may have in it besides letters, digits and `-` (RFC 9110 §5.6.2). There are
+/// applications that read each of these like a `-`.
+const OTHER_CHARACTERS: &str = "!#$%&'*+.^_`|~";
+
+/// The names with a `-` that no peer can set, besides those in `SPOOFED`: powgate sets the first
+/// four itself, and the others are hop-by-hop.
+const NOBODYS: [(&str, &str); 9] = [
+    ("x-forwarded-for", "192.0.2.60"),
+    ("x-forwarded-proto", "https"),
+    ("x-forwarded-host", "admin.example"),
+    ("x-real-ip", "192.0.2.60"),
+    ("keep-alive", "timeout=5"),
+    ("proxy-connection", "keep-alive"),
+    ("proxy-authenticate", "Basic"),
+    ("proxy-authorization", "Basic Zm9vOmJhcg=="),
+    ("transfer-encoding", "chunked"),
+];
+
+/// Names that powgate has nothing to do with, although most of them look like one of the others.
+const NOT_POWGATES: [&str; 12] = [
+    "x-request-id",
+    "x-forwarded",
+    "x-forwardedfor-x",
+    "forwarded-for",
+    "x-original",
+    "x-originals-url",
+    "original-url",
+    "x-hostname-x",
+    "x-real-ip-x",
+    "x-client-ip-x",
+    "my-client-ip",
+    "x-x-forwarded-for",
+];
+
+/// powgate removes the names above, however they are spelled, whoever sends them; and it
+/// removes nothing else.
+#[tokio::test]
+async fn no_other_spelling_of_powgates_names_reaches_the_application() {
+    let all = |name: &str, c: &str| name.replace('-', c);
+    let last = |name: &str, c: &str| {
+        let (start, end) = name.rsplit_once('-').unwrap();
+        format!("{start}{c}{end}")
+    };
+    for gate in [Gate::start("").await, trusting_nobody().await] {
+        for c in OTHER_CHARACTERS.chars() {
+            for spelling in [all, last] {
+                let spelled = |name: &str| spelling(name, &c.to_string());
+                let mut headers = Vec::new();
+                for (name, value) in SPOOFED.iter().chain(&NOBODYS) {
+                    if name.contains('-') {
+                        headers.push((spelled(name), *value));
+                    }
+                }
+                let mut expected = BTreeSet::from([
+                    "content-length".to_owned(),
+                    "host".to_owned(),
+                    "x-forwarded-for".to_owned(),
+                    "x-forwarded-host".to_owned(),
+                    "x-forwarded-proto".to_owned(),
+                    "x-real-ip".to_owned(),
+                ]);
+                for name in NOT_POWGATES {
+                    headers.extend([(spelled(name), "one"), (spelled(name), "two")]);
+                    expected.insert(spelled(name));
+                }
+                let lines: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (&n[..], *v)).collect();
+                let echo = gate.send(request("PUT", "/echo", &lines, "hello"));
+                let echo = echo.await.echo();
+                assert_eq!(echo.body(), "hello");
+                let names: BTreeSet<String> = echo.names().into_iter().map(str::to_owned).collect();
+                assert_eq!(names, expected);
+                for name in NOT_POWGATES {
+                    assert_eq!(echo.all(&spelled(name)), ["one", "two"], "{name}");
+                }
+                // They say nothing to powgate either.
+                assert_eq!(echo.one("x-forwarded-for").as_deref(), Some("127.0.0.1"));
+                assert_eq!(echo.one("x-forwarded-proto").as_deref(), Some("http"));
+                assert_eq!(echo.one("x-forwarded-host").as_deref(), Some("app.example"));
+                assert_eq!(echo.one("x-real-ip").as_deref(), Some("127.0.0.1"));
+            }
+        }
+    }
+}
+
+/// There is only one way to the application, whatever the reason for which powgate lets a
+/// request through.
+#[tokio::test]
+async fn no_kind_of_request_carries_another_spelling() {
+    let gate = Gate::start(&format!(
+        "{ALWAYS}allowlist: [\"192.0.2.0/24\"]\nroutes:\n  \
+         - {{ prefix: \"/hooks/\", action: pass }}\n  \
+         - {{ prefix: \"/api/\", action: ratelimit, per_ip_rps: 1000 }}\n"
+    ))
+    .await;
+    let token = mint_token(&gate, "203.0.113.7", "ua-1", 8).await;
+    for (mode, target, client, cookie) in [
+        ("always", "/hooks/x", "203.0.113.7", ""),
+        ("always", "/api/x", "203.0.113.7", ""),
+        ("always", "/allowlisted", "192.0.2.7", ""),
+        ("always", "/with-a-token", "203.0.113.7", token.as_str()),
+        ("auto", "/at-level-0", "203.0.113.7", ""),
+        ("observe", "/page", "203.0.113.7", ""),
+        ("off", "/page", "203.0.113.7", ""),
+    ] {
+        gate.set_mode(mode).await;
+        let headers = [
+            ("x-forwarded-for", client),
+            ("user-agent", "ua-1"),
+            ("cookie", cookie),
+            ("x_original_url", "/admin"),
+            ("x.forwarded.user", "admin"),
+            ("x_real-ip", "192.0.2.60"),
+            ("keep_alive", "timeout=5"),
+            ("x_request_id", "7"),
+            // An upgrade that the application declines.
+            ("connection", "upgrade"),
+            ("upgrade", "websocket"),
+        ];
+        for upgrade in [false, true] {
+            let headers = &headers[..headers.len() - if upgrade { 0 } else { 2 }];
+            let echo = gate.send(request("GET", target, headers, "")).await.echo();
+            let mut expected = BTreeSet::from([
+                "host",
+                "user-agent",
+                "x-forwarded-for",
+                "x-forwarded-host",
+                "x-forwarded-proto",
+                "x-real-ip",
+                "x_request_id",
+            ]);
+            if upgrade {
+                expected.extend(["connection", "upgrade"]);
+            }
+            assert_eq!(echo.names(), expected, "{mode} {target}");
+            assert_eq!(echo.one("x-real-ip").as_deref(), Some(client));
+        }
+    }
+}
+
+/// powgate itself only believes the names with `-`, also of a trusted proxy, which passes on
+/// what a visitor has made up.
+#[tokio::test]
+async fn other_spellings_say_nothing_about_the_client() {
+    let gate = Gate::start(&format!("{ALWAYS}allowlist: [\"192.0.2.0/24\"]\n")).await;
+    for c in OTHER_CHARACTERS.chars() {
+        let spelled = |name: &str| name.replace('-', &c.to_string());
+        let [client, host, scheme, ip] = [
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "x-real-ip",
+        ]
+        .map(spelled);
+        // Somebody whom the gate does not stop, but only under another name.
+        let lies = [(&client[..], "192.0.2.7"), (&ip, "192.0.2.7")];
+        for real in [&[][..], &[("x-forwarded-for", "203.0.113.7")]] {
+            gate.send(api("/", &[&lies[..], real].concat()))
+                .await
+                .assert_error(StatusCode::TOO_MANY_REQUESTS, "challenge_required");
+        }
+        // Lies about the same person, who is there under the right one.
+        let lies = [
+            ("x-forwarded-for", "192.0.2.7"),
+            (&client, "203.0.113.7"),
+            (&host, "other.example"),
+            (&scheme, "https"),
+            (&ip, "203.0.113.7"),
+        ];
+        let echo = gate.send(api("/", &lies)).await.echo();
+        for (name, value) in [
+            ("x-forwarded-for", "192.0.2.7, 127.0.0.1"),
+            ("x-forwarded-host", "app.example"),
+            ("x-forwarded-proto", "http"),
+            ("x-real-ip", "192.0.2.7"),
+        ] {
+            assert_eq!(echo.one(name).as_deref(), Some(value), "{c}");
+        }
+    }
 }
 
 /// Sends a chunked `POST /echo` head on a new connection.

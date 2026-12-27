@@ -42,7 +42,7 @@ one and goes on. [Try it yourself](#try-it).
 - **Private.** One strictly necessary security cookie, no tracking and no
   third-party requests.
 
-> **Status: v0.2, experimental.** powgate is young and has not had an external
+> **Status: v0.3, experimental.** powgate is young and has not had an external
 > security audit. The configuration, the wire protocol, the `/status` output and the
 > metrics may change before 1.0. Try it on a staging site first, and then
 > [observe your real traffic](#observe-first-then-protect) before you let it challenge
@@ -341,6 +341,7 @@ browser rejects it, and the challenge repeats.
 If a Traefik, Caddy or Nginx already has your applications behind it, powgate can also
 stand beside it: the proxy asks powgate about every request (`forwardAuth`,
 `forward_auth`, `auth_request`), and passes it on itself. Visitors see the same challenge.
+This setup needs powgate v0.3.0 or later.
 
 But powgate then only sees the question, and not what happens next. There are no levels by
 `404`s, no caps on requests in flight and on WebSocket connections, and no timeouts for
@@ -420,6 +421,11 @@ these headers:
   oauth2-proxy: only a peer listed in `trusted_proxies` can send them.
 - It removes its own cookie and the hop-by-hop headers (`Connection`, `Keep-Alive`,
   `Transfer-Encoding`, `Upgrade` and the others).
+- It removes other spellings of all these names, such as `X_Original_URL` and
+  `X.Forwarded.User`, whoever sends them. Applications that get headers as CGI
+  variables (PHP, WSGI, Rack and others) cannot tell them from the real names. So if
+  your front proxy sets one of these headers, write its name with `-`. Any other name
+  with such characters, for example `X_Request_Id`, is passed on.
 
 WebSocket upgrades work over HTTP/1.1. Offers of an `h2c` upgrade are refused: the
 request goes upstream as a plain HTTP/1.1 request, because HTTP/2 through a tunnel
@@ -433,7 +439,7 @@ Every release is also published as a container image for `linux/amd64` and
 `linux/arm64` on the GitHub Container Registry:
 
 ```sh
-docker pull ghcr.io/dizayn16/powgate:0.2.0
+docker pull ghcr.io/dizayn16/powgate:0.3.0
 ```
 
 The image contains the same static binaries as the
@@ -442,17 +448,17 @@ against its `SHA256SUMS` and copied in, not recompiled. The base is distroless (
 shell), and `LICENSE` and `config.example.yaml` are in `/usr/share/doc/powgate/`.
 The image runs as the non-root user 65532, exposes port 8080 and reads its
 configuration from `/etc/powgate/config.yaml`. Each release is tagged with its
-version (`0.2.0`) and its minor version (`0.2`), and the newest one also with
+version (`0.3.0`) and its minor version (`0.3`), and the newest one also with
 `latest`; pre-releases only get their version. Each image has a signed provenance
 attestation that names the workflow run of this repository that created it; check
 it with the [GitHub CLI](https://cli.github.com/):
 
 ```sh
-gh attestation verify oci://ghcr.io/dizayn16/powgate:0.2.0 --repo dizayn16/powgate
+gh attestation verify oci://ghcr.io/dizayn16/powgate:0.3.0 --repo dizayn16/powgate
 ```
 
 To build an image from source instead, use the [Dockerfile](Dockerfile), and write
-`powgate` instead of `ghcr.io/dizayn16/powgate:0.2.0` below:
+`powgate` instead of `ghcr.io/dizayn16/powgate:0.3.0` below:
 
 ```sh
 docker build -t powgate .
@@ -476,7 +482,7 @@ docker run -d --name powgate --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
   -v "$PWD/config.yaml:/etc/powgate/config.yaml:ro" \
   --env-file powgate.env \
-  ghcr.io/dizayn16/powgate:0.2.0
+  ghcr.io/dizayn16/powgate:0.3.0
 ```
 
 - **`listen` must be `0.0.0.0:8080`.** The default `127.0.0.1:8080` only accepts
@@ -984,7 +990,7 @@ problem, and the defaults differ:
 | State                 | HMAC-signed challenges and tokens, counters in memory; nothing to set up | a storage backend for temporary data: in memory by default, or bbolt, S3-compatible storage or Valkey |
 | Integration           | reverse proxy; or [beside your proxy](docs/FORWARD-AUTH.md) (Traefik, Caddy, Nginx), with fewer protections: no levels by `404`s, no caps on requests in flight and WebSockets, no upload timeouts | reverse proxy, or subrequest authentication next to your proxy |
 | Language and license  | Rust, MIT                                                     | Go, MIT                                                       |
-| Maturity              | v0.2, experimental                                            | mature and widely deployed                                    |
+| Maturity              | v0.3, experimental                                            | mature and widely deployed                                    |
 
 If you want always-on filtering of scrapers with a rich policy language, Anubis is
 the more complete and proven choice. powgate aims at a different trade-off: a site
@@ -994,7 +1000,7 @@ outdated or unfair, please open an issue.)
 
 ## Roadmap
 
-Ideas for releases after v0.2, in no particular order and without promises:
+Ideas for releases after v0.3, in no particular order and without promises:
 
 - a WebAssembly solver, and memory-hard puzzles (Argon2 or scrypt) as an option
 - triggers based on upstream latency and the rate of `5xx` responses
